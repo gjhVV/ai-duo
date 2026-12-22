@@ -40,6 +40,9 @@ python3 -m http.server 8000
 pip install -r requirements.txt
 pip install -e .
 
+# (선택) OpenDART 공시 연동 활성화 (유상증자·CB 오버행 차단 및 자사주·대형 수주 촉매)
+export OPENDART_API_KEY="발급받은_API_키"
+
 # 빠른 실데이터 테스트 (상위 50종목)
 python3 -m k_bottom_radar run --live --max-stocks 50 --output data/radar_snapshot.json
 
@@ -49,6 +52,15 @@ python3 -m k_bottom_radar run --live --output data/radar_snapshot.json
 # 생성된 스냅샷 계약 검증
 python3 -m k_bottom_radar validate --input data/radar_snapshot.json
 ```
+
+### GitHub Actions 일일 자동 실행 (PC 없이 폰에서도 확인)
+- 워크플로우: `.github/workflows/daily-radar.yml`
+- **자동 실행**: 평일 한국 장 마감 후 `16:30 KST` (`07:30 UTC`)
+- **수동 실행**: GitHub 저장소 **Actions → Daily K-Bottom Radar → Run workflow**
+- **결과 확인**:
+  1. Actions 실행 화면 **Summary**에 오늘의 Top 후보 테이블과 네이버 증권 링크가 바로 출력됩니다(Private 저장소에서도 무료).
+  2. `radar-snapshot` 아티팩트에서 `data/radar_snapshot.json`을 다운로드할 수 있습니다.
+  3. GitHub Pages가 활성화된 경우 대시보드 웹페이지도 자동 배포됩니다.
 
 ---
 

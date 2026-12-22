@@ -1,0 +1,168 @@
+name: Daily K-Bottom Radar
+
+on:
+  schedule:
+    # 평일 한국 장 마감 후 16:30 KST (07:30 UTC) 자동 실행
+    - cron: "30 7 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      max_stocks:
+        description: "수집할 최대 종목 수 (비워두면 전 종목, 빠른 테스트는 50~100 권장)"
+        required: false
+        default: "100"
+        type: string
+      markets:
+        description: "대상 시장 (KOSPI,KOSDAQ)"
+        required: false
+        default: "KOSPI,KOSDAQ"
+        type: string
+      market_date:
+        description: "기준 거래일 YYYY-MM-DD (비워두면 최근 거래일 자동 탐색)"
+        required: false
+        default: ""
+        type: string
+      disable_dart:
+        description: "OpenDART 공시 조회 비활성화 여부"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "daily-k-bottom-radar"
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    name: Collect Live Radar Snapshot
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install -e .
+
+      - name: Run unit & contract tests
+        run: |
+          python -m py_compile $(git ls-files '*.py')
+          pytest -q
+
+      - name: Run live K-Bottom Radar pipeline
+        env:
+          OPENDART_API_KEY: ${{ secrets.OPENDART_API_KEY }}
+          INPUT_MAX_STOCKS: ${{ inputs.max_stocks }}
+          INPUT_MARKETS: ${{ inputs.markets }}
+          INPUT_MARKET_DATE: ${{ inputs.market_date }}
+          INPUT_DISABLE_DART: ${{ inputs.disable_dart }}
+        run: |
+          ARGS=("--live" "--output" "data/radar_snapshot.json")
+          if [ -n "$INPUT_MARKETS" ]; then
+            ARGS+=("--markets" "$INPUT_MARKETS")
+          fi
+          if [ -n "$INPUT_MAX_STOCKS" ]; then
+            ARGS+=("--max-stocks" "$INPUT_MAX_STOCKS")
+          fi
+          if [ -n "$INPUT_MARKET_DATE" ]; then
+            ARGS+=("--date" "$INPUT_MARKET_DATE")
+          fi
+          if [ "$INPUT_DISABLE_DART" = "true" ]; then
+            ARGS+=("--disable-dart")
+          fi
+          python -m k_bottom_radar run "${ARGS[@]}"
+          python -m k_bottom_radar validate --input data/radar_snapshot.json
+
+      - name: Publish Markdown report to Job Summary
+        run: |
+          python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          from pathlib import Path
+
+          data = json.loads(Path("data/radar_snapshot.json").read_text(encoding="utf-8"))
+          meta = data["meta"]
+          bt = data["backtest"]
+          candidates = data["candidates"]
+
+          print(f"# K-Bottom Radar 일일 리포트 ({meta['market_date']})")
+          print()
+          print(
+              f"- **모드**: `{meta['data_mode']}` | **데이터 소스**: `{', '.join(meta['data_sources'])}`"
+          )
+          print(
+              f"- **깔때기 요약**: 전체 `{meta['universe_count']}` → 1단계 지뢰 통과 `{meta['passed_stage1_count']}` → 최종 후보 `Top {meta['final_candidate_count']}`"
+          )
+          print(
+              f"- **워크포워드 백테스트**: 20일 승률 `{bt['hit_rate_20d_pct']}%` · 60일 승률 `{bt['hit_rate_60d_pct']}%` · 60일 평균 `{bt['avg_return_60d_pct']:+.1f}%` (KOSPI `{bt['kospi_benchmark_60d_pct']:+.1f}%`, MDD `{bt['max_drawdown_pct']:.1f}%`)"
+          )
+          print()
+
+          if not candidates:
+              print("> 오늘 조건을 충족한 후보 종목이 없습니다.")
+          else:
+              print("| # | 종목 (코드) | 시장/업종 | 현재가 | 52주 저/고점 | 20D 수급(시총비) | 업종 키맞추기 | 점수/등급 | 핵심 근거 |")
+              print("|---:|---|---|---:|---:|---:|---:|---:|---|")
+              for c in candidates:
+                  reason = c["evidence_reasons"][0] if c.get("evidence_reasons") else "-"
+                  f20 = c["flow_20d"]
+                  sc = c["sector_context"]
+                  div = " · 괴리" if f20.get("divergence_detected") else ""
+                  print(
+                      f"| {c['rank']} | [{c['name']}]({c['naver_url']}) (`{c['ticker']}`) "
+                      f"| {c['market']} · {c['sector']} "
+                      f"| {c['current_price']:,}원 ({c['change_1d_pct']:+.2f}%) "
+                      f"| 저 +{c['dist_from_52w_low_pct']:.1f}% / 고 {c['dist_from_52w_high_pct']:.1f}% "
+                      f"| {f20['smart_money_mcap_pct']:+.2f}% (쌍끌이 {f20['twin_buy_days']}일{div}) "
+                      f"| -{sc['catchup_gap_pct']:.1f}%p (vs {sc['leader_name']}) "
+                      f"| **{c['total_score']:.1f}** ({c['grade']}) "
+                      f"| {reason} |"
+                  )
+          PY
+
+      - name: Upload radar snapshot artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: radar-snapshot
+          path: data/radar_snapshot.json
+          retention-days: 30
+
+      - name: Prepare static Pages bundle
+        run: |
+          rm -rf _site
+          mkdir -p _site/data
+          cp -r web/* _site/
+          cp data/radar_snapshot.json _site/data/radar_snapshot.json
+          cp data/radar_snapshot.sample.json _site/data/radar_snapshot.sample.json
+
+      - name: Upload Pages artifact
+        continue-on-error: true
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy-pages:
+    name: Deploy Dashboard to GitHub Pages
+    needs: collect
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

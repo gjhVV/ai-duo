@@ -66,7 +66,12 @@
   }
 
   async function loadSnapshot() {
-    const urls = ["../data/radar_snapshot.json", "../data/radar_snapshot.sample.json"];
+    const urls = [
+      "./data/radar_snapshot.json",
+      "../data/radar_snapshot.json",
+      "./data/radar_snapshot.sample.json",
+      "../data/radar_snapshot.sample.json",
+    ];
     for (const url of urls) {
       try {
         const res = await fetch(url, { cache: "no-store" });
