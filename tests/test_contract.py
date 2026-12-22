@@ -29,7 +29,39 @@ def test_contract_rejects_candidate_with_failed_stage1_gate() -> None:
         RadarSnapshot.model_validate(payload)
 
 
-def test_contract_rejects_out_of_order_candidates() -> None:
+def test_contract_rejects_negative_counts() -> None:
+    payload = json.loads(SAMPLE_PATH.read_text(encoding="utf-8"))
+    payload["meta"]["universe_count"] = -1
+
+    with pytest.raises(ValidationError, match="greater than or equal to 0"):
+        RadarSnapshot.model_validate(payload)
+
+
+def test_contract_rejects_score_sum_mismatch() -> None:
+    payload = json.loads(SAMPLE_PATH.read_text(encoding="utf-8"))
+    payload["candidates"][0]["scores"]["stage2_price"] += 1
+
+    with pytest.raises(ValidationError, match="total_score must match"):
+        RadarSnapshot.model_validate(payload)
+
+
+def test_contract_rejects_short_price_series() -> None:
+    payload = json.loads(SAMPLE_PATH.read_text(encoding="utf-8"))
+    payload["candidates"][0]["price_series"] = payload["candidates"][0]["price_series"][:9]
+
+    with pytest.raises(ValidationError, match="at least 10 items"):
+        RadarSnapshot.model_validate(payload)
+
+
+def test_contract_rejects_nonconsecutive_ranks() -> None:
+    payload = json.loads(SAMPLE_PATH.read_text(encoding="utf-8"))
+    payload["candidates"][1]["rank"] = 3
+
+    with pytest.raises(ValidationError, match="ranks must be consecutive"):
+        RadarSnapshot.model_validate(payload)
+
+
+def test_contract_rejects_candidates_not_sorted_by_score() -> None:
     payload = json.loads(SAMPLE_PATH.read_text(encoding="utf-8"))
     payload["candidates"][0], payload["candidates"][1] = (
         {**payload["candidates"][1], "rank": 1},
