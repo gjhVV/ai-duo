@@ -1,0 +1,236 @@
+"""Boundary, exclusion, grade, and explanation tests for the four-stage funnel."""
+
+import pytest
+
+from k_bottom_radar.screener import (
+    evaluate_stage1,
+    grade_for_score,
+    score_candidate,
+    score_stage2,
+    score_stage3,
+    score_stage4,
+)
+
+
+@pytest.fixture
+
+def safe_stock() -> dict:
+    return {
+        "normal_listing": True,
+        "is_common_stock": True,
+        "market_cap_eok": 800,
+        "avg_value_20d_eok": 10,
+        "consecutive_operating_loss_years": 0,
+        "capital_impaired": False,
+        "sector": "반도체",
+        "debt_ratio_pct": 100,
+        "overhang_safe": True,
+    }
+
+
+def test_stage1_accepts_safe_common_stock(safe_stock: dict) -> None:
+    result = evaluate_stage1(safe_stock)
+
+    assert result.passed
+    assert all(result.checks.values())
+    assert not result.failed_reasons
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "failed_check"),
+    [
+        ("normal_listing", False, "normal_listing"),
+        ("is_common_stock", False, "common_stock"),
+        ("market_cap_eok", 499, "market_cap_ok"),
+        ("avg_value_20d_eok", 4.99, "liquidity_ok"),
+        ("consecutive_operating_loss_years", 3, "financial_safe"),
+        ("capital_impaired", True, "financial_safe"),
+        ("debt_ratio_pct", 300.1, "debt_ok"),
+        ("overhang_safe", False, "overhang_safe"),
+    ],
+)
+def test_stage1_blocks_each_failed_gate(
+    safe_stock: dict, field: str, value: object, failed_check: str
+) -> None:
+    safe_stock[field] = value
+
+    result = evaluate_stage1(safe_stock)
+
+    assert not result.passed
+    assert not result.checks[failed_check]
+    assert result.failed_reasons
+
+
+def test_stage1_exempts_financial_sector_from_debt_ratio(safe_stock: dict) -> None:
+    safe_stock["sector"] = "은행"
+    safe_stock["debt_ratio_pct"] = 900
+
+    assert evaluate_stage1(safe_stock).checks["debt_ok"]
+
+
+def test_stage1_passes_inclusive_numeric_thresholds(safe_stock: dict) -> None:
+    safe_stock.update(
+        {
+            "market_cap_eok": 500,
+            "avg_value_20d_eok": 5,
+            "debt_ratio_pct": 300,
+            "consecutive_operating_loss_years": 2,
+        }
+    )
+
+    assert evaluate_stage1(safe_stock).passed
+
+
+def test_stage2_scores_optimal_bottom_breakout_and_trend(safe_stock: dict) -> None:
+    safe_stock.update(
+        {
+            "dist_from_52w_low_pct": 5,
+            "dist_from_52w_high_pct": -30,
+            "recent_bars": [{"open": 100, "close": 104, "volume_ratio_20d": 2}],
+            "volume_std_20d": 3,
+            "volume_std_60d": 5,
+            "current_price": 110,
+            "ma20": 100,
+            "ma20_slope_positive": True,
+        }
+    )
+
+    result = score_stage2(safe_stock)
+
+    assert result.score == 30
+    assert result.details == {"bottom_position": 12, "volume_breakout": 10, "trend_reversal": 8}
+    assert len(result.evidence) >= 3
+
+
+@pytest.mark.parametrize(("distance", "expected_min"), [(0, 4), (4.9, 7), (25.1, 7), (35, 4)])
+def test_stage2_scores_boundary_bottom_distances(
+    safe_stock: dict, distance: float, expected_min: float
+) -> None:
+    safe_stock.update({"dist_from_52w_low_pct": distance, "dist_from_52w_high_pct": -35})
+
+    result = score_stage2(safe_stock)
+
+    assert expected_min <= result.details["bottom_position"] <= 8
+
+
+def test_stage2_rejects_small_high_discount_and_new_low(safe_stock: dict) -> None:
+    safe_stock.update({"dist_from_52w_low_pct": 10, "dist_from_52w_high_pct": -14})
+    assert score_stage2(safe_stock).details["bottom_position"] == 0
+
+    safe_stock["dist_from_52w_high_pct"] = -40
+    safe_stock["new_52w_low"] = True
+    result = score_stage2(safe_stock)
+    assert result.details["bottom_position"] == 0
+    assert any("신저가" in risk for risk in result.risks)
+
+
+def test_stage3_normalizes_flow_and_scores_boundary_and_divergence(safe_stock: dict) -> None:
+    safe_stock["market_cap_eok"] = 10_000
+    safe_stock["flow_20d"] = {"smart_money_mcap_pct": 0.3, "twin_buy_days": 4}
+
+    result = score_stage3(safe_stock)
+
+    assert result.details["smart_money_intensity"] == 3.2
+    assert result.details["twin_buy_persistence"] == 4
+    assert result.score == 7.2
+
+    safe_stock["flow_20d"] = {
+        "smart_money_mcap_pct": 1.5,
+        "twin_buy_days": 8,
+        "divergence_detected": True,
+    }
+    safe_stock["prior_foreign_20d_eok"] = -100
+    safe_stock["prior_inst_20d_eok"] = -100
+    safe_stock["flow_20d"].update({"foreign_eok": 100, "inst_eok": 100})
+    result = score_stage3(safe_stock)
+    assert result.score == 35
+
+
+def test_stage3_detects_price_flow_divergence_from_series(safe_stock: dict) -> None:
+    safe_stock["flow_20d"] = {"smart_money_mcap_pct": 0.2, "twin_buy_days": 0}
+    safe_stock["price_series"] = [
+        {"close": 100 + index * 0.5, "cum_smart_flow_eok": index * 10}
+        for index in range(20)
+    ]
+
+    result = score_stage3(safe_stock)
+
+    assert result.details["flow_price_divergence"] == 8
+
+
+def test_stage4_scores_sector_earnings_valuation_and_event(safe_stock: dict) -> None:
+    safe_stock.update(
+        {
+            "sector_context": {
+                "leader_name": "대장주",
+                "leader_dist_52w_high_pct": -5,
+                "catchup_gap_pct": 35,
+                "sector_high_count": 1,
+            },
+            "earnings_turnaround": True,
+            "fundamentals": {"pbr": 1.0, "roe_pct": 2.0},
+            "shareholder_event": True,
+        }
+    )
+
+    result = score_stage4(safe_stock)
+
+    assert result.score == 35
+    assert result.details == {
+        "sector_catchup": 15, "earnings_turnaround": 12, "valuation_and_events": 8
+    }
+    assert any("키맞추기 갭" in reason for reason in result.evidence)
+
+
+def test_grade_boundaries() -> None:
+    assert grade_for_score(80) == "S"
+    assert grade_for_score(79.9) == "A"
+    assert grade_for_score(68) == "A"
+    assert grade_for_score(67.9) == "B"
+
+
+def test_candidate_aggregate_scores_and_generates_korean_reasons(safe_stock: dict) -> None:
+    safe_stock.update(
+        {
+            "dist_from_52w_low_pct": 10,
+            "dist_from_52w_high_pct": -40,
+            "recent_bars": [{"open": 100, "close": 104, "volume_ratio_20d": 2}],
+            "volume_std_20d": 3,
+            "volume_std_60d": 5,
+            "current_price": 110,
+            "ma20": 100,
+            "ma20_slope_positive": True,
+            "flow_20d": {"smart_money_mcap_pct": 1.5, "twin_buy_days": 8,
+                         "divergence_detected": True, "foreign_eok": 100, "inst_eok": 100},
+            "prior_foreign_20d_eok": -100,
+            "prior_inst_20d_eok": -100,
+            "sector_context": {"leader_name": "대장주", "leader_dist_52w_high_pct": -2,
+                               "catchup_gap_pct": 35, "sector_high_count": 1},
+            "earnings_turnaround": True,
+            "fundamentals": {"pbr": 0.8, "roe_pct": 8},
+            "shareholder_event": True,
+        }
+    )
+
+    result = score_candidate(safe_stock)
+
+    assert result["passed"]
+    assert result["total_score"] == sum(result["scores"].values()) == 100
+    assert result["grade"] == "S"
+    assert 3 <= len(result["evidence_reasons"]) <= 4
+    assert 1 <= len(result["risk_notes"]) <= 2
+    assert set(result["stage1_checks"]) == {
+        "normal_listing", "liquidity_ok", "financial_safe", "debt_ok", "overhang_safe"
+    }
+
+
+def test_failed_stage1_gate_zeroes_candidate_score(safe_stock: dict) -> None:
+    safe_stock["is_common_stock"] = False
+
+    result = score_candidate(safe_stock)
+
+    assert not result["passed"]
+    assert result["total_score"] == 0
+    assert result["grade"] == "B"
+    assert not result["evidence_reasons"]
+    assert result["risk_notes"]
