@@ -300,9 +300,13 @@
 
   function renderInspector(c) {
     if (!c) return;
-    const s2Pct = Math.min(100, (c.scores.stage2_price / 30) * 100).toFixed(0);
-    const s3Pct = Math.min(100, (c.scores.stage3_flow / 35) * 100).toFixed(0);
-    const s4Pct = Math.min(100, (c.scores.stage4_catalyst / 35) * 100).toFixed(0);
+    const cw = state.snapshot?.retrospective?.calibrated_weights || {};
+    const max2 = Number(cw.stage2_price) > 0 ? Number(cw.stage2_price) : 30;
+    const max3 = Number(cw.stage3_flow) > 0 ? Number(cw.stage3_flow) : 35;
+    const max4 = Number(cw.stage4_catalyst) > 0 ? Number(cw.stage4_catalyst) : 35;
+    const s2Pct = Math.min(100, (c.scores.stage2_price / max2) * 100).toFixed(0);
+    const s3Pct = Math.min(100, (c.scores.stage3_flow / max3) * 100).toFixed(0);
+    const s4Pct = Math.min(100, (c.scores.stage4_catalyst / max4) * 100).toFixed(0);
 
     const gateLabels = [
       ["normal_listing", "정상거래"],
@@ -360,17 +364,17 @@
           <div class="score-bar-row">
             <span>2단계 바닥·거래량</span>
             <div class="score-bar-track"><div class="score-bar-fill" style="width:${s2Pct}%"></div></div>
-            <span class="score-bar-num">${c.scores.stage2_price.toFixed(1)} / 30</span>
+            <span class="score-bar-num">${c.scores.stage2_price.toFixed(1)} / ${max2.toFixed(1)}</span>
           </div>
           <div class="score-bar-row">
             <span>3단계 외인·기관 수급</span>
             <div class="score-bar-track"><div class="score-bar-fill is-flow" style="width:${s3Pct}%"></div></div>
-            <span class="score-bar-num">${c.scores.stage3_flow.toFixed(1)} / 35</span>
+            <span class="score-bar-num">${c.scores.stage3_flow.toFixed(1)} / ${max3.toFixed(1)}</span>
           </div>
           <div class="score-bar-row">
             <span>4단계 촉매·키맞추기</span>
             <div class="score-bar-track"><div class="score-bar-fill is-catalyst" style="width:${s4Pct}%"></div></div>
-            <span class="score-bar-num">${c.scores.stage4_catalyst.toFixed(1)} / 35</span>
+            <span class="score-bar-num">${c.scores.stage4_catalyst.toFixed(1)} / ${max4.toFixed(1)}</span>
           </div>
         </div>
       </div>

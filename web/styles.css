@@ -669,7 +669,7 @@ body {
 
 .score-bar-row {
   display: grid;
-  grid-template-columns: 122px minmax(0, 1fr) 74px;
+  grid-template-columns: 122px minmax(0, 1fr) 84px;
   align-items: center;
   gap: 10px;
   font-size: 12.5px;
