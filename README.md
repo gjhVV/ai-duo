@@ -35,10 +35,19 @@ python3 -m http.server 8000
 # 브라우저에서 http://localhost:8000/web/ 접속
 ```
 
-Codex 백엔드 구현 완료 후 실데이터 갱신:
+실데이터 수집 및 대시보드 반영:
 ```bash
 pip install -r requirements.txt
-python3 -m k_bottom_radar run --output data/radar_snapshot.json
+pip install -e .
+
+# 빠른 실데이터 테스트 (상위 50종목)
+python3 -m k_bottom_radar run --live --max-stocks 50 --output data/radar_snapshot.json
+
+# 전체 KOSPI · KOSDAQ 실데이터 실행 (최근 거래일 자동 탐색)
+python3 -m k_bottom_radar run --live --output data/radar_snapshot.json
+
+# 생성된 스냅샷 계약 검증
+python3 -m k_bottom_radar validate --input data/radar_snapshot.json
 ```
 
 ---
