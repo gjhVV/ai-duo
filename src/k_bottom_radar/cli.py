@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Sequence
 
@@ -14,6 +14,7 @@ from pydantic import ValidationError
 from .analysis.backtest import run_backtest
 from .analysis.retrospective import analyze_retrospective, classify_reference_groups
 from .models import CandidateStock, RadarSnapshot
+from .pipeline import build_live_bundle
 from .screener import grade_for_score, score_candidate
 
 
@@ -89,6 +90,9 @@ def _build_snapshot(bundle: dict) -> RadarSnapshot:
 
     market_date = bundle.get("market_date") or datetime.now().date().isoformat()
     data_mode = bundle.get("data_mode", "sample")
+    universe_count = int(bundle.get("universe_count", len(stocks)))
+    if universe_count < len(stocks):
+        raise ValueError("universe_count cannot be smaller than the collected stocks array")
     return RadarSnapshot.model_validate(
         {
             "schema_version": "1.0.0",
@@ -96,13 +100,13 @@ def _build_snapshot(bundle: dict) -> RadarSnapshot:
                 "generated_at": datetime.now().astimezone().isoformat(),
                 "market_date": market_date,
                 "data_mode": data_mode,
-                "universe_count": len(stocks),
+                "universe_count": universe_count,
                 "passed_stage1_count": passed_stage1,
                 "final_candidate_count": len(prepared),
                 "data_sources": bundle.get("data_sources", []),
             },
             "funnel_stats": [
-                {"stage": "universe", "label": "전체 분석 대상", "count": len(stocks), "note": "입력 데이터 기준"},
+                {"stage": "universe", "label": "전체 분석 대상", "count": universe_count, "note": "KRX 전체 종목 마스터 기준"},
                 {"stage": "stage1", "label": "1단계 지뢰 제거", "count": passed_stage1, "note": "상장·유형·시총·유동성·재무 게이트"},
                 {"stage": "stage2", "label": "2단계 바닥 초입", "count": stage2_count, "note": "가격·거래량·추세 점수 반영"},
                 {"stage": "stage3", "label": "3단계 수급 전환", "count": stage3_count, "note": "외인·기관 수급 및 다이버전스 반영"},
@@ -115,14 +119,33 @@ def _build_snapshot(bundle: dict) -> RadarSnapshot:
     )
 
 
-def run_command(input_path: Path | None, output_path: Path) -> RadarSnapshot:
+def run_command(
+    input_path: Path | None,
+    output_path: Path,
+    *,
+    live: bool = False,
+    market_date: date | None = None,
+    markets: str = "KOSPI,KOSDAQ",
+    max_stocks: int | None = None,
+    cache_dir: Path | None = None,
+) -> RadarSnapshot:
     """Run a prepared bundle, validate a snapshot, or use the sample fixture.
 
     ``--input`` may be a pipeline bundle (``stocks``/retrospective/backtest
     inputs) or a prebuilt snapshot. Without it, the bundled fixture is written
     unchanged and remains marked ``sample``.
     """
-    if input_path is None:
+    if live:
+        if input_path is not None:
+            raise ValueError("--input cannot be combined with --live")
+        bundle = build_live_bundle(
+            market_date=market_date,
+            markets=markets,
+            max_stocks=max_stocks,
+            cache_dir=str(cache_dir) if cache_dir is not None else None,
+        )
+        snapshot = _build_snapshot(bundle)
+    elif input_path is None:
         snapshot = RadarSnapshot.model_validate_json(SAMPLE_PATH.read_text(encoding="utf-8"))
     else:
         payload = json.loads(input_path.read_text(encoding="utf-8"))
@@ -150,6 +173,15 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser = subparsers.add_parser("run", help="validate and write a snapshot")
     run_parser.add_argument("--input", type=Path, help="prepared snapshot input (default: sample fixture)")
     run_parser.add_argument("--output", type=Path, required=True, help="snapshot output path")
+    run_parser.add_argument("--live", action="store_true", help="collect KRX and Naver live data")
+    run_parser.add_argument(
+        "--date", type=date.fromisoformat, help="market date in YYYY-MM-DD format (default: latest trading day)"
+    )
+    run_parser.add_argument(
+        "--markets", default="KOSPI,KOSDAQ", help="comma-separated market list (KOSPI,KOSDAQ)"
+    )
+    run_parser.add_argument("--max-stocks", type=int, help="limit the live universe for quick runs")
+    run_parser.add_argument("--cache-dir", type=Path, help="live response cache directory")
     validate_parser = subparsers.add_parser("validate", help="validate a snapshot JSON file")
     validate_parser.add_argument("--input", type=Path, required=True, help="snapshot JSON path")
     return parser
@@ -159,7 +191,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         if args.command == "run":
-            snapshot = run_command(args.input, args.output)
+            if args.max_stocks is not None and args.max_stocks < 1:
+                raise ValueError("--max-stocks must be positive")
+            snapshot = run_command(
+                args.input,
+                args.output,
+                live=args.live,
+                market_date=args.date,
+                markets=args.markets,
+                max_stocks=args.max_stocks,
+                cache_dir=args.cache_dir,
+            )
             print(
                 f"snapshot written: {args.output} "
                 f"(mode={snapshot.meta.data_mode}, candidates={len(snapshot.candidates)})"
@@ -170,7 +212,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"snapshot valid: {args.input} "
                 f"(schema={snapshot.schema_version}, candidates={len(snapshot.candidates)})"
             )
-    except (OSError, ValidationError, ValueError, TypeError, KeyError) as exc:
+    except (OSError, ValidationError, ValueError, TypeError, KeyError, RuntimeError) as exc:
         print(f"k_bottom_radar: {exc}", file=sys.stderr)
         return 2
     return 0

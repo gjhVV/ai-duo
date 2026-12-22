@@ -170,3 +170,33 @@ class KRXCollector:
         ]
         self.cache.set("pykrx-investor", key, rows, cache_day)
         return rows
+
+    def get_index_daily_market_data(
+        self, market: str, start_date: date | datetime | str, end_date: date | datetime | str
+    ) -> list[dict[str, Any]]:
+        """Return daily index closes for the backtest benchmark.
+
+        ``pykrx`` uses index codes ``1001`` and ``2001`` for KOSPI and KOSDAQ.
+        Keeping this call on the collector reuses its request spacing, retries,
+        and date-scoped cache just like per-stock data.
+        """
+        normalized_market = market.upper()
+        index_code = {"KOSPI": "1001", "KOSDAQ": "2001"}.get(normalized_market)
+        if index_code is None:
+            raise ValueError("market must be KOSPI or KOSDAQ")
+        start, end = _yyyymmdd(start_date), _yyyymmdd(end_date)
+        cache_day = date(int(end[:4]), int(end[4:6]), int(end[6:8]))
+        key = f"{index_code}:{start}:{end}"
+        cached = self.cache.get("pykrx-index", key, cache_day)
+        if cached is not None:
+            return cached
+        method = getattr(self.stock, "get_index_ohlcv_by_date", None)
+        if method is None:
+            return []
+        frame = self._call(method, start, end, index_code)
+        rows = [
+            {"date": day, "close": _number(values, "종가", "Close")}
+            for day, values in _records(frame)
+        ]
+        self.cache.set("pykrx-index", key, rows, cache_day)
+        return rows
