@@ -11,6 +11,7 @@ from k_bottom_radar.pipeline import (
     _daily_rows,
     build_live_bundle,
 )
+from k_bottom_radar.config import RadarConfig
 from k_bottom_radar.screener.stage3_flow import score_stage3
 
 
@@ -119,6 +120,7 @@ def test_mock_live_pipeline_builds_contract_snapshot_and_backtest() -> None:
         naver_collector=MockNaverCollector(),
         market_date=MARKET_DATE,
         markets="KOSPI,KOSDAQ",
+        config=RadarConfig(opendart_api_key=None),
     )
     follower_stock = next(stock for stock in bundle["stocks"] if stock["ticker"] == "000002")
     assert follower_stock["flow_20d"]["divergence_detected"] is True
@@ -166,7 +168,8 @@ def test_live_cli_passes_options_and_writes_valid_snapshot(tmp_path, monkeypatch
     exit_code = cli.main(
         [
             "run", "--live", "--date", MARKET_DATE.isoformat(), "--markets", "KOSPI,KOSDAQ",
-            "--max-stocks", "3", "--cache-dir", str(tmp_path / "cache"), "--output", str(output),
+            "--max-stocks", "3", "--cache-dir", str(tmp_path / "cache"), "--disable-dart",
+            "--output", str(output),
         ]
     )
 
@@ -175,6 +178,7 @@ def test_live_cli_passes_options_and_writes_valid_snapshot(tmp_path, monkeypatch
     assert observed["markets"] == "KOSPI,KOSDAQ"
     assert observed["max_stocks"] == 3
     assert observed["cache_dir"] == str(tmp_path / "cache")
+    assert observed["disable_dart"] is True
     snapshot = cli.validate_command(output)
     assert snapshot.meta.data_mode == "live"
     assert len(snapshot.candidates) == 2
