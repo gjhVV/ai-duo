@@ -35,10 +35,13 @@ def score_stage4(stock: Mapping[str, Any], config: RadarConfig = DEFAULT_CONFIG)
         evidence.append(f"동일 업종에서 52주 신고가권 종목 {sector_high_count}개가 확인됐습니다.")
     else:
         risks.append("동일 업종 대장주의 52주 신고가 선행 신호가 확인되지 않았습니다.")
-    if catchup_gap > 0:
+    leader_signal_present = leader_at_high or sector_high_count > 0
+    if catchup_gap > 0 and leader_signal_present:
         catchup_score = min(7.0, catchup_gap / 5.0)
         sector_score += catchup_score
         evidence.append(f"후발 종목의 대장주 대비 키맞추기 갭은 {catchup_gap:.1f}%p입니다.")
+    elif catchup_gap > 0:
+        risks.append("업종 신고가 대장주가 확인되지 않아 키맞추기 갭은 점수에 반영하지 않았습니다.")
     elif leader_at_high:
         risks.append("업종 대장주는 강하지만 후발 종목의 키맞추기 갭은 제한적입니다.")
 

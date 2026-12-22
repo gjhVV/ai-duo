@@ -74,9 +74,10 @@ class BacktestSummary(ContractModel):
 
 
 class StageScores(ContractModel):
-    stage2_price: float = Field(ge=0, le=30)
-    stage3_flow: float = Field(ge=0, le=35)
-    stage4_catalyst: float = Field(ge=0, le=35)
+    # Retrospective calibration may move each stage's budget by up to 20%.
+    stage2_price: float = Field(ge=0, le=100)
+    stage3_flow: float = Field(ge=0, le=100)
+    stage4_catalyst: float = Field(ge=0, le=100)
 
 
 class Stage1Checks(ContractModel):
@@ -178,6 +179,18 @@ class RadarSnapshot(ContractModel):
         scores = [candidate.total_score for candidate in self.candidates]
         if scores != sorted(scores, reverse=True):
             raise ValueError("candidates must be sorted by total_score descending")
+        weights = self.retrospective.calibrated_weights
+        max_scores = {
+            "stage2_price": weights.stage2_price,
+            "stage3_flow": weights.stage3_flow,
+            "stage4_catalyst": weights.stage4_catalyst,
+        }
+        for candidate in self.candidates:
+            for stage, maximum in max_scores.items():
+                if getattr(candidate.scores, stage) > maximum + 0.2:
+                    raise ValueError(
+                        f"candidate {stage} score exceeds its calibrated weight"
+                    )
         if self.meta.final_candidate_count != len(self.candidates):
             raise ValueError("meta.final_candidate_count must match candidates length")
         return self
