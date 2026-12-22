@@ -14,7 +14,7 @@ from .analysis.retrospective import classify_reference_groups
 from .collectors.cache import JsonCache
 from .collectors.krx import KRXCollector
 from .collectors.naver import NaverCollector
-from .config import DEFAULT_CONFIG
+from .config import RadarConfig
 from .screener import score_candidate
 from .screener.stage3_flow import flow_price_divergence_detected
 from .screener.stage1_filter import evaluate_stage1
@@ -536,10 +536,13 @@ def build_live_bundle(
     *,
     krx_collector: KRXCollector | Any | None = None,
     naver_collector: NaverCollector | Any | None = None,
+    dart_collector: Any | None = None,
     market_date: date | datetime | str | None = None,
     markets: str | Iterable[str] = ("KOSPI", "KOSDAQ"),
     max_stocks: int | None = None,
     cache_dir: str | None = None,
+    disable_dart: bool = False,
+    config: RadarConfig | None = None,
     logger: logging.Logger | None = None,
 ) -> dict[str, Any]:
     """Collect a live universe and return a bundle understood by ``_build_snapshot``.
@@ -551,9 +554,18 @@ def build_live_bundle(
     log = logger or LOGGER
     if max_stocks is not None and max_stocks < 1:
         raise ValueError("max_stocks must be positive")
-    cache = JsonCache(cache_dir or str(DEFAULT_CONFIG.cache_dir))
+    active_config = config or RadarConfig.from_env()
+    cache = JsonCache(cache_dir or str(active_config.cache_dir))
     krx = krx_collector or KRXCollector(cache=cache)
     naver = naver_collector or NaverCollector(cache=cache)
+    dart = None
+    if not disable_dart:
+        if dart_collector is not None:
+            dart = dart_collector
+        elif active_config.opendart_api_key:
+            from .collectors.dart import DartCollector
+
+            dart = DartCollector(active_config.opendart_api_key, cache=cache)
     selected_markets = _selected_markets(markets)
     requested_day = _as_date(market_date) if market_date is not None else None
     end_day, all_master = _latest_market_master(krx, requested_day)
@@ -582,6 +594,7 @@ def build_live_bundle(
     start_day = end_day - timedelta(days=HISTORY_CALENDAR_DAYS)
     entries: list[dict[str, Any]] = []
     failures = 0
+    dart_failures = 0
     for master_row in master:
         ticker = str(master_row.get("ticker", "")).zfill(6)
         try:
@@ -596,6 +609,34 @@ def build_live_bundle(
             stock = _build_stock_features(master_row, daily, flows, profile, naver_row)
             if stock is None:
                 raise ValueError("insufficient price history to build a candidate")
+            if dart is not None:
+                try:
+                    result = dart.get_company_events(
+                        ticker,
+                        as_of_date=end_day,
+                        overhang_lookback_days=active_config.overhang_lookback_days,
+                        overhang_max_events=active_config.overhang_max_events,
+                        catalyst_lookback_days=active_config.catalyst_lookback_days,
+                    )
+                    if not isinstance(result, Mapping):
+                        raise ValueError("OpenDART event response is not an object")
+                    if result.get("available") is False:
+                        raise ValueError("OpenDART did not return usable disclosure data")
+                    stock["overhang_safe"] = bool(stock.get("overhang_safe", True)) and bool(
+                        result.get("overhang_safe", True)
+                    )
+                    stock["shareholder_event"] = bool(stock.get("shareholder_event", False)) or bool(
+                        result.get("shareholder_event", False)
+                    )
+                    stock["shareholder_event_summary"] = str(
+                        result.get("shareholder_event_summary", "") or ""
+                    )
+                except Exception as exc:
+                    dart_failures += 1
+                    # Missing disclosures cannot safely certify an issuer as clear of dilution.
+                    stock["overhang_safe"] = False
+                    stock["shareholder_event_summary"] = ""
+                    log.warning("OpenDART collection failed for %s: %s", ticker, exc)
             entries.append(
                 {
                     "master": master_row,
@@ -627,13 +668,18 @@ def build_live_bundle(
     return {
         "market_date": end_day.isoformat(),
         "data_mode": "live",
-        "data_sources": ["pykrx", "naver_stock_api"],
+        "data_sources": ["pykrx", "naver_stock_api"] + (["opendart"] if dart is not None else []),
         "universe_count": len(master),
         "stocks": [entry["stock"] for entry in entries],
         "reference_observations": reference_observations,
         "backtest_periods": backtest_periods,
         "retrospective_period_label": "최근 52주 (KRX·네이버 증권 수집 데이터)",
         "backtest_lookback_label": "120·180·240거래일 전 가격·수급 컷오프 (재무는 최신 프로필)",
-        "collection_stats": {"requested": len(master), "collected": len(entries), "skipped": failures},
+        "collection_stats": {
+            "requested": len(master),
+            "collected": len(entries),
+            "skipped": failures,
+            "dart_failures": dart_failures,
+        },
         "reference_groups": {"winners": len(winners), "controls": len(controls)},
     }

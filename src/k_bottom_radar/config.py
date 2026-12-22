@@ -42,6 +42,10 @@ class RadarConfig:
     stage4_earnings_yoy_growth_min_pct: float = 20.0
     stage4_weight: float = 35.0
     cache_dir: Path = Path("data/cache")
+    opendart_api_key: str | None = None
+    overhang_lookback_days: int = 365
+    overhang_max_events: int = 1
+    catalyst_lookback_days: int = 90
 
     @classmethod
     def from_env(cls) -> RadarConfig:
@@ -68,6 +72,10 @@ class RadarConfig:
             ),
             stage4_weight=_env_float("RADAR_STAGE4_WEIGHT", 35.0),
             cache_dir=Path(os.getenv("RADAR_CACHE_DIR", "data/cache")),
+            opendart_api_key=os.getenv("OPENDART_API_KEY") or None,
+            overhang_lookback_days=_env_int("RADAR_OVERHANG_LOOKBACK_DAYS", 365),
+            overhang_max_events=_env_int("RADAR_OVERHANG_MAX_EVENTS", 1),
+            catalyst_lookback_days=_env_int("RADAR_CATALYST_LOOKBACK_DAYS", 90),
         )
 
 

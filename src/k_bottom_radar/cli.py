@@ -77,13 +77,30 @@ def _build_snapshot(bundle: dict) -> RadarSnapshot:
             flow = dict(candidate["flow_20d"])
             flow["divergence_detected"] = flow_price_divergence_detected(stock)
             candidate["flow_20d"] = flow
+        evidence_reasons = list(analysis["evidence_reasons"])
+        event_summary = str(stock.get("shareholder_event_summary", "") or "").strip()
+        if stock.get("shareholder_event") and event_summary:
+            dart_reason = f"DART 공시: {event_summary}"
+            event_reason_index = next(
+                (
+                    index for index, reason in enumerate(evidence_reasons)
+                    if "주주환원/공시 촉매" in reason
+                ),
+                None,
+            )
+            if event_reason_index is not None:
+                evidence_reasons[event_reason_index] = dart_reason
+            elif len(evidence_reasons) < 4:
+                evidence_reasons.append(dart_reason)
+            elif evidence_reasons:
+                evidence_reasons[-1] = dart_reason
         candidate.update(
             {
                 "scores": scores,
                 "total_score": total,
                 "grade": grade_for_score(total),
                 "stage1_checks": analysis["stage1_checks"],
-                "evidence_reasons": analysis["evidence_reasons"],
+                "evidence_reasons": evidence_reasons,
                 "risk_notes": analysis["risk_notes"],
             }
         )
@@ -133,6 +150,7 @@ def run_command(
     markets: str = "KOSPI,KOSDAQ",
     max_stocks: int | None = None,
     cache_dir: Path | None = None,
+    disable_dart: bool = False,
 ) -> RadarSnapshot:
     """Run a prepared bundle, validate a snapshot, or use the sample fixture.
 
@@ -148,6 +166,7 @@ def run_command(
             markets=markets,
             max_stocks=max_stocks,
             cache_dir=str(cache_dir) if cache_dir is not None else None,
+            disable_dart=disable_dart,
         )
         snapshot = _build_snapshot(bundle)
     elif input_path is None:
@@ -187,6 +206,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run_parser.add_argument("--max-stocks", type=int, help="limit the live universe for quick runs")
     run_parser.add_argument("--cache-dir", type=Path, help="live response cache directory")
+    run_parser.add_argument(
+        "--disable-dart", action="store_true", help="skip OpenDART even when an API key is configured"
+    )
     validate_parser = subparsers.add_parser("validate", help="validate a snapshot JSON file")
     validate_parser.add_argument("--input", type=Path, required=True, help="snapshot JSON path")
     return parser
@@ -206,6 +228,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 markets=args.markets,
                 max_stocks=args.max_stocks,
                 cache_dir=args.cache_dir,
+                disable_dart=args.disable_dart,
             )
             print(
                 f"snapshot written: {args.output} "

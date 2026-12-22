@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import json
 import threading
@@ -112,6 +114,57 @@ class RateLimitedJsonClient:
                 except (requests.RequestException, ValueError) as exc:
                     last_error = exc
 
+            if attempt + 1 < self.max_attempts:
+                self._sleep(self.retry_backoff * (2**attempt))
+
+        raise RuntimeError(f"GET {url} failed after {self.max_attempts} attempts") from last_error
+
+    def get_bytes(
+        self,
+        url: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        namespace: str = "http-bytes",
+        cache_key: str | None = None,
+        cache_date: date | None = None,
+    ) -> bytes:
+        """GET a binary response with the same cache, rate limit, and retries.
+
+        Binary values are base64-encoded in the existing JSON cache so ZIP
+        downloads such as OpenDART's corpCode.xml can be reused by date.
+        """
+        key = cache_key or self._cache_key(url, params)
+        cached = self.cache.get(namespace, key, cache_date)
+        if isinstance(cached, Mapping) and isinstance(cached.get("base64"), str):
+            try:
+                return base64.b64decode(cached["base64"], validate=True)
+            except (ValueError, binascii.Error):
+                pass
+
+        last_error: Exception | None = None
+        for attempt in range(self.max_attempts):
+            with self._request_lock:
+                if self._last_request_at is not None:
+                    remaining = self.min_interval - (time.monotonic() - self._last_request_at)
+                    if remaining > 0:
+                        self._sleep(remaining)
+                self._last_request_at = time.monotonic()
+                try:
+                    response = self.session.get(url, params=params, timeout=20)
+                    status_code = getattr(response, "status_code", 200)
+                    if status_code == 429 or status_code >= 500:
+                        raise requests.HTTPError(f"retryable HTTP status {status_code}")
+                    response.raise_for_status()
+                    payload = bytes(response.content)
+                    self.cache.set(
+                        namespace,
+                        key,
+                        {"base64": base64.b64encode(payload).decode("ascii")},
+                        cache_date,
+                    )
+                    return payload
+                except (requests.RequestException, ValueError, TypeError, AttributeError) as exc:
+                    last_error = exc
             if attempt + 1 < self.max_attempts:
                 self._sleep(self.retry_backoff * (2**attempt))
 
