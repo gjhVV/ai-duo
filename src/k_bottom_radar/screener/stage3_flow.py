@@ -37,6 +37,23 @@ def _price_change_and_flow_slope(stock: Mapping[str, Any]) -> tuple[float | None
     return change, slope
 
 
+def flow_price_divergence_detected(stock: Mapping[str, Any]) -> bool:
+    """Return the same divergence decision used by stage 3 and the UI contract."""
+    flow20 = stock.get("flow_20d")
+    flow20 = flow20 if isinstance(flow20, Mapping) else stock
+    price_change, flow_slope = _price_change_and_flow_slope(stock)
+    if price_change is None:
+        price_change = number(stock.get("price_change_20d_pct"), float("nan"))
+    if flow_slope is None:
+        flow_slope = number(stock.get("smart_flow_slope_20d"), float("nan"))
+    return (
+        price_change == price_change
+        and -5 <= price_change <= 12
+        and flow_slope == flow_slope
+        and flow_slope > 0
+    ) or bool(get_metric(flow20, "divergence_detected", default=False))
+
+
 def score_stage3(stock: Mapping[str, Any], config: RadarConfig = DEFAULT_CONFIG) -> StageResult:
     """Score normalized 20-day flow (16), twin-buy persistence (11), divergence (8)."""
     flow20 = stock.get("flow_20d")
@@ -81,17 +98,7 @@ def score_stage3(stock: Mapping[str, Any], config: RadarConfig = DEFAULT_CONFIG)
         risks.append(f"쌍끌이 매수는 {twin_days}일로 기준 {config.stage3_twin_buy_days_min}일에 못 미칩니다.")
     twin_score = min(11.0, twin_score)
 
-    price_change, flow_slope = _price_change_and_flow_slope(stock)
-    if price_change is None:
-        price_change = number(stock.get("price_change_20d_pct"), float("nan"))
-    if flow_slope is None:
-        flow_slope = number(stock.get("smart_flow_slope_20d"), float("nan"))
-    divergence = (
-        price_change == price_change
-        and -5 <= price_change <= 12
-        and flow_slope == flow_slope
-        and flow_slope > 0
-    ) or bool(get_metric(flow20, "divergence_detected", default=False))
+    divergence = flow_price_divergence_detected(stock)
     divergence_score = 8.0 if divergence else 0.0
     if divergence:
         evidence.append("주가가 바닥권에서 횡보하는 동안 누적 외인·기관 수급은 우상향했습니다.")

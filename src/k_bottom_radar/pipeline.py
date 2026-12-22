@@ -1,0 +1,639 @@
+"""Live KRX/Naver collection and normalized screener feature construction."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from datetime import date, datetime, timedelta
+import logging
+import math
+import re
+from statistics import pstdev
+from typing import Any, Iterable, Mapping, Sequence
+
+from .analysis.retrospective import classify_reference_groups
+from .collectors.cache import JsonCache
+from .collectors.krx import KRXCollector
+from .collectors.naver import NaverCollector
+from .config import DEFAULT_CONFIG
+from .screener import score_candidate
+from .screener.stage3_flow import flow_price_divergence_detected
+from .screener.stage1_filter import evaluate_stage1
+
+
+WON_PER_EOK = 100_000_000
+HISTORY_CALENDAR_DAYS = 430
+BACKTEST_TRADING_DAY_OFFSETS = (240, 180, 120)
+LOGGER = logging.getLogger(__name__)
+
+
+def _as_date(value: date | datetime | str) -> date:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    text = str(value).strip()
+    if len(text) == 8 and text.isdigit():
+        return date(int(text[:4]), int(text[4:6]), int(text[6:8]))
+    return date.fromisoformat(text)
+
+
+def _row_date(value: Any) -> date | None:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if value is None:
+        return None
+    text = str(value).strip()
+    try:
+        return _as_date(text[:10] if len(text) >= 10 and "-" in text else text)
+    except (TypeError, ValueError):
+        return None
+
+
+def _finite(value: Any, default: float | None = None) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    return number if math.isfinite(number) else default
+
+
+def _daily_rows(values: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for raw in values:
+        day = _row_date(raw.get("date"))
+        close = _finite(raw.get("close", raw.get("종가")))
+        if day is None or close is None or close <= 0:
+            continue
+        volume = max(0.0, _finite(raw.get("volume", raw.get("거래량")), 0.0) or 0.0)
+        opening = _finite(raw.get("open", raw.get("시가")), close) or close
+        low = _finite(raw.get("low", raw.get("저가")), close) or close
+        high = _finite(raw.get("high", raw.get("고가")), close) or close
+        trading_value = _finite(raw.get("trading_value", raw.get("거래대금")))
+        if trading_value is None or trading_value <= 0:
+            trading_value = close * volume
+        rows.append(
+            {
+                "date": day,
+                "open": max(1.0, opening),
+                "high": max(close, high),
+                "low": min(close, low),
+                "close": close,
+                "volume": volume,
+                "trading_value": max(0.0, trading_value),
+                "market_cap": _finite(raw.get("market_cap", raw.get("시가총액"))),
+            }
+        )
+    rows.sort(key=lambda row: row["date"])
+    # Duplicate dates occasionally occur in upstream frames; preserve the last row.
+    return list({row["date"]: row for row in rows}.values())
+
+
+def _flow_rows(values: Iterable[Mapping[str, Any]]) -> dict[date, dict[str, float]]:
+    result: dict[date, dict[str, float]] = {}
+    for raw in values:
+        day = _row_date(raw.get("date"))
+        if day is None:
+            continue
+        result[day] = {
+            "foreign": (_finite(raw.get("foreign"), 0.0) or 0.0) / WON_PER_EOK,
+            "institutional": (_finite(raw.get("institutional"), 0.0) or 0.0) / WON_PER_EOK,
+            "individual": (_finite(raw.get("individual"), 0.0) or 0.0) / WON_PER_EOK,
+        }
+    return result
+
+
+def _is_common_stock(name: str, profile: Mapping[str, Any]) -> bool:
+    explicit = profile.get("is_common_stock")
+    if explicit is not None:
+        return bool(explicit)
+    security_type = str(profile.get("security_type", profile.get("stock_type", "")) or "")
+    combined = f"{name} {security_type}".upper()
+    excluded = (
+        "SPAC", "ETF", "ETN", "REIT", "리츠", "스팩", "기업인수목적", "우선주", "PREFERRED",
+        "KODEX", "TIGER", "ACE ", "RISE ", "SOL ", "HANARO", "KOSEF", "ARIRANG", "PLUS ",
+        "TIMEFOLIO", "WOORI ", "KIWOOM ", "1Q ",
+    )
+    if any(term.upper() in combined for term in excluded):
+        return False
+    # Korean preferred-share names commonly end in 우, 우B/C, or 2우B.
+    if re.search(r"(?:\d+)?우(?:[A-Z])?$", name.strip(), re.IGNORECASE):
+        return False
+    return True
+
+
+def _market_cap_eok(daily: Sequence[Mapping[str, Any]], naver_row: Mapping[str, Any]) -> float:
+    for row in reversed(daily):
+        value = _finite(row.get("market_cap"))
+        if value is not None and value > 0:
+            return value / WON_PER_EOK
+    explicit_eok = _finite(naver_row.get("market_cap_eok"))
+    if explicit_eok is not None:
+        return max(0.0, explicit_eok)
+    fallback = _finite(naver_row.get("market_cap"))
+    if fallback is None or fallback <= 0:
+        return 0.0
+    # Naver's list API returns market value in 억 on some endpoints and won on
+    # others. Large won values are unambiguous; smaller values are already 억.
+    return fallback / WON_PER_EOK if fallback >= WON_PER_EOK else fallback
+
+
+def _rolling_volume_ratio(rows: Sequence[Mapping[str, Any]], index: int) -> float:
+    previous = [float(row["volume"]) for row in rows[max(0, index - 20):index]]
+    average = sum(previous) / len(previous) if previous else 0.0
+    return float(rows[index]["volume"]) / average if average > 0 else 0.0
+
+
+def _build_stock_features(
+    master: Mapping[str, Any],
+    daily: Sequence[Mapping[str, Any]],
+    flow_by_day: Mapping[date, Mapping[str, float]],
+    profile: Mapping[str, Any],
+    naver_row: Mapping[str, Any],
+    *,
+    end_index: int | None = None,
+) -> dict[str, Any] | None:
+    """Build screener inputs using no price/flow rows after ``end_index``."""
+    bars = list(daily[:end_index + 1] if end_index is not None else daily)
+    if len(bars) < 10:
+        return None
+    recent_252 = bars[-252:]
+    closes = [float(row["close"]) for row in bars]
+    volumes = [float(row["volume"]) for row in bars]
+    current = bars[-1]
+    daily_change = (
+        (float(current["close"]) / float(bars[-2]["close"]) - 1) * 100
+        if len(bars) > 1 and float(bars[-2]["close"]) > 0 else 0.0
+    )
+    price = closes[-1]
+    market_cap_eok = _market_cap_eok(bars, naver_row)
+    low_price = min(float(row["low"]) for row in recent_252)
+    high_price = max(float(row["high"]) for row in recent_252)
+    # Naver reports only its current 52-week bounds. Historical cutoffs must
+    # derive bounds from bars available at that cutoff to avoid price lookahead.
+    if end_index is None:
+        profile_low = _finite(profile.get("week52_low"))
+        profile_high = _finite(profile.get("week52_high"))
+        if profile_low is not None and profile_low > 0:
+            low_price = profile_low
+        if profile_high is not None and profile_high > 0:
+            high_price = profile_high
+    low_distance = (price / low_price - 1) * 100 if low_price > 0 else 0.0
+    high_distance = (price / high_price - 1) * 100 if high_price > 0 else 0.0
+
+    trailing20 = bars[-20:]
+    trailing60 = bars[-60:]
+    avg_value_20d = sum(float(row["trading_value"]) for row in trailing20) / len(trailing20) / WON_PER_EOK
+    avg_volume20 = sum(float(row["volume"]) for row in trailing20) / len(trailing20)
+    ratio = _rolling_volume_ratio(bars, len(bars) - 1)
+    std20 = pstdev([float(row["volume"]) for row in trailing20]) if len(trailing20) > 1 else 0.0
+    std60 = pstdev([float(row["volume"]) for row in trailing60]) if len(trailing60) > 1 else 0.0
+    ma20 = sum(closes[-20:]) / 20 if len(closes) >= 20 else 0.0
+    ma60 = sum(closes[-60:]) / 60 if len(closes) >= 60 else 0.0
+    previous_ma20 = sum(closes[-40:-20]) / 20 if len(closes) >= 40 else None
+    ma20_slope_positive = previous_ma20 is not None and ma20 > previous_ma20
+
+    recent_days = [row["date"] for row in trailing20]
+    flow20_rows = [flow_by_day.get(day, {}) for day in recent_days]
+    prior_rows = [flow_by_day.get(row["date"], {}) for row in bars[-40:-20]]
+    foreign20 = sum(float(row.get("foreign", 0.0)) for row in flow20_rows)
+    inst20 = sum(float(row.get("institutional", 0.0)) for row in flow20_rows)
+    retail20 = sum(float(row.get("individual", 0.0)) for row in flow20_rows)
+    prior_smart = sum(
+        float(row.get("foreign", 0.0)) + float(row.get("institutional", 0.0))
+        for row in prior_rows
+    )
+    smart_pct = (foreign20 + inst20) / market_cap_eok * 100 if market_cap_eok > 0 else 0.0
+    twin_days = sum(
+        float(row.get("foreign", 0.0)) > 0 and float(row.get("institutional", 0.0)) > 0
+        for row in flow20_rows
+    )
+    flow_turnaround = prior_smart < 0 < foreign20 + inst20
+    cumulative = 0.0
+    price_series: list[dict[str, Any]] = []
+    for row in trailing20:
+        flow = flow_by_day.get(row["date"], {})
+        cumulative += float(flow.get("foreign", 0.0)) + float(flow.get("institutional", 0.0))
+        price_series.append(
+            {
+                "date": row["date"].strftime("%m-%d"),
+                "close": int(round(float(row["close"]))),
+                "cum_smart_flow_eok": round(cumulative, 4),
+            }
+        )
+    recent_bars: list[dict[str, Any]] = []
+    first_recent = max(0, len(bars) - 10)
+    for index in range(first_recent, len(bars)):
+        row = bars[index]
+        recent_bars.append(
+            {
+                "date": row["date"].isoformat(),
+                "open": int(round(float(row["open"]))),
+                "close": int(round(float(row["close"]))),
+                "volume": int(round(float(row["volume"]))),
+                "volume_ratio_20d": round(_rolling_volume_ratio(bars, index), 4),
+            }
+        )
+
+    name = str(master.get("name") or profile.get("name") or naver_row.get("name") or master.get("ticker"))
+    sector = str(profile.get("sector") or naver_row.get("sector") or "업종 미분류")
+    status = str(profile.get("listing_status", profile.get("status", "NORMAL")) or "NORMAL")
+    normal_listing = bool(profile.get("normal_listing", True)) and not bool(profile.get("trading_halted", False))
+    normal_listing = normal_listing and not any(term in status.upper() for term in ("HALT", "SUSPEND", "관리", "거래정지"))
+    if float(current["volume"]) <= 0:
+        normal_listing = False
+    debt = _finite(profile.get("debt_ratio_pct"))
+    profile_values = {
+        "per": _finite(profile.get("per")),
+        "pbr": _finite(profile.get("pbr")),
+        "roe_pct": _finite(profile.get("roe_pct")),
+        "debt_ratio_pct": debt,
+        "op_margin_pct": _finite(profile.get("op_margin_pct")),
+        "turnaround_label": str(profile.get("turnaround_label") or "자료 부족"),
+    }
+    # A current-window low or a sharp five-day drop is an explicit stage-2 risk.
+    prior_lows = [float(row["low"]) for row in recent_252[:-1]]
+    new_52w_low = bool(prior_lows and float(current["low"]) <= min(prior_lows))
+    five_day_change = (price / closes[-6] - 1) * 100 if len(closes) >= 6 and closes[-6] > 0 else 0.0
+
+    stock: dict[str, Any] = {
+        "ticker": str(master.get("ticker", "")).zfill(6),
+        "name": name,
+        "market": str(master.get("market", "KOSPI")).upper(),
+        "sector": sector,
+        "current_price": int(round(price)),
+        "change_1d_pct": (
+            round(daily_change, 4)
+            if end_index is not None
+            else (_finite(naver_row.get("change_1d_pct"), daily_change) or 0.0)
+        ),
+        "market_cap_eok": int(round(market_cap_eok)),
+        "avg_value_20d_eok": round(avg_value_20d, 4),
+        "dist_from_52w_low_pct": round(low_distance, 4),
+        "dist_from_52w_high_pct": round(high_distance, 4),
+        "volume_ratio_20d": round(ratio, 4),
+        "recent_bars": recent_bars,
+        "volume_std_20d": round(std20, 4),
+        "volume_std_60d": round(std60, 4),
+        "ma20": round(ma20, 4),
+        "ma60": round(ma60, 4),
+        "ma20_slope_positive": ma20_slope_positive,
+        "above_ma60": bool(ma60 > 0 and price >= ma60),
+        "new_52w_low": new_52w_low,
+        "sharp_fall_after_low": five_day_change <= -10,
+        "flow_20d": {
+            "foreign_eok": round(foreign20, 4),
+            "inst_eok": round(inst20, 4),
+            "retail_eok": round(retail20, 4),
+            "smart_money_mcap_pct": round(smart_pct, 4),
+            "twin_buy_days": int(twin_days),
+            "divergence_detected": False,
+        },
+        "prior_foreign_20d_eok": round(sum(float(row.get("foreign", 0.0)) for row in prior_rows), 4),
+        "prior_inst_20d_eok": round(sum(float(row.get("institutional", 0.0)) for row in prior_rows), 4),
+        "flow_turnaround": flow_turnaround,
+        "price_series": price_series,
+        "sector_context": {
+            "leader_name": name,
+            "leader_ticker": str(master.get("ticker", "")).zfill(6),
+            "leader_dist_52w_high_pct": round(high_distance, 4),
+            "catchup_gap_pct": 0.0,
+            "sector_high_count": 0,
+        },
+        "fundamentals": profile_values,
+        "normal_listing": normal_listing,
+        "listing_status": status,
+        "is_common_stock": _is_common_stock(name, profile),
+        "security_type": str(profile.get("security_type", "common")),
+        "consecutive_operating_loss_years": int(
+            _finite(profile.get("consecutive_operating_loss_years"), 0.0) or 0
+        ),
+        "capital_impaired": bool(profile.get("capital_impaired", False)),
+        "overhang_safe": bool(profile.get("overhang_safe", True)),
+        "debt_ratio_pct": debt,
+        "earnings_turnaround": bool(profile.get("earnings_turnaround", False)),
+        "yoy_op_profit_growth_pct": _finite(profile.get("yoy_op_profit_growth_pct")),
+        "op_margin_change_qoq_pct": _finite(profile.get("op_margin_change_qoq_pct")),
+        "shareholder_event": bool(profile.get("shareholder_event", False)),
+        "naver_url": f"https://stock.naver.com/domestic/stock/{str(master.get('ticker', '')).zfill(6)}/price",
+    }
+    stock["flow_20d"]["divergence_detected"] = flow_price_divergence_detected(stock)
+    return stock
+
+
+def _assign_sector_context(entries: Sequence[dict[str, Any]]) -> None:
+    sectors: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for entry in entries:
+        sectors[str(entry["stock"].get("sector") or "업종 미분류")].append(entry)
+    for sector_entries in sectors.values():
+        leader = max(
+            sector_entries,
+            key=lambda item: (
+                int(item["stock"].get("market_cap_eok", 0)),
+                float(item["stock"].get("dist_from_52w_low_pct", 0)),
+            ),
+        )
+        leader_stock = leader["stock"]
+        high_count = sum(
+            float(item["stock"].get("dist_from_52w_high_pct", -100)) >= -5
+            for item in sector_entries
+        )
+        leader_low = float(leader_stock.get("dist_from_52w_low_pct", 0))
+        leader_high = float(leader_stock.get("dist_from_52w_high_pct", -100))
+        for entry in sector_entries:
+            stock = entry["stock"]
+            own_low = float(stock.get("dist_from_52w_low_pct", 0))
+            stock["sector_context"] = {
+                "leader_name": str(leader_stock["name"]),
+                "leader_ticker": str(leader_stock["ticker"]).zfill(6),
+                "leader_dist_52w_high_pct": round(leader_high, 4),
+                "catchup_gap_pct": round(max(0.0, leader_low - own_low), 4),
+                "sector_high_count": high_count,
+            }
+
+
+def _reference_observation(entry: Mapping[str, Any]) -> dict[str, Any] | None:
+    daily = entry["daily"]
+    flow_by_day = entry["flows"]
+    if len(daily) < 61:
+        return None
+    window_start = max(0, len(daily) - 252)
+    low_index = min(range(window_start, len(daily)), key=lambda index: float(daily[index]["low"]))
+    current_stock = entry["stock"]
+    low_row = daily[low_index]
+    future_index = low_index + 60
+    return60 = None
+    if future_index < len(daily):
+        low_close = float(low_row["close"])
+        if low_close > 0:
+            return60 = round((float(daily[future_index]["close"]) / low_close - 1) * 100, 4)
+    window: list[dict[str, Any]] = []
+    cumulative = 0.0
+    for index in range(max(0, low_index - 30), min(len(daily), low_index + 31)):
+        row = daily[index]
+        flow = flow_by_day.get(row["date"], {})
+        cumulative += float(flow.get("foreign", 0.0)) + float(flow.get("institutional", 0.0))
+        prior = daily[max(0, index - 20):index]
+        avg_volume = sum(float(item["volume"]) for item in prior) / len(prior) if prior else 0.0
+        closes = [float(item["close"]) for item in daily[max(0, index - 59):index + 1]]
+        ma20 = sum(closes[-20:]) / 20 if len(closes) >= 20 else 0.0
+        previous_ma20 = sum(closes[-40:-20]) / 20 if len(closes) >= 40 else None
+        window.append(
+            {
+                "relative_day": index - low_index,
+                "date": row["date"].isoformat(),
+                "open": int(round(float(row["open"]))),
+                "close": int(round(float(row["close"]))),
+                "volume_ratio_20d": float(row["volume"]) / avg_volume if avg_volume else 0.0,
+                "close_above_ma20": bool(ma20 > 0 and float(row["close"]) >= ma20),
+                "ma20_slope_positive": previous_ma20 is not None and ma20 > previous_ma20,
+                "foreign_eok": round(float(flow.get("foreign", 0.0)), 4),
+                "inst_eok": round(float(flow.get("institutional", 0.0)), 4),
+                "retail_eok": round(float(flow.get("individual", 0.0)), 4),
+                "cum_smart_flow_eok": round(cumulative, 4),
+                "market_cap_eok": int(round(_market_cap_eok(daily[:index + 1], entry["naver_row"]))),
+            }
+        )
+    t0_features = _build_stock_features(
+        entry["master"], daily, flow_by_day, entry["profile"], entry["naver_row"], end_index=low_index
+    )
+    stage1_passed = bool(t0_features and evaluate_stage1(t0_features).passed)
+    return {
+        "ticker": current_stock["ticker"],
+        "name": current_stock["name"],
+        "stage1_passed": stage1_passed,
+        "dist_from_52w_high_pct": current_stock["dist_from_52w_high_pct"],
+        "dist_from_52w_low_pct": current_stock["dist_from_52w_low_pct"],
+        "hit_52w_low": True,
+        "return_60d_pct": return60,
+        "market_cap_eok": int(round(_market_cap_eok(daily[:low_index + 1], entry["naver_row"]))),
+        "window": window,
+    }
+
+
+def _benchmark_history(
+    krx: KRXCollector, start_day: date, end_day: date, logger: logging.Logger
+) -> dict[date, float]:
+    method = getattr(krx, "get_index_daily_market_data", None)
+    if method is None:
+        return {}
+    try:
+        values = method("KOSPI", start_day, end_day)
+    except Exception as exc:  # index data is supplementary; stock collection can still run.
+        logger.warning("KOSPI benchmark collection failed: %s", exc)
+        return {}
+    result: dict[date, float] = {}
+    for row in values:
+        if not isinstance(row, Mapping):
+            continue
+        day = _row_date(row.get("date"))
+        close = _finite(row.get("close"))
+        if day and close is not None and close > 0:
+            result[day] = close
+    return result
+
+
+def _make_backtest_periods(
+    entries: Sequence[dict[str, Any]], benchmark: Mapping[date, float]
+) -> list[dict[str, Any]]:
+    periods: list[dict[str, Any]] = []
+    if not entries:
+        return periods
+    for offset in BACKTEST_TRADING_DAY_OFFSETS:
+        historical: list[dict[str, Any]] = []
+        for entry in entries:
+            daily = entry["daily"]
+            anchor_index = len(daily) - offset - 1
+            if anchor_index < 60 or anchor_index + 60 >= len(daily):
+                continue
+            stock = _build_stock_features(
+                entry["master"], daily, entry["flows"], entry["profile"], entry["naver_row"],
+                end_index=anchor_index,
+            )
+            if stock is not None:
+                historical.append({"entry": entry, "stock": stock, "anchor_index": anchor_index})
+        _assign_sector_context(historical)
+        picks: list[dict[str, Any]] = []
+        for item in historical:
+            entry = item["entry"]
+            bars = entry["daily"]
+            anchor = item["anchor_index"]
+            analysis = score_candidate(item["stock"])
+            if not analysis["passed"]:
+                continue
+            start_close = float(bars[anchor]["close"])
+            if start_close <= 0:
+                continue
+            return20 = (float(bars[anchor + 20]["close"]) / start_close - 1) * 100
+            return60 = (float(bars[anchor + 60]["close"]) / start_close - 1) * 100
+            picks.append(
+                {
+                    "ticker": item["stock"]["ticker"],
+                    "score": round(float(analysis["total_score"]), 1),
+                    "return_20d_pct": round(return20, 4),
+                    "return_60d_pct": round(return60, 4),
+                }
+            )
+        picks.sort(key=lambda row: row["score"], reverse=True)
+        picks = picks[:20]
+        anchor_days = [
+            item["entry"]["daily"][item["anchor_index"]]["date"]
+            for item in historical
+        ]
+        period_day = max(anchor_days).isoformat() if anchor_days else ""
+        benchmark_return = 0.0
+        if period_day:
+            anchor_day = _as_date(period_day)
+            benchmark_days = sorted(day for day in benchmark if day >= anchor_day)
+            if benchmark_days:
+                first_day = benchmark_days[0]
+                later_days = [day for day in benchmark_days if day > first_day]
+                if first_day in benchmark and len(later_days) >= 60:
+                    end_day = later_days[59]
+                    first_close = benchmark[first_day]
+                    if first_close > 0:
+                        benchmark_return = (benchmark[end_day] / first_close - 1) * 100
+        if picks:
+            periods.append(
+                {
+                    "period": period_day,
+                    "picks": picks,
+                    "kospi_return_60d_pct": round(benchmark_return, 4),
+                }
+            )
+    return periods
+
+
+def _selected_markets(markets: str | Iterable[str]) -> tuple[str, ...]:
+    values = markets.split(",") if isinstance(markets, str) else list(markets)
+    selected = tuple(dict.fromkeys(str(value).strip().upper() for value in values if str(value).strip()))
+    if not selected or any(value not in {"KOSPI", "KOSDAQ"} for value in selected):
+        raise ValueError("markets must be a comma-separated subset of KOSPI,KOSDAQ")
+    return selected
+
+
+def _latest_market_master(krx: KRXCollector, requested: date | None) -> tuple[date, list[dict[str, Any]]]:
+    if requested is not None:
+        master = krx.get_market_master(requested)
+        if not master:
+            raise ValueError(f"no KRX listings found for {requested.isoformat()}")
+        return requested, master
+    for days_back in range(0, 16):
+        day = date.today() - timedelta(days=days_back)
+        try:
+            master = krx.get_market_master(day)
+        except Exception:
+            if days_back == 15:
+                raise
+            continue
+        if master:
+            return day, master
+    raise RuntimeError("no recent KRX trading-day listing master found in the last 15 days")
+
+
+def build_live_bundle(
+    *,
+    krx_collector: KRXCollector | Any | None = None,
+    naver_collector: NaverCollector | Any | None = None,
+    market_date: date | datetime | str | None = None,
+    markets: str | Iterable[str] = ("KOSPI", "KOSDAQ"),
+    max_stocks: int | None = None,
+    cache_dir: str | None = None,
+    logger: logging.Logger | None = None,
+) -> dict[str, Any]:
+    """Collect a live universe and return a bundle understood by ``_build_snapshot``.
+
+    Collector dependencies are injectable for deterministic, network-free tests.
+    Individual ticker errors are logged and omitted so one bad upstream response
+    cannot prevent a usable daily snapshot.
+    """
+    log = logger or LOGGER
+    if max_stocks is not None and max_stocks < 1:
+        raise ValueError("max_stocks must be positive")
+    cache = JsonCache(cache_dir or str(DEFAULT_CONFIG.cache_dir))
+    krx = krx_collector or KRXCollector(cache=cache)
+    naver = naver_collector or NaverCollector(cache=cache)
+    selected_markets = _selected_markets(markets)
+    requested_day = _as_date(market_date) if market_date is not None else None
+    end_day, all_master = _latest_market_master(krx, requested_day)
+    master = [
+        dict(row)
+        for row in all_master
+        if str(row.get("market", "")).upper() in selected_markets
+    ]
+    if max_stocks is not None:
+        master = master[:max_stocks]
+    if not master:
+        raise ValueError("the selected markets contain no KRX listings")
+
+    naver_by_ticker: dict[str, dict[str, Any]] = {}
+    for market in selected_markets:
+        try:
+            listing_options: dict[str, Any] = {"cache_date": end_day}
+            if max_stocks is not None:
+                listing_options["max_pages"] = max(1, math.ceil(max_stocks / 100))
+            for row in naver.get_market_stocks(market, **listing_options):
+                if isinstance(row, Mapping) and row.get("ticker"):
+                    naver_by_ticker[str(row["ticker"]).zfill(6)] = dict(row)
+        except Exception as exc:
+            log.warning("Naver %s market listing collection failed: %s", market, exc)
+
+    start_day = end_day - timedelta(days=HISTORY_CALENDAR_DAYS)
+    entries: list[dict[str, Any]] = []
+    failures = 0
+    for master_row in master:
+        ticker = str(master_row.get("ticker", "")).zfill(6)
+        try:
+            daily = _daily_rows(krx.get_daily_market_data(ticker, start_day, end_day))
+            if len(daily) < 10:
+                raise ValueError(f"only {len(daily)} valid daily bars")
+            flows = _flow_rows(krx.get_investor_trading_value(ticker, start_day, end_day))
+            profile = naver.get_stock_profile(ticker, cache_date=end_day)
+            if not isinstance(profile, Mapping):
+                raise ValueError("Naver profile response is not an object")
+            naver_row = naver_by_ticker.get(ticker, {})
+            stock = _build_stock_features(master_row, daily, flows, profile, naver_row)
+            if stock is None:
+                raise ValueError("insufficient price history to build a candidate")
+            entries.append(
+                {
+                    "master": master_row,
+                    "daily": daily,
+                    "flows": flows,
+                    "profile": dict(profile),
+                    "naver_row": naver_row,
+                    "stock": stock,
+                }
+            )
+        except Exception as exc:
+            failures += 1
+            log.warning("Skipping %s (%s): %s", ticker, master_row.get("name", "unknown"), exc)
+    if not entries:
+        raise RuntimeError("live pipeline collected no usable stocks")
+
+    _assign_sector_context(entries)
+    reference_observations = [
+        observation for entry in entries
+        if (observation := _reference_observation(entry)) is not None
+    ]
+    winners, controls = classify_reference_groups(reference_observations)
+    benchmark = _benchmark_history(krx, start_day, end_day, log)
+    backtest_periods = _make_backtest_periods(entries, benchmark)
+    log.info(
+        "Live pipeline collected %d/%d tickers; skipped %d; reference samples %d winners/%d controls; backtest periods %d",
+        len(entries), len(master), failures, len(winners), len(controls), len(backtest_periods),
+    )
+    return {
+        "market_date": end_day.isoformat(),
+        "data_mode": "live",
+        "data_sources": ["pykrx", "naver_stock_api"],
+        "universe_count": len(master),
+        "stocks": [entry["stock"] for entry in entries],
+        "reference_observations": reference_observations,
+        "backtest_periods": backtest_periods,
+        "retrospective_period_label": "최근 52주 (KRX·네이버 증권 수집 데이터)",
+        "backtest_lookback_label": "120·180·240거래일 전 가격·수급 컷오프 (재무는 최신 프로필)",
+        "collection_stats": {"requested": len(master), "collected": len(entries), "skipped": failures},
+        "reference_groups": {"winners": len(winners), "controls": len(controls)},
+    }
