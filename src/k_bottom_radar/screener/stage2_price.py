@@ -16,12 +16,14 @@ def _bottom_position(stock: Mapping[str, Any], config: RadarConfig) -> tuple[flo
         return 0.0, [], ["52주 고점·저점 이격 데이터가 없어 바닥 위치를 확인해야 합니다."]
     if stock.get("new_52w_low") or stock.get("sharp_fall_after_low") or low_distance < 0:
         return 0.0, [], ["52주 신저가 갱신 또는 저점 이후 급락 위험이 있습니다."]
+    if high_distance > -15:
+        return 0.0, [], ["고점 대비 낙폭이 15% 미만이라 저가 매력 구간으로 보기 어렵습니다."]
     if config.stage2_low_distance_min_pct <= low_distance <= config.stage2_low_distance_max_pct:
         if high_distance <= config.stage2_high_distance_max_pct:
             return 12.0, [f"52주 저점 대비 +{low_distance:.1f}%로 바닥권이고 고점 대비 {high_distance:.1f}% 할인 구간입니다."], []
         if high_distance <= -15:
             return 6.0, [f"52주 저점 대비 +{low_distance:.1f}%로 바닥권이지만 고점 할인율은 기준보다 작습니다."], []
-        return 0.0, [], ["고점 대비 낙폭이 15% 미만이라 저가 매력 구간으로 보기 어렵습니다."]
+        return 0.0, [], ["고점 대비 낙폭이 충분하지 않습니다."]
     if 0 <= low_distance < config.stage2_low_distance_min_pct:
         edge = low_distance / max(config.stage2_low_distance_min_pct, 0.01)
         score = 4.0 + 4.0 * edge

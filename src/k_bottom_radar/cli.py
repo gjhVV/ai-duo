@@ -1,0 +1,176 @@
+"""Command-line entry points for snapshot generation and contract validation."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from datetime import datetime
+from pathlib import Path
+from typing import Sequence
+
+from pydantic import ValidationError
+
+from .analysis.backtest import run_backtest
+from .analysis.retrospective import analyze_retrospective, classify_reference_groups
+from .models import CandidateStock, RadarSnapshot
+from .screener import grade_for_score, score_candidate
+
+
+SAMPLE_PATH = Path(__file__).resolve().parents[2] / "data" / "radar_snapshot.sample.json"
+
+
+def _build_snapshot(bundle: dict) -> RadarSnapshot:
+    """Run scoring, retrospective calibration, and backtest on a prepared bundle.
+
+    Bundle format: ``stocks`` plus optional ``winners``, ``controls``, and
+    ``backtest_periods``. Each stock carries the contract candidate fields and
+    the normalized feature fields consumed by ``score_candidate``.
+    """
+    stocks = bundle.get("stocks")
+    if not isinstance(stocks, list):
+        raise ValueError("run input must contain a stocks array")
+    winners = bundle.get("winners", [])
+    controls = bundle.get("controls", [])
+    periods = bundle.get("backtest_periods", [])
+    references = bundle.get("reference_observations", [])
+    if not all(isinstance(rows, list) for rows in (winners, controls, periods, references)):
+        raise ValueError("winners, controls, reference_observations, and backtest_periods must be arrays")
+    if any(not isinstance(row, dict) for row in (*stocks, *winners, *controls, *references, *periods)):
+        raise ValueError("stock, retrospective, and backtest rows must be JSON objects")
+    if references and not winners and not controls:
+        winners, controls = classify_reference_groups(references)
+    retrospective = analyze_retrospective(
+        winners,
+        controls,
+        period_label=bundle.get("retrospective_period_label", "T0 ± 30거래일 역추적 분석"),
+    )
+    backtest = run_backtest(
+        periods,
+        lookback_label=bundle.get("backtest_lookback_label", "과거 기준일 워크포워드 검증"),
+    )
+    weights = retrospective.calibrated_weights.model_dump()
+    passed_stage1 = 0
+    stage2_count = stage3_count = 0
+    prepared: list[dict] = []
+    fields = set(CandidateStock.model_fields)
+    for stock in stocks:
+        analysis = score_candidate(stock)
+        if not analysis["passed"]:
+            continue
+        passed_stage1 += 1
+        raw_scores = analysis["scores"]
+        scores = {
+            "stage2_price": round(raw_scores["stage2_price"] / 30 * weights["stage2_price"], 1),
+            "stage3_flow": round(raw_scores["stage3_flow"] / 35 * weights["stage3_flow"], 1),
+            "stage4_catalyst": round(raw_scores["stage4_catalyst"] / 35 * weights["stage4_catalyst"], 1),
+        }
+        total = round(sum(scores.values()), 1)
+        if scores["stage2_price"] > 0:
+            stage2_count += 1
+        if scores["stage2_price"] > 0 and scores["stage3_flow"] > 0:
+            stage3_count += 1
+        candidate = {key: value for key, value in stock.items() if key in fields}
+        candidate.update(
+            {
+                "scores": scores,
+                "total_score": total,
+                "grade": grade_for_score(total),
+                "stage1_checks": analysis["stage1_checks"],
+                "evidence_reasons": analysis["evidence_reasons"],
+                "risk_notes": analysis["risk_notes"],
+            }
+        )
+        prepared.append(candidate)
+    prepared.sort(key=lambda candidate: candidate["total_score"], reverse=True)
+    prepared = prepared[:20]
+    for rank, candidate in enumerate(prepared, start=1):
+        candidate["rank"] = rank
+
+    market_date = bundle.get("market_date") or datetime.now().date().isoformat()
+    data_mode = bundle.get("data_mode", "sample")
+    return RadarSnapshot.model_validate(
+        {
+            "schema_version": "1.0.0",
+            "meta": {
+                "generated_at": datetime.now().astimezone().isoformat(),
+                "market_date": market_date,
+                "data_mode": data_mode,
+                "universe_count": len(stocks),
+                "passed_stage1_count": passed_stage1,
+                "final_candidate_count": len(prepared),
+                "data_sources": bundle.get("data_sources", []),
+            },
+            "funnel_stats": [
+                {"stage": "universe", "label": "전체 분석 대상", "count": len(stocks), "note": "입력 데이터 기준"},
+                {"stage": "stage1", "label": "1단계 지뢰 제거", "count": passed_stage1, "note": "상장·유형·시총·유동성·재무 게이트"},
+                {"stage": "stage2", "label": "2단계 바닥 초입", "count": stage2_count, "note": "가격·거래량·추세 점수 반영"},
+                {"stage": "stage3", "label": "3단계 수급 전환", "count": stage3_count, "note": "외인·기관 수급 및 다이버전스 반영"},
+                {"stage": "stage4", "label": "4단계 최종 후보", "count": len(prepared), "note": "업종·실적·밸류에이션 점수 상위 20개"},
+            ],
+            "retrospective": retrospective.model_dump(),
+            "backtest": backtest.model_dump(),
+            "candidates": prepared,
+        }
+    )
+
+
+def run_command(input_path: Path | None, output_path: Path) -> RadarSnapshot:
+    """Run a prepared bundle, validate a snapshot, or use the sample fixture.
+
+    ``--input`` may be a pipeline bundle (``stocks``/retrospective/backtest
+    inputs) or a prebuilt snapshot. Without it, the bundled fixture is written
+    unchanged and remains marked ``sample``.
+    """
+    if input_path is None:
+        snapshot = RadarSnapshot.model_validate_json(SAMPLE_PATH.read_text(encoding="utf-8"))
+    else:
+        payload = json.loads(input_path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("run input JSON must be an object")
+        if isinstance(payload, dict) and "stocks" in payload:
+            snapshot = _build_snapshot(payload)
+        else:
+            snapshot = RadarSnapshot.model_validate(payload)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = output_path.with_name(f".{output_path.name}.tmp")
+    temporary.write_text(snapshot.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    temporary.replace(output_path)
+    return snapshot
+
+
+def validate_command(input_path: Path) -> RadarSnapshot:
+    """Read and validate a saved snapshot against Pydantic contract v1.0.0."""
+    return RadarSnapshot.model_validate_json(input_path.read_text(encoding="utf-8"))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="k_bottom_radar")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    run_parser = subparsers.add_parser("run", help="validate and write a snapshot")
+    run_parser.add_argument("--input", type=Path, help="prepared snapshot input (default: sample fixture)")
+    run_parser.add_argument("--output", type=Path, required=True, help="snapshot output path")
+    validate_parser = subparsers.add_parser("validate", help="validate a snapshot JSON file")
+    validate_parser.add_argument("--input", type=Path, required=True, help="snapshot JSON path")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        if args.command == "run":
+            snapshot = run_command(args.input, args.output)
+            print(
+                f"snapshot written: {args.output} "
+                f"(mode={snapshot.meta.data_mode}, candidates={len(snapshot.candidates)})"
+            )
+        else:
+            snapshot = validate_command(args.input)
+            print(
+                f"snapshot valid: {args.input} "
+                f"(schema={snapshot.schema_version}, candidates={len(snapshot.candidates)})"
+            )
+    except (OSError, ValidationError, ValueError, TypeError, KeyError) as exc:
+        print(f"k_bottom_radar: {exc}", file=sys.stderr)
+        return 2
+    return 0
