@@ -1,0 +1,797 @@
+{
+  "schema_version": "1.0.0",
+  "meta": {
+    "generated_at": "2026-12-22T15:40:00+09:00",
+    "market_date": "2026-12-22",
+    "data_mode": "sample",
+    "universe_count": 2642,
+    "passed_stage1_count": 1418,
+    "final_candidate_count": 8,
+    "data_sources": [
+      "sample_fixture (schema v1.0.0)",
+      "target: pykrx + naver_stock_api + opendart"
+    ]
+  },
+  "funnel_stats": [
+    {
+      "stage": "universe",
+      "label": "전체 상장 종목",
+      "count": 2642,
+      "note": "KOSPI · KOSDAQ 전 종목"
+    },
+    {
+      "stage": "stage1",
+      "label": "1단계 지뢰 제거",
+      "count": 1418,
+      "note": "시총 500억↑ · 거래대금 5억↑ · 재무/부채 통과"
+    },
+    {
+      "stage": "stage2",
+      "label": "2단계 바닥 초입",
+      "count": 214,
+      "note": "52주 저점 +5~25% · 고점 대비 -30%↓ · 거래량/20일선"
+    },
+    {
+      "stage": "stage3",
+      "label": "3단계 수급 전환",
+      "count": 42,
+      "note": "시총 대비 외인·기관 순매수 전환 & 쌍끌이"
+    },
+    {
+      "stage": "stage4",
+      "label": "4단계 최종 후보",
+      "count": 8,
+      "note": "업종 신고가 키맞추기 · 실적 턴어라운드 검증"
+    }
+  ],
+  "retrospective": {
+    "period_label": "최근 52주 샘플 보정 (2025.12 ~ 2026.12)",
+    "window_label": "52주 최저가 T0 기준 -30D ~ +30D 거래일",
+    "winner_count": 124,
+    "control_count": 386,
+    "calibrated_weights": {
+      "stage2_price": 28.0,
+      "stage3_flow": 37.5,
+      "stage4_catalyst": 34.5
+    },
+    "signals": [
+      {
+        "id": "smart_money_turn",
+        "name": "시총 대비 외인·기관 순매수 전환 (+0.5%↑)",
+        "stage": "stage3",
+        "winner_rate_pct": 74.2,
+        "control_rate_pct": 21.8,
+        "lift": 3.4,
+        "weight_delta": 2.5,
+        "insight": "신고가 달성 종목 4개 중 3개는 바닥 직후 20거래일 내 시총 대비 유의미한 외인·기관 순매수가 선행됨."
+      },
+      {
+        "id": "sector_leader_high",
+        "name": "동일 업종 대장주 52주 신고가 선행",
+        "stage": "stage4",
+        "winner_rate_pct": 66.9,
+        "control_rate_pct": 23.1,
+        "lift": 2.9,
+        "weight_delta": 1.5,
+        "insight": "업종 대장주가 먼저 신고가를 돌파한 뒤 재무가 건전한 2~3등주가 바닥에서 키맞추기로 급반등하는 빈도가 매우 높음."
+      },
+      {
+        "id": "flow_price_divergence",
+        "name": "주가 횡보 + 누적 수급 우상향 다이버전스",
+        "stage": "stage3",
+        "winner_rate_pct": 58.1,
+        "control_rate_pct": 20.5,
+        "lift": 2.83,
+        "weight_delta": 1.0,
+        "insight": "주가가 아직 저점권에 묶여 있는 동안 큰손이 조용히 매집한 종목의 60일 반등 탄력이 가장 강함."
+      },
+      {
+        "id": "earnings_turnaround",
+        "name": "분기 영업이익 흑자전환 또는 YoY +20%↑",
+        "stage": "stage4",
+        "winner_rate_pct": 62.1,
+        "control_rate_pct": 26.4,
+        "lift": 2.35,
+        "weight_delta": 0.5,
+        "insight": "수급 전환에 실적 개선 명분이 결합될 때 반짝 반등이 아닌 추세적 신고가로 이어짐."
+      },
+      {
+        "id": "volume_breakout",
+        "name": "거래량 건조 후 2.0배↑ 기준봉 출현",
+        "stage": "stage2",
+        "winner_rate_pct": 71.0,
+        "control_rate_pct": 33.9,
+        "lift": 2.09,
+        "weight_delta": -0.5,
+        "insight": "단독 거래량 급증은 대조군에서도 3분의 1 수준으로 발생하므로 수급·업종 조건과 반드시 결합해야 함."
+      },
+      {
+        "id": "twin_buy_streak",
+        "name": "20거래일 내 외인·기관 쌍끌이 4일 이상",
+        "stage": "stage3",
+        "winner_rate_pct": 51.6,
+        "control_rate_pct": 18.4,
+        "lift": 2.8,
+        "weight_delta": 1.0,
+        "insight": "외국인과 기관이 동시에 매수에 가담할 때 바닥 이탈 실패 확률이 크게 낮아짐."
+      },
+      {
+        "id": "ma20_reclaim",
+        "name": "20일 이동평균선 돌파 & 기울기 양전환",
+        "stage": "stage2",
+        "winner_rate_pct": 79.8,
+        "control_rate_pct": 44.3,
+        "lift": 1.8,
+        "weight_delta": -1.5,
+        "insight": "필수적인 확인 조건이지만 단독 변별력은 낮아 필터·보조 점수로 활용하는 것이 적합함."
+      }
+    ]
+  },
+  "backtest": {
+    "lookback_label": "최근 12개월 월간 워크포워드 시뮬레이션 (샘플 예시)",
+    "sample_picks": 112,
+    "hit_rate_20d_pct": 61.6,
+    "hit_rate_60d_pct": 68.8,
+    "avg_return_60d_pct": 18.4,
+    "kospi_benchmark_60d_pct": 4.7,
+    "max_drawdown_pct": -11.2
+  },
+  "candidates": [
+    {
+      "rank": 1,
+      "ticker": "042700",
+      "name": "한미반도체(샘플)",
+      "market": "KOSPI",
+      "sector": "반도체장비",
+      "current_price": 84200,
+      "change_1d_pct": 3.44,
+      "market_cap_eok": 81300,
+      "avg_value_20d_eok": 684.5,
+      "dist_from_52w_low_pct": 14.6,
+      "dist_from_52w_high_pct": -41.2,
+      "volume_ratio_20d": 2.65,
+      "total_score": 88.5,
+      "grade": "S",
+      "scores": {
+        "stage2_price": 26.5,
+        "stage3_flow": 32.0,
+        "stage4_catalyst": 30.0
+      },
+      "stage1_checks": {
+        "normal_listing": true,
+        "liquidity_ok": true,
+        "financial_safe": true,
+        "debt_ok": true,
+        "overhang_safe": true
+      },
+      "flow_20d": {
+        "foreign_eok": 842.0,
+        "inst_eok": 516.0,
+        "retail_eok": -1310.0,
+        "smart_money_mcap_pct": 1.67,
+        "twin_buy_days": 8,
+        "divergence_detected": true
+      },
+      "sector_context": {
+        "leader_name": "SK하이닉스",
+        "leader_ticker": "000660",
+        "leader_dist_52w_high_pct": -1.8,
+        "catchup_gap_pct": 39.4,
+        "sector_high_count": 6
+      },
+      "fundamentals": {
+        "per": 18.4,
+        "pbr": 4.12,
+        "roe_pct": 24.8,
+        "debt_ratio_pct": 34.2,
+        "op_margin_pct": 31.5,
+        "turnaround_label": "YoY 영업이익 +34% 회복"
+      },
+      "price_series": [
+        { "date": "11-25", "close": 74500, "cum_smart_flow_eok": -40 },
+        { "date": "11-26", "close": 73800, "cum_smart_flow_eok": -10 },
+        { "date": "11-27", "close": 73500, "cum_smart_flow_eok": 45 },
+        { "date": "11-28", "close": 74100, "cum_smart_flow_eok": 110 },
+        { "date": "12-01", "close": 74400, "cum_smart_flow_eok": 165 },
+        { "date": "12-02", "close": 74900, "cum_smart_flow_eok": 230 },
+        { "date": "12-03", "close": 74600, "cum_smart_flow_eok": 310 },
+        { "date": "12-04", "close": 75400, "cum_smart_flow_eok": 395 },
+        { "date": "12-05", "close": 76100, "cum_smart_flow_eok": 470 },
+        { "date": "12-08", "close": 75800, "cum_smart_flow_eok": 555 },
+        { "date": "12-09", "close": 76900, "cum_smart_flow_eok": 620 },
+        { "date": "12-10", "close": 77400, "cum_smart_flow_eok": 705 },
+        { "date": "12-11", "close": 77900, "cum_smart_flow_eok": 790 },
+        { "date": "12-12", "close": 78600, "cum_smart_flow_eok": 865 },
+        { "date": "12-15", "close": 79200, "cum_smart_flow_eok": 950 },
+        { "date": "12-16", "close": 80100, "cum_smart_flow_eok": 1035 },
+        { "date": "12-17", "close": 80800, "cum_smart_flow_eok": 1120 },
+        { "date": "12-18", "close": 81100, "cum_smart_flow_eok": 1205 },
+        { "date": "12-19", "close": 81400, "cum_smart_flow_eok": 1280 },
+        { "date": "12-22", "close": 84200, "cum_smart_flow_eok": 1358 }
+      ],
+      "evidence_reasons": [
+        "52주 저점 대비 +14.6% 바닥 탈출 초입이며 고점 대비 -41.2% 할인 구간 유지",
+        "최근 20거래일 외인(+842억)·기관(+516억) 합산 순매수가 시총 대비 +1.67%로 강한 매집 시그널",
+        "업종 대장주(SK하이닉스)가 52주 신고가권(-1.8%)에 진입한 가운데 키맞추기 갭 39.4%p 존재",
+        "20일 평균 대비 2.65배 거래량 기준봉과 함께 20일 이동평균선 돌파 확인"
+      ],
+      "risk_notes": [
+        "PBR 4.1배로 절대 저평가 구간은 아니므로 업종 대장주 추세 훼손 시 변동성 확대 유의"
+      ],
+      "naver_url": "https://stock.naver.com/domestic/stock/042700/price"
+    },
+    {
+      "rank": 2,
+      "ticker": "010120",
+      "name": "LS ELECTRIC(샘플)",
+      "market": "KOSPI",
+      "sector": "전력기기",
+      "current_price": 154500,
+      "change_1d_pct": 2.79,
+      "market_cap_eok": 46350,
+      "avg_value_20d_eok": 412.0,
+      "dist_from_52w_low_pct": 11.8,
+      "dist_from_52w_high_pct": -36.5,
+      "volume_ratio_20d": 2.28,
+      "total_score": 85.2,
+      "grade": "S",
+      "scores": {
+        "stage2_price": 25.0,
+        "stage3_flow": 30.7,
+        "stage4_catalyst": 29.5
+      },
+      "stage1_checks": {
+        "normal_listing": true,
+        "liquidity_ok": true,
+        "financial_safe": true,
+        "debt_ok": true,
+        "overhang_safe": true
+      },
+      "flow_20d": {
+        "foreign_eok": 390.0,
+        "inst_eok": 318.0,
+        "retail_eok": -695.0,
+        "smart_money_mcap_pct": 1.53,
+        "twin_buy_days": 7,
+        "divergence_detected": true
+      },
+      "sector_context": {
+        "leader_name": "HD현대일렉트릭",
+        "leader_ticker": "267260",
+        "leader_dist_52w_high_pct": -0.9,
+        "catchup_gap_pct": 35.6,
+        "sector_high_count": 4
+      },
+      "fundamentals": {
+        "per": 14.2,
+        "pbr": 2.15,
+        "roe_pct": 15.9,
+        "debt_ratio_pct": 124.5,
+        "op_margin_pct": 9.4,
+        "turnaround_label": "YoY 영업이익 +27% 성장"
+      },
+      "price_series": [
+        { "date": "11-25", "close": 139000, "cum_smart_flow_eok": -25 },
+        { "date": "11-26", "close": 138400, "cum_smart_flow_eok": 12 },
+        { "date": "11-27", "close": 139200, "cum_smart_flow_eok": 48 },
+        { "date": "11-28", "close": 140100, "cum_smart_flow_eok": 95 },
+        { "date": "12-01", "close": 140800, "cum_smart_flow_eok": 130 },
+        { "date": "12-02", "close": 141200, "cum_smart_flow_eok": 165 },
+        { "date": "12-03", "close": 140500, "cum_smart_flow_eok": 204 },
+        { "date": "12-04", "close": 141900, "cum_smart_flow_eok": 248 },
+        { "date": "12-05", "close": 142600, "cum_smart_flow_eok": 286 },
+        { "date": "12-08", "close": 143500, "cum_smart_flow_eok": 324 },
+        { "date": "12-09", "close": 144100, "cum_smart_flow_eok": 362 },
+        { "date": "12-10", "close": 145000, "cum_smart_flow_eok": 402 },
+        { "date": "12-11", "close": 146200, "cum_smart_flow_eok": 445 },
+        { "date": "12-12", "close": 147100, "cum_smart_flow_eok": 480 },
+        { "date": "12-15", "close": 147800, "cum_smart_flow_eok": 518 },
+        { "date": "12-16", "close": 148500, "cum_smart_flow_eok": 556 },
+        { "date": "12-17", "close": 149200, "cum_smart_flow_eok": 592 },
+        { "date": "12-18", "close": 149800, "cum_smart_flow_eok": 631 },
+        { "date": "12-19", "close": 150300, "cum_smart_flow_eok": 668 },
+        { "date": "12-22", "close": 154500, "cum_smart_flow_eok": 708 }
+      ],
+      "evidence_reasons": [
+        "전력기기 대장주(HD현대일렉트릭) 신고가 돌파(-0.9%) 대비 35.6%p 후발 할인 구간",
+        "최근 20일 외인·기관 쌍끌이 7일 발생, 시총 대비 순매수 비율 +1.53%",
+        "북미 수주 잔고 확대로 영업이익 YoY +27% 개선 및 부채비율 124.5% 안정 유지"
+      ],
+      "risk_notes": [
+        "환율 급락 또는 북미 데이터센터 투자 지연 뉴스에 단기 민감할 수 있음"
+      ],
+      "naver_url": "https://stock.naver.com/domestic/stock/010120/price"
+    },
+    {
+      "rank": 3,
+      "ticker": "082740",
+      "name": "한화엔진(샘플)",
+      "market": "KOSPI",
+      "sector": "조선기자재",
+      "current_price": 14850,
+      "change_1d_pct": 4.14,
+      "market_cap_eok": 12390,
+      "avg_value_20d_eok": 195.4,
+      "dist_from_52w_low_pct": 16.4,
+      "dist_from_52w_high_pct": -32.8,
+      "volume_ratio_20d": 2.94,
+      "total_score": 82.8,
+      "grade": "S",
+      "scores": {
+        "stage2_price": 26.0,
+        "stage3_flow": 28.8,
+        "stage4_catalyst": 28.0
+      },
+      "stage1_checks": {
+        "normal_listing": true,
+        "liquidity_ok": true,
+        "financial_safe": true,
+        "debt_ok": true,
+        "overhang_safe": true
+      },
+      "flow_20d": {
+        "foreign_eok": 112.0,
+        "inst_eok": 86.0,
+        "retail_eok": -191.0,
+        "smart_money_mcap_pct": 1.6,
+        "twin_buy_days": 6,
+        "divergence_detected": true
+      },
+      "sector_context": {
+        "leader_name": "HD현대중공업",
+        "leader_ticker": "329180",
+        "leader_dist_52w_high_pct": -1.2,
+        "catchup_gap_pct": 31.6,
+        "sector_high_count": 5
+      },
+      "fundamentals": {
+        "per": 15.8,
+        "pbr": 1.78,
+        "roe_pct": 12.1,
+        "debt_ratio_pct": 148.2,
+        "op_margin_pct": 7.6,
+        "turnaround_label": "영업이익 흑자전환 유지"
+      },
+      "price_series": [
+        { "date": "11-25", "close": 12950, "cum_smart_flow_eok": -12 },
+        { "date": "11-26", "close": 12800, "cum_smart_flow_eok": -4 },
+        { "date": "11-27", "close": 12880, "cum_smart_flow_eok": 8 },
+        { "date": "11-28", "close": 13020, "cum_smart_flow_eok": 20 },
+        { "date": "12-01", "close": 13100, "cum_smart_flow_eok": 33 },
+        { "date": "12-02", "close": 13050, "cum_smart_flow_eok": 46 },
+        { "date": "12-03", "close": 13180, "cum_smart_flow_eok": 59 },
+        { "date": "12-04", "close": 13250, "cum_smart_flow_eok": 72 },
+        { "date": "12-05", "close": 13310, "cum_smart_flow_eok": 84 },
+        { "date": "12-08", "close": 13400, "cum_smart_flow_eok": 96 },
+        { "date": "12-09", "close": 13490, "cum_smart_flow_eok": 107 },
+        { "date": "12-10", "close": 13580, "cum_smart_flow_eok": 118 },
+        { "date": "12-11", "close": 13720, "cum_smart_flow_eok": 129 },
+        { "date": "12-12", "close": 13800, "cum_smart_flow_eok": 141 },
+        { "date": "12-15", "close": 13890, "cum_smart_flow_eok": 152 },
+        { "date": "12-16", "close": 14010, "cum_smart_flow_eok": 161 },
+        { "date": "12-17", "close": 14120, "cum_smart_flow_eok": 170 },
+        { "date": "12-18", "close": 14190, "cum_smart_flow_eok": 179 },
+        { "date": "12-19", "close": 14260, "cum_smart_flow_eok": 188 },
+        { "date": "12-22", "close": 14850, "cum_smart_flow_eok": 198 }
+      ],
+      "evidence_reasons": [
+        "조선 업종 대장주(HD현대중공업) 52주 신고가권(-1.2%) 대비 기자재 후발주 키맞추기 국면",
+        "20일 평균 대비 2.94배 거래량을 동반한 장대 양봉으로 60일선 안착 시도",
+        "외국인(+112억)·기관(+86억) 동반 매집으로 시총 대비 +1.60% 수급 유입"
+      ],
+      "risk_notes": [
+        "최근 5거래일 상승 폭이 커 추격 매수보다 20일선 지지 확인이 안전"
+      ],
+      "naver_url": "https://stock.naver.com/domestic/stock/082740/price"
+    },
+    {
+      "rank": 4,
+      "ticker": "095340",
+      "name": "ISC(샘플)",
+      "market": "KOSDAQ",
+      "sector": "반도체소부장",
+      "current_price": 56400,
+      "change_1d_pct": 1.99,
+      "market_cap_eok": 11920,
+      "avg_value_20d_eok": 148.2,
+      "dist_from_52w_low_pct": 9.5,
+      "dist_from_52w_high_pct": -44.7,
+      "volume_ratio_20d": 2.12,
+      "total_score": 78.4,
+      "grade": "A",
+      "scores": {
+        "stage2_price": 24.4,
+        "stage3_flow": 27.5,
+        "stage4_catalyst": 26.5
+      },
+      "stage1_checks": {
+        "normal_listing": true,
+        "liquidity_ok": true,
+        "financial_safe": true,
+        "debt_ok": true,
+        "overhang_safe": true
+      },
+      "flow_20d": {
+        "foreign_eok": 94.0,
+        "inst_eok": 61.0,
+        "retail_eok": -149.0,
+        "smart_money_mcap_pct": 1.3,
+        "twin_buy_days": 5,
+        "divergence_detected": true
+      },
+      "sector_context": {
+        "leader_name": "리노공업",
+        "leader_ticker": "058470",
+        "leader_dist_52w_high_pct": -3.1,
+        "catchup_gap_pct": 41.6,
+        "sector_high_count": 6
+      },
+      "fundamentals": {
+        "per": 21.6,
+        "pbr": 2.34,
+        "roe_pct": 11.4,
+        "debt_ratio_pct": 21.8,
+        "op_margin_pct": 22.1,
+        "turnaround_label": "QoQ 영업이익률 +3.8%p 개선"
+      },
+      "price_series": [
+        { "date": "11-25", "close": 52100, "cum_smart_flow_eok": -18 },
+        { "date": "11-26", "close": 51800, "cum_smart_flow_eok": -10 },
+        { "date": "11-27", "close": 51500, "cum_smart_flow_eok": 4 },
+        { "date": "11-28", "close": 52000, "cum_smart_flow_eok": 15 },
+        { "date": "12-01", "close": 52200, "cum_smart_flow_eok": 27 },
+        { "date": "12-02", "close": 52400, "cum_smart_flow_eok": 39 },
+        { "date": "12-03", "close": 52100, "cum_smart_flow_eok": 48 },
+        { "date": "12-04", "close": 52700, "cum_smart_flow_eok": 60 },
+        { "date": "12-05", "close": 53000, "cum_smart_flow_eok": 71 },
+        { "date": "12-08", "close": 53200, "cum_smart_flow_eok": 80 },
+        { "date": "12-09", "close": 53600, "cum_smart_flow_eok": 91 },
+        { "date": "12-10", "close": 53900, "cum_smart_flow_eok": 99 },
+        { "date": "12-11", "close": 54100, "cum_smart_flow_eok": 107 },
+        { "date": "12-12", "close": 54500, "cum_smart_flow_eok": 114 },
+        { "date": "12-15", "close": 54800, "cum_smart_flow_eok": 122 },
+        { "date": "12-16", "close": 55000, "cum_smart_flow_eok": 130 },
+        { "date": "12-17", "close": 55200, "cum_smart_flow_eok": 137 },
+        { "date": "12-18", "close": 55100, "cum_smart_flow_eok": 143 },
+        { "date": "12-19", "close": 55300, "cum_smart_flow_eok": 149 },
+        { "date": "12-22", "close": 56400, "cum_smart_flow_eok": 155 }
+      ],
+      "evidence_reasons": [
+        "52주 저점 대비 +9.5%에 불과해 바닥권 손익비가 우수하며 부채비율 21.8%의 무차입급 재무",
+        "테스트 소켓 업종 대장주(리노공업) 강세 대비 41.6%p 낙폭 과대 상태",
+        "주가가 5만 2천~5만 5천 원 박스권에 머무는 동안 외인·기관 누적 수급이 꾸준히 우상향"
+      ],
+      "risk_notes": [
+        "거래량 폭발 강도가 아직 초기 단계라 추가 거래대금 유입 확인 필요"
+      ],
+      "naver_url": "https://stock.naver.com/domestic/stock/095340/price"
+    },
+    {
+      "rank": 5,
+      "ticker": "003570",
+      "name": "SNT다이내믹스(샘플)",
+      "market": "KOSPI",
+      "sector": "방산부품",
+      "current_price": 21800,
+      "change_1d_pct": 1.4,
+      "market_cap_eok": 7250,
+      "avg_value_20d_eok": 84.6,
+      "dist_from_52w_low_pct": 13.1,
+      "dist_from_52w_high_pct": -34.2,
+      "volume_ratio_20d": 1.95,
+      "total_score": 76.1,
+      "grade": "A",
+      "scores": {
+        "stage2_price": 22.1,
+        "stage3_flow": 26.0,
+        "stage4_catalyst": 28.0
+      },
+      "stage1_checks": {
+        "normal_listing": true,
+        "liquidity_ok": true,
+        "financial_safe": true,
+        "debt_ok": true,
+        "overhang_safe": true
+      },
+      "flow_20d": {
+        "foreign_eok": 46.0,
+        "inst_eok": 39.0,
+        "retail_eok": -82.0,
+        "smart_money_mcap_pct": 1.17,
+        "twin_buy_days": 5,
+        "divergence_detected": true
+      },
+      "sector_context": {
+        "leader_name": "한화에어로스페이스",
+        "leader_ticker": "012450",
+        "leader_dist_52w_high_pct": -0.5,
+        "catchup_gap_pct": 33.7,
+        "sector_high_count": 5
+      },
+      "fundamentals": {
+        "per": 10.8,
+        "pbr": 0.89,
+        "roe_pct": 8.7,
+        "debt_ratio_pct": 42.1,
+        "op_margin_pct": 11.2,
+        "turnaround_label": "YoY 영업이익 +22% 증가"
+      },
+      "price_series": [
+        { "date": "11-25", "close": 19500, "cum_smart_flow_eok": -8 },
+        { "date": "11-26", "close": 19400, "cum_smart_flow_eok": -2 },
+        { "date": "11-27", "close": 19550, "cum_smart_flow_eok": 5 },
+        { "date": "11-28", "close": 19700, "cum_smart_flow_eok": 12 },
+        { "date": "12-01", "close": 19850, "cum_smart_flow_eok": 18 },
+        { "date": "12-02", "close": 19800, "cum_smart_flow_eok": 25 },
+        { "date": "12-03", "close": 20050, "cum_smart_flow_eok": 31 },
+        { "date": "12-04", "close": 20200, "cum_smart_flow_eok": 36 },
+        { "date": "12-05", "close": 20350, "cum_smart_flow_eok": 42 },
+        { "date": "12-08", "close": 20400, "cum_smart_flow_eok": 47 },
+        { "date": "12-09", "close": 20550, "cum_smart_flow_eok": 52 },
+        { "date": "12-10", "close": 20600, "cum_smart_flow_eok": 57 },
+        { "date": "12-11", "close": 20750, "cum_smart_flow_eok": 61 },
+        { "date": "12-12", "close": 20900, "cum_smart_flow_eok": 65 },
+        { "date": "12-15", "close": 21050, "cum_smart_flow_eok": 69 },
+        { "date": "12-16", "close": 21200, "cum_smart_flow_eok": 73 },
+        { "date": "12-17", "close": 21300, "cum_smart_flow_eok": 76 },
+        { "date": "12-18", "close": 21450, "cum_smart_flow_eok": 79 },
+        { "date": "12-19", "close": 21500, "cum_smart_flow_eok": 82 },
+        { "date": "12-22", "close": 21800, "cum_smart_flow_eok": 85 }
+      ],
+      "evidence_reasons": [
+        "PBR 0.89배 · PER 10.8배의 밸류에이션 하단 구간이면서 ROE 8.7% 흑자 유지",
+        "방산 대장주 52주 신고가권(-0.5%) 행진 속 부품 후발주 키맞추기 갭 33.7%p",
+        "외인(+46억)·기관(+39억) 점진적 매집 전환 및 부채비율 42.1% 초우량 재무"
+      ],
+      "risk_notes": [
+        "일평균 거래대금 84.6억 원으로 대형주 대비 호가 공백 발생 가능"
+      ],
+      "naver_url": "https://stock.naver.com/domestic/stock/003570/price"
+    },
+    {
+      "rank": 6,
+      "ticker": "018880",
+      "name": "한온시스템(샘플)",
+      "market": "KOSPI",
+      "sector": "자동차부품",
+      "current_price": 4620,
+      "change_1d_pct": 2.21,
+      "market_cap_eok": 24660,
+      "avg_value_20d_eok": 172.0,
+      "dist_from_52w_low_pct": 18.5,
+      "dist_from_52w_high_pct": -46.8,
+      "volume_ratio_20d": 2.41,
+      "total_score": 72.3,
+      "grade": "A",
+      "scores": {
+        "stage2_price": 23.8,
+        "stage3_flow": 25.5,
+        "stage4_catalyst": 23.0
+      },
+      "stage1_checks": {
+        "normal_listing": true,
+        "liquidity_ok": true,
+        "financial_safe": true,
+        "debt_ok": true,
+        "overhang_safe": true
+      },
+      "flow_20d": {
+        "foreign_eok": 188.0,
+        "inst_eok": 74.0,
+        "retail_eok": -254.0,
+        "smart_money_mcap_pct": 1.06,
+        "twin_buy_days": 4,
+        "divergence_detected": false
+      },
+      "sector_context": {
+        "leader_name": "현대모비스",
+        "leader_ticker": "012330",
+        "leader_dist_52w_high_pct": -4.2,
+        "catchup_gap_pct": 42.6,
+        "sector_high_count": 3
+      },
+      "fundamentals": {
+        "per": 24.5,
+        "pbr": 0.94,
+        "roe_pct": 4.2,
+        "debt_ratio_pct": 242.0,
+        "op_margin_pct": 3.8,
+        "turnaround_label": "분기 영업이익 흑자전환 초입"
+      },
+      "price_series": [
+        { "date": "11-25", "close": 3980, "cum_smart_flow_eok": -35 },
+        { "date": "11-26", "close": 3950, "cum_smart_flow_eok": -20 },
+        { "date": "11-27", "close": 3990, "cum_smart_flow_eok": -4 },
+        { "date": "11-28", "close": 4040, "cum_smart_flow_eok": 15 },
+        { "date": "12-01", "close": 4090, "cum_smart_flow_eok": 32 },
+        { "date": "12-02", "close": 4120, "cum_smart_flow_eok": 50 },
+        { "date": "12-03", "close": 4080, "cum_smart_flow_eok": 66 },
+        { "date": "12-04", "close": 4150, "cum_smart_flow_eok": 84 },
+        { "date": "12-05", "close": 4210, "cum_smart_flow_eok": 102 },
+        { "date": "12-08", "close": 4240, "cum_smart_flow_eok": 120 },
+        { "date": "12-09", "close": 4290, "cum_smart_flow_eok": 136 },
+        { "date": "12-10", "close": 4330, "cum_smart_flow_eok": 151 },
+        { "date": "12-11", "close": 4360, "cum_smart_flow_eok": 168 },
+        { "date": "12-12", "close": 4400, "cum_smart_flow_eok": 185 },
+        { "date": "12-15", "close": 4420, "cum_smart_flow_eok": 199 },
+        { "date": "12-16", "close": 4460, "cum_smart_flow_eok": 213 },
+        { "date": "12-17", "close": 4480, "cum_smart_flow_eok": 227 },
+        { "date": "12-18", "close": 4510, "cum_smart_flow_eok": 240 },
+        { "date": "12-19", "close": 4520, "cum_smart_flow_eok": 251 },
+        { "date": "12-22", "close": 4620, "cum_smart_flow_eok": 262 }
+      ],
+      "evidence_reasons": [
+        "고점 대비 -46.8% 장기 낙폭 후 PBR 0.94배에서 분기 영업이익 턴어라운드 초입 확인",
+        "외국인 중심 순매수 전환(+188억)과 2.41배 거래량 기준봉 출현",
+        "완성차·부품 대장주(현대모비스) 강세에 따른 후발 반등 여력"
+      ],
+      "risk_notes": [
+        "부채비율 242%로 통과 기준(300%) 이내이나 이자비용 부담 지속 여부 점검 필요"
+      ],
+      "naver_url": "https://stock.naver.com/domestic/stock/018880/price"
+    },
+    {
+      "rank": 7,
+      "ticker": "214450",
+      "name": "파마리서치(샘플)",
+      "market": "KOSDAQ",
+      "sector": "의료기기·바이오",
+      "current_price": 172500,
+      "change_1d_pct": -0.58,
+      "market_cap_eok": 17910,
+      "avg_value_20d_eok": 224.8,
+      "dist_from_52w_low_pct": 12.2,
+      "dist_from_52w_high_pct": -31.4,
+      "volume_ratio_20d": 1.62,
+      "total_score": 69.5,
+      "grade": "A",
+      "scores": {
+        "stage2_price": 19.5,
+        "stage3_flow": 24.5,
+        "stage4_catalyst": 25.5
+      },
+      "stage1_checks": {
+        "normal_listing": true,
+        "liquidity_ok": true,
+        "financial_safe": true,
+        "debt_ok": true,
+        "overhang_safe": true
+      },
+      "flow_20d": {
+        "foreign_eok": 104.0,
+        "inst_eok": 52.0,
+        "retail_eok": -150.0,
+        "smart_money_mcap_pct": 0.87,
+        "twin_buy_days": 4,
+        "divergence_detected": true
+      },
+      "sector_context": {
+        "leader_name": "클래시스",
+        "leader_ticker": "214150",
+        "leader_dist_52w_high_pct": -2.4,
+        "catchup_gap_pct": 29.0,
+        "sector_high_count": 3
+      },
+      "fundamentals": {
+        "per": 17.9,
+        "pbr": 3.45,
+        "roe_pct": 21.3,
+        "debt_ratio_pct": 19.4,
+        "op_margin_pct": 36.2,
+        "turnaround_label": "YoY 영업이익 +29% 고마진 유지"
+      },
+      "price_series": [
+        { "date": "11-25", "close": 156000, "cum_smart_flow_eok": -15 },
+        { "date": "11-26", "close": 155200, "cum_smart_flow_eok": -5 },
+        { "date": "11-27", "close": 157000, "cum_smart_flow_eok": 6 },
+        { "date": "11-28", "close": 158500, "cum_smart_flow_eok": 16 },
+        { "date": "12-01", "close": 159800, "cum_smart_flow_eok": 27 },
+        { "date": "12-02", "close": 161200, "cum_smart_flow_eok": 39 },
+        { "date": "12-03", "close": 160500, "cum_smart_flow_eok": 49 },
+        { "date": "12-04", "close": 162400, "cum_smart_flow_eok": 61 },
+        { "date": "12-05", "close": 164000, "cum_smart_flow_eok": 72 },
+        { "date": "12-08", "close": 165500, "cum_smart_flow_eok": 82 },
+        { "date": "12-09", "close": 166200, "cum_smart_flow_eok": 91 },
+        { "date": "12-10", "close": 167800, "cum_smart_flow_eok": 100 },
+        { "date": "12-11", "close": 168900, "cum_smart_flow_eok": 109 },
+        { "date": "12-12", "close": 169500, "cum_smart_flow_eok": 117 },
+        { "date": "12-15", "close": 170200, "cum_smart_flow_eok": 125 },
+        { "date": "12-16", "close": 171100, "cum_smart_flow_eok": 133 },
+        { "date": "12-17", "close": 172000, "cum_smart_flow_eok": 140 },
+        { "date": "12-18", "close": 173100, "cum_smart_flow_eok": 146 },
+        { "date": "12-19", "close": 173500, "cum_smart_flow_eok": 151 },
+        { "date": "12-22", "close": 172500, "cum_smart_flow_eok": 156 }
+      ],
+      "evidence_reasons": [
+        "영업이익률 36.2% · 부채비율 19.4%의 초고수익 재무 구조에서 고점 대비 -31.4% 조정",
+        "동일 미용의료 업종 대장주(클래시스) 신고가권(-2.4%) 대비 후발 할인 구간",
+        "주가 눌림목 구간에서도 외인(+104억)·기관(+52억) 순매수 유지"
+      ],
+      "risk_notes": [
+        "아직 2.0배 이상 뚜렷한 거래량 돌파봉이 미출현해 돌파 확인 전 분할 접근 권장"
+      ],
+      "naver_url": "https://stock.naver.com/domestic/stock/214450/price"
+    },
+    {
+      "rank": 8,
+      "ticker": "053800",
+      "name": "안랩(샘플)",
+      "market": "KOSDAQ",
+      "sector": "소프트웨어·보안",
+      "current_price": 62400,
+      "change_1d_pct": 0.97,
+      "market_cap_eok": 6248,
+      "avg_value_20d_eok": 52.1,
+      "dist_from_52w_low_pct": 7.4,
+      "dist_from_52w_high_pct": -37.9,
+      "volume_ratio_20d": 1.74,
+      "total_score": 63.8,
+      "grade": "B",
+      "scores": {
+        "stage2_price": 20.8,
+        "stage3_flow": 21.0,
+        "stage4_catalyst": 22.0
+      },
+      "stage1_checks": {
+        "normal_listing": true,
+        "liquidity_ok": true,
+        "financial_safe": true,
+        "debt_ok": true,
+        "overhang_safe": true
+      },
+      "flow_20d": {
+        "foreign_eok": 28.0,
+        "inst_eok": 19.0,
+        "retail_eok": -45.0,
+        "smart_money_mcap_pct": 0.75,
+        "twin_buy_days": 3,
+        "divergence_detected": false
+      },
+      "sector_context": {
+        "leader_name": "더존비즈온",
+        "leader_ticker": "012510",
+        "leader_dist_52w_high_pct": -4.8,
+        "catchup_gap_pct": 33.1,
+        "sector_high_count": 2
+      },
+      "fundamentals": {
+        "per": 16.5,
+        "pbr": 1.18,
+        "roe_pct": 7.6,
+        "debt_ratio_pct": 28.4,
+        "op_margin_pct": 11.8,
+        "turnaround_label": "안정적 흑자 · 클라우드 보안 매출 성장"
+      },
+      "price_series": [
+        { "date": "11-25", "close": 58400, "cum_smart_flow_eok": -6 },
+        { "date": "11-26", "close": 58100, "cum_smart_flow_eok": -3 },
+        { "date": "11-27", "close": 58300, "cum_smart_flow_eok": 1 },
+        { "date": "11-28", "close": 58600, "cum_smart_flow_eok": 4 },
+        { "date": "12-01", "close": 58900, "cum_smart_flow_eok": 8 },
+        { "date": "12-02", "close": 59200, "cum_smart_flow_eok": 11 },
+        { "date": "12-03", "close": 59000, "cum_smart_flow_eok": 14 },
+        { "date": "12-04", "close": 59400, "cum_smart_flow_eok": 17 },
+        { "date": "12-05", "close": 59700, "cum_smart_flow_eok": 20 },
+        { "date": "12-08", "close": 59900, "cum_smart_flow_eok": 23 },
+        { "date": "12-09", "close": 60100, "cum_smart_flow_eok": 25 },
+        { "date": "12-10", "close": 60400, "cum_smart_flow_eok": 28 },
+        { "date": "12-11", "close": 60700, "cum_smart_flow_eok": 30 },
+        { "date": "12-12", "close": 60900, "cum_smart_flow_eok": 33 },
+        { "date": "12-15", "close": 61200, "cum_smart_flow_eok": 36 },
+        { "date": "12-16", "close": 61400, "cum_smart_flow_eok": 38 },
+        { "date": "12-17", "close": 61600, "cum_smart_flow_eok": 41 },
+        { "date": "12-18", "close": 61700, "cum_smart_flow_eok": 43 },
+        { "date": "12-19", "close": 61800, "cum_smart_flow_eok": 45 },
+        { "date": "12-22", "close": 62400, "cum_smart_flow_eok": 47 }
+      ],
+      "evidence_reasons": [
+        "52주 저점 대비 +7.4% 극초입 구간에서 부채비율 28.4%·PBR 1.18배로 하방 경직성 확보",
+        "외국인·기관 소폭 순매수 전환(+0.75% 시총 대비)으로 매도 압력 완화"
+      ],
+      "risk_notes": [
+        "수급 강도와 거래량 돌파가 아직 B등급 수준이므로 추가 거래대금 확인 후 추적 관찰"
+      ],
+      "naver_url": "https://stock.naver.com/domestic/stock/053800/price"
+    }
+  ]
+}

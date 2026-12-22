@@ -5,3 +5,5 @@ __pycache__/
 .agent/
 *.log
 .DS_Store
+.pytest_cache/
+data/cache/

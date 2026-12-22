@@ -1,0 +1,6 @@
+requests>=2.32.0
+pandas>=2.2.0
+numpy>=1.26.0
+pykrx>=1.0.48
+pydantic>=2.7.0
+pytest>=8.2.0
