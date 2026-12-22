@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>K-Bottom Radar — 52주 신고가 역추적 × 4단계 저가 반등 종목 레이더</title>
+  <link
+    rel="icon"
+    type="image/svg+xml"
+    href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23182334'/%3E%3Cpath d='M7 22 L13 16 L18 19 L25 10' stroke='%23e05347' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"
+  />
+  <meta
+    name="description"
+    content="국내 주식 52주 신고가 종목의 바닥 구간 역추적 분석과 4단계 깔때기(지뢰 제거·바닥 초입·외인/기관 수급·업종 키맞추기)를 결합한 저가 반등 후보 발굴 레이더"
+  />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@500;600;700&family=Noto+Sans+KR:wght@400;500;600;700;800&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div id="mode-banner" class="mode-banner" role="status">
+    <div class="mode-banner-left">
+      <span id="mode-tag" class="mode-tag">LOADING</span>
+      <span id="mode-message">스냅샷 데이터를 불러오는 중입니다...</span>
+    </div>
+    <span id="mode-meta" class="mode-meta"></span>
+  </div>
+
+  <div class="page-shell">
+    <header class="site-header">
+      <div class="brand-block">
+        <h1>K-Bottom Radar</h1>
+        <p class="brand-subtitle">
+          52주 신고가 역추적 검증 × 4단계 저가 반등 발굴 깔때기 (국내 KOSPI · KOSDAQ)
+        </p>
+      </div>
+      <div class="header-stats">
+        <div class="header-stat">
+          <span class="header-stat-label">기준 거래일</span>
+          <span id="stat-market-date" class="header-stat-value">—</span>
+        </div>
+        <div class="header-stat">
+          <span class="header-stat-label">1단계 지뢰 통과</span>
+          <span id="stat-passed-stage1" class="header-stat-value">—</span>
+        </div>
+        <div class="header-stat">
+          <span class="header-stat-label">최종 압축 후보</span>
+          <span id="stat-final-count" class="header-stat-value">—</span>
+        </div>
+      </div>
+    </header>
+
+    <section class="funnel-section" aria-label="4단계 필터링 깔때기 요약">
+      <div id="funnel-grid" class="funnel-grid"></div>
+    </section>
+
+    <nav class="nav-tabs" aria-label="분석 뷰 전환">
+      <div class="tab-group" role="tablist">
+        <button
+          id="tab-btn-radar"
+          class="tab-btn is-active"
+          role="tab"
+          aria-selected="true"
+          data-tab="radar"
+        >
+          발굴 후보 레이더
+        </button>
+        <button
+          id="tab-btn-retro"
+          class="tab-btn"
+          role="tab"
+          aria-selected="false"
+          data-tab="retro"
+        >
+          52주 신고가 역추적 · 백테스트
+        </button>
+        <button
+          id="tab-btn-strategy"
+          class="tab-btn"
+          role="tab"
+          aria-selected="false"
+          data-tab="strategy"
+        >
+          4단계 전략 명세
+        </button>
+      </div>
+      <span id="tab-caption" class="tab-caption">종목을 클릭하면 오른쪽에서 바닥 수급 차트와 선정 근거를 확인할 수 있습니다.</span>
+    </nav>
+
+    <main>
+      <!-- TAB 1: Radar Candidates -->
+      <section id="panel-radar" class="tab-panel is-active" aria-labelledby="tab-btn-radar">
+        <div class="toolbar">
+          <div class="toolbar-left">
+            <input
+              id="search-input"
+              class="input-search"
+              type="search"
+              placeholder="종목명 · 코드 · 업종 검색"
+              aria-label="종목 검색"
+            />
+            <select id="market-filter" class="select-control" aria-label="시장 필터">
+              <option value="ALL">전체 시장</option>
+              <option value="KOSPI">KOSPI</option>
+              <option value="KOSDAQ">KOSDAQ</option>
+            </select>
+            <select id="grade-filter" class="select-control" aria-label="등급 필터">
+              <option value="ALL">전체 등급</option>
+              <option value="S">S등급 (80점↑)</option>
+              <option value="A">A등급 (68~79점)</option>
+              <option value="B">B등급 (67점↓)</option>
+            </select>
+            <label class="check-pill" for="twin-only-toggle">
+              <input id="twin-only-toggle" type="checkbox" />
+              <span>쌍끌이 5일↑만 보기</span>
+            </label>
+          </div>
+          <div class="toolbar-right">
+            <span id="result-counter" class="result-counter">0개 종목</span>
+            <select id="sort-select" class="select-control" aria-label="정렬 기준">
+              <option value="total_score">종합 점수순</option>
+              <option value="smart_money">시총대비 수급순</option>
+              <option value="low_dist">52주 저점 근접순</option>
+              <option value="catchup_gap">업종 키맞추기 갭순</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="radar-layout">
+          <div class="sheet">
+            <div class="table-wrap">
+              <table class="radar-table" aria-label="저가 반등 후보 종목 목록">
+                <thead>
+                  <tr>
+                    <th>#</th>
+                    <th>종목 / 업종</th>
+                    <th class="align-right">현재가</th>
+                    <th>52주 저·고점 위치</th>
+                    <th class="align-right">20D 수급 / 쌍끌이</th>
+                    <th class="align-right">업종 키맞추기</th>
+                    <th class="align-right">점수 / 등급</th>
+                  </tr>
+                </thead>
+                <tbody id="candidates-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <aside id="inspector-panel" class="sheet inspector" aria-label="선택 종목 상세 근거 카드"></aside>
+        </div>
+      </section>
+
+      <!-- TAB 2: Retrospective & Backtest -->
+      <section id="panel-retro" class="tab-panel" aria-labelledby="tab-btn-retro">
+        <div id="backtest-kpis" class="kpi-row"></div>
+
+        <div class="sheet">
+          <div class="retro-header">
+            <div>
+              <h2>52주 신고가 성공군 vs 저가 정체 대조군 (바닥 전후 시그널 변별력)</h2>
+              <p id="retro-subtitle">—</p>
+            </div>
+            <div id="calibrated-weights-pill" class="mono" style="font-size: 12px; color: var(--ink-secondary);"></div>
+          </div>
+          <div class="table-wrap">
+            <table class="radar-table" aria-label="역추적 시그널 변별력 테이블">
+              <thead>
+                <tr>
+                  <th>시그널</th>
+                  <th>성공군 vs 대조군 출현율</th>
+                  <th class="align-right">변별력 (Lift)</th>
+                  <th class="align-right">가중치 보정</th>
+                  <th>분석 인사이트</th>
+                </tr>
+              </thead>
+              <tbody id="retro-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: Strategy Rubric -->
+      <section id="panel-strategy" class="tab-panel" aria-labelledby="tab-btn-strategy">
+        <div class="strategy-grid">
+          <article class="strategy-card">
+            <h3>1단계. 지뢰 제거 <span class="points-tag">Hard Gate</span></h3>
+            <p style="margin:0; color: var(--muted); font-size: 13px;">하나라도 위반하면 점수와 무관하게 즉시 탈락시켜 떨어지는 칼날을 차단합니다.</p>
+            <ul>
+              <li>관리종목·투자주의환기·거래정지·SPAC·ETF·ETN 제외</li>
+              <li>시가총액 <strong>500억 원 이상</strong> 및 20일 평균 거래대금 <strong>5억 원 이상</strong></li>
+              <li>3년 연속 영업적자·자본잠식 제외, 부채비율 <strong>300% 이하</strong> (금융업 예외)</li>
+              <li>Phase 2 (OpenDART): 최근 1년 제3자배정 유상증자·CB 반복 발행 종목 제외</li>
+            </ul>
+          </article>
+
+          <article class="strategy-card">
+            <h3>2단계. 바닥 확인 + 첫 반등 초입 <span class="points-tag">30점</span></h3>
+            <p style="margin:0; color: var(--muted); font-size: 13px;">신저가 추락 구간이 아니라 바닥 확인 후 고개를 드는 초입 구간에 가점을 줍니다.</p>
+            <ul>
+              <li><strong>위치 (12점)</strong>: 52주 최저가 대비 <code>+5% ~ +25%</code>이면서 52주 최고가 대비 <code>-30%</code> 이상 할인</li>
+              <li><strong>거래량 기준봉 (10점)</strong>: 거래량 건조 후 20일 평균 대비 <code>2.0배</code> 이상 양봉 출현</li>
+              <li><strong>추세 전환 (8점)</strong>: 20일 이동평균선 돌파 및 기울기 양전환 / 60일선 안착 시도</li>
+            </ul>
+          </article>
+
+          <article class="strategy-card">
+            <h3>3단계. 시총 대비 외인·기관 수급 <span class="points-tag">35점</span></h3>
+            <p style="margin:0; color: var(--muted); font-size: 13px;">한국 증시 핵심 선행지표인 외국인·기관 순매수를 시가총액으로 정규화해 비교합니다.</p>
+            <ul>
+              <li><strong>순매수 강도 (16점)</strong>: 최근 20거래일 <code>(외국인+기관 순매수) / 시가총액</code> 비율</li>
+              <li><strong>쌍끌이 전환 (11점)</strong>: 외인·기관 동반 순매수 일수 및 직전 구간 대비 매수 전환</li>
+              <li><strong>주가-수급 다이버전스 (8점)</strong>: 주가는 저점 박스권인데 누적 수급선이 뚜렷하게 우상향</li>
+            </ul>
+          </article>
+
+          <article class="strategy-card">
+            <h3>4단계. 상승 촉매 &amp; 업종 키맞추기 <span class="points-tag">35점</span></h3>
+            <p style="margin:0; color: var(--muted); font-size: 13px;">52주 신고가 역추적 결과와 직결되는 업종 선도주·실적 턴어라운드 명분을 검증합니다.</p>
+            <ul>
+              <li><strong>업종 키맞추기 (15점)</strong>: 동일 업종 대장주가 이미 52주 신고가 돌파 시, 건강한 2~3등 후발주 가점</li>
+              <li><strong>실적 턴어라운드 (12점)</strong>: 분기 영업이익 흑자전환 또는 YoY +20% 이상 개선</li>
+              <li><strong>밸류에이션·주주환원 (8점)</strong>: PBR 밴드 하단(ROE 양수) 및 자사주·대형 수주 공시</li>
+            </ul>
+          </article>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer-disclaimer">
+      <span>※ 본 시스템은 공개 시장 데이터 기반 투자 리서치 후보 압축 도구이며, 특정 종목의 매수·매도를 권유하지 않습니다.</span>
+      <span id="footer-sources" class="mono"></span>
+    </footer>
+  </div>
+
+  <script src="./app.js"></script>
+</body>
+</html>
