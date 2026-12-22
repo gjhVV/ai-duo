@@ -16,6 +16,7 @@ from .collectors.krx import KRXCollector
 from .collectors.naver import NaverCollector
 from .config import DEFAULT_CONFIG
 from .screener import score_candidate
+from .screener.stage3_flow import flow_price_divergence_detected
 from .screener.stage1_filter import evaluate_stage1
 
 
@@ -262,7 +263,11 @@ def _build_stock_features(
         "market": str(master.get("market", "KOSPI")).upper(),
         "sector": sector,
         "current_price": int(round(price)),
-        "change_1d_pct": _finite(naver_row.get("change_1d_pct"), daily_change) or 0.0,
+        "change_1d_pct": (
+            round(daily_change, 4)
+            if end_index is not None
+            else (_finite(naver_row.get("change_1d_pct"), daily_change) or 0.0)
+        ),
         "market_cap_eok": int(round(market_cap_eok)),
         "avg_value_20d_eok": round(avg_value_20d, 4),
         "dist_from_52w_low_pct": round(low_distance, 4),
@@ -313,6 +318,7 @@ def _build_stock_features(
         "shareholder_event": bool(profile.get("shareholder_event", False)),
         "naver_url": f"https://stock.naver.com/domestic/stock/{str(master.get('ticker', '')).zfill(6)}/price",
     }
+    stock["flow_20d"]["divergence_detected"] = flow_price_divergence_detected(stock)
     return stock
 
 

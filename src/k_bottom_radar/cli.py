@@ -16,6 +16,7 @@ from .analysis.retrospective import analyze_retrospective, classify_reference_gr
 from .models import CandidateStock, RadarSnapshot
 from .pipeline import build_live_bundle
 from .screener import grade_for_score, score_candidate
+from .screener.stage3_flow import flow_price_divergence_detected
 
 
 SAMPLE_PATH = Path(__file__).resolve().parents[2] / "data" / "radar_snapshot.sample.json"
@@ -72,6 +73,10 @@ def _build_snapshot(bundle: dict) -> RadarSnapshot:
         if scores["stage2_price"] > 0 and scores["stage3_flow"] > 0:
             stage3_count += 1
         candidate = {key: value for key, value in stock.items() if key in fields}
+        if isinstance(candidate.get("flow_20d"), dict):
+            flow = dict(candidate["flow_20d"])
+            flow["divergence_detected"] = flow_price_divergence_detected(stock)
+            candidate["flow_20d"] = flow
         candidate.update(
             {
                 "scores": scores,

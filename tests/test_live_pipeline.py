@@ -5,7 +5,13 @@ import logging
 
 from k_bottom_radar import cli
 from k_bottom_radar.models import RadarSnapshot
-from k_bottom_radar.pipeline import WON_PER_EOK, build_live_bundle
+from k_bottom_radar.pipeline import (
+    WON_PER_EOK,
+    _build_stock_features,
+    _daily_rows,
+    build_live_bundle,
+)
+from k_bottom_radar.screener.stage3_flow import score_stage3
 
 
 MARKET_DATE = date(2026, 12, 22)
@@ -114,6 +120,12 @@ def test_mock_live_pipeline_builds_contract_snapshot_and_backtest() -> None:
         market_date=MARKET_DATE,
         markets="KOSPI,KOSDAQ",
     )
+    follower_stock = next(stock for stock in bundle["stocks"] if stock["ticker"] == "000002")
+    assert follower_stock["flow_20d"]["divergence_detected"] is True
+    assert score_stage3(follower_stock).details["flow_price_divergence"] == 8.0
+    # The CLI should re-derive this contract field even if an input bundle has
+    # a stale false flag while its price and cumulative-flow series diverge.
+    follower_stock["flow_20d"]["divergence_detected"] = False
 
     snapshot = cli._build_snapshot(bundle)
 
@@ -134,6 +146,7 @@ def test_mock_live_pipeline_builds_contract_snapshot_and_backtest() -> None:
     assert follower.sector_context.leader_ticker == "000001"
     assert follower.sector_context.leader_dist_52w_high_pct >= -5
     assert follower.sector_context.catchup_gap_pct > 0
+    assert follower.flow_20d.divergence_detected is True
     assert len(follower.price_series) == 20
 
 
@@ -166,3 +179,31 @@ def test_live_cli_passes_options_and_writes_valid_snapshot(tmp_path, monkeypatch
     assert snapshot.meta.data_mode == "live"
     assert len(snapshot.candidates) == 2
     assert "Skipping 000003" in caplog.text
+
+
+def test_historical_cutoff_uses_cutoff_daily_change_not_current_naver_quote() -> None:
+    days = _trading_days(MARKET_DATE, 12)
+    raw_daily = [
+        {
+            "date": day.isoformat(),
+            "open": 100 + index * 2,
+            "high": 102 + index * 2,
+            "low": 99 + index * 2,
+            "close": 100 + index * 2,
+            "volume": 1_000,
+            "trading_value": 10 * WON_PER_EOK,
+            "market_cap": 1_000 * WON_PER_EOK,
+        }
+        for index, day in enumerate(days)
+    ]
+    daily = _daily_rows(raw_daily)
+    master = {"ticker": "000010", "name": "컷오프전자", "market": "KOSPI"}
+    naver_row = {"sector": "반도체", "change_1d_pct": 91.0}
+
+    historical = _build_stock_features(master, daily, {}, {}, naver_row, end_index=10)
+    current = _build_stock_features(master, daily, {}, {}, naver_row)
+
+    assert historical is not None and current is not None
+    expected_cutoff_change = round((daily[10]["close"] / daily[9]["close"] - 1) * 100, 4)
+    assert historical["change_1d_pct"] == expected_cutoff_change
+    assert current["change_1d_pct"] == 91.0
