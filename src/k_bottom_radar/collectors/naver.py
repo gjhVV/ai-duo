@@ -21,6 +21,18 @@ DEFAULT_USER_AGENT = (
 )
 WON_PER_EOK = 100_000_000
 
+# Standard Naver WICS upjong codes used when its listing pages are blocked or
+# omit the user's industry code. Keep these Korean labels as a no-network fallback.
+WICS_UPJONG_NAMES = {
+    "261": "제약",
+    "262": "생물공학",
+    "264": "백화점과일반상점",
+    "267": "IT서비스",
+    "278": "반도체와반도체장비",
+    "282": "전자장비와기기",
+    "299": "기계",
+}
+
 
 def _key(value: Any) -> str:
     return re.sub(r"[^a-z0-9가-힣]", "", str(value).lower())
@@ -414,6 +426,22 @@ def _industry_map(payload: Any) -> dict[str, str]:
     return result
 
 
+def _industry_map_with_wics_fallback(mapping: Mapping[str, str]) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for code, name in WICS_UPJONG_NAMES.items():
+        result[code] = name
+        result[code.zfill(4)] = name
+    for raw_code, raw_name in mapping.items():
+        code, name = str(raw_code).strip(), str(raw_name).strip()
+        if not code or not name:
+            continue
+        result[code] = name
+        if code.isdigit():
+            result[code.lstrip("0") or "0"] = name
+            result[code.zfill(4)] = name
+    return result
+
+
 def _html_industry_map(payload: bytes) -> dict[str, str]:
     """Parse Naver Finance's legacy upjong table into code/name pairs."""
     if not payload:
@@ -599,7 +627,7 @@ class NaverCollector:
                 continue
             mapped = _industry_map(payload)
             if mapped:
-                return mapped
+                return _industry_map_with_wics_fallback(mapped)
         get_bytes = getattr(self.client, "get_bytes", None)
         if callable(get_bytes):
             try:
@@ -609,10 +637,10 @@ class NaverCollector:
                     cache_date=weekly_date,
                 )
             except Exception:
-                return {}
+                return _industry_map_with_wics_fallback({})
             if isinstance(payload, bytes):
-                return _html_industry_map(payload)
-        return {}
+                return _industry_map_with_wics_fallback(_html_industry_map(payload))
+        return _industry_map_with_wics_fallback({})
 
     def get_daily_market_data(
         self,

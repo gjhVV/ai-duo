@@ -16,6 +16,8 @@ from pydantic import ValidationError
 from .analysis.backtest import run_backtest
 from .analysis.retrospective import analyze_retrospective, classify_reference_groups
 from .config import RadarConfig
+from .exit_models import ExitSnapshot, Watchlist
+from .exit_monitor import build_exit_snapshot
 from .models import CandidateStock, RadarSnapshot
 from .pipeline import (
     _passes_candidate_cutoffs,
@@ -28,6 +30,7 @@ from .screener.stage3_flow import flow_price_divergence_detected
 
 
 SAMPLE_PATH = Path(__file__).resolve().parents[2] / "data" / "radar_snapshot.sample.json"
+EXIT_SAMPLE_PATH = Path(__file__).resolve().parents[2] / "data" / "exit_snapshot.sample.json"
 
 
 def _build_snapshot(
@@ -240,6 +243,41 @@ def validate_command(input_path: Path) -> RadarSnapshot:
     return RadarSnapshot.model_validate_json(input_path.read_text(encoding="utf-8"))
 
 
+def exit_command(
+    output_path: Path,
+    *,
+    live: bool = False,
+    watchlist_path: Path | None = None,
+    market_date: date | None = None,
+    cache_dir: Path | None = None,
+    disable_dart: bool = False,
+) -> ExitSnapshot:
+    """Write a live Exit Monitor snapshot or the checked-in sample fixture."""
+    if live:
+        if watchlist_path is None:
+            raise ValueError("--watchlist is required with --live")
+        watchlist = Watchlist.model_validate_json(watchlist_path.read_text(encoding="utf-8"))
+        snapshot = build_exit_snapshot(
+            watchlist,
+            market_date=market_date,
+            cache_dir=cache_dir,
+            config=RadarConfig.from_env(),
+            disable_dart=disable_dart,
+        )
+    else:
+        snapshot = ExitSnapshot.model_validate_json(EXIT_SAMPLE_PATH.read_text(encoding="utf-8"))
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = output_path.with_name(f".{output_path.name}.tmp")
+    temporary.write_text(snapshot.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    temporary.replace(output_path)
+    return snapshot
+
+
+def validate_exit_command(input_path: Path) -> ExitSnapshot:
+    """Validate a saved Exit Monitor snapshot against schema v1.0.0."""
+    return ExitSnapshot.model_validate_json(input_path.read_text(encoding="utf-8"))
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="k_bottom_radar")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -280,6 +318,23 @@ def build_parser() -> argparse.ArgumentParser:
     )
     validate_parser = subparsers.add_parser("validate", help="validate a snapshot JSON file")
     validate_parser.add_argument("--input", type=Path, required=True, help="snapshot JSON path")
+    exit_parser = subparsers.add_parser("exit", help="generate or copy an Exit Monitor snapshot")
+    exit_parser.add_argument("--live", action="store_true", help="collect current Naver and optional OpenDART data")
+    exit_parser.add_argument(
+        "--watchlist", type=Path, default=Path("data/watchlist.json"),
+        help="watchlist JSON input for --live (default: data/watchlist.json)",
+    )
+    exit_parser.add_argument(
+        "--output", type=Path, default=Path("data/exit_snapshot.json"),
+        help="Exit Monitor JSON output path",
+    )
+    exit_parser.add_argument(
+        "--date", type=date.fromisoformat, help="market date in YYYY-MM-DD format (default: latest trading day)"
+    )
+    exit_parser.add_argument("--cache-dir", type=Path, help="live response cache directory")
+    exit_parser.add_argument("--disable-dart", action="store_true", help="skip OpenDART disclosure checks")
+    validate_exit_parser = subparsers.add_parser("validate-exit", help="validate an Exit Monitor snapshot")
+    validate_exit_parser.add_argument("--input", type=Path, required=True, help="Exit Monitor JSON path")
     return parser
 
 
@@ -310,11 +365,30 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"snapshot written: {args.output} "
                 f"(mode={snapshot.meta.data_mode}, candidates={len(snapshot.candidates)})"
             )
-        else:
+        elif args.command == "validate":
             snapshot = validate_command(args.input)
             print(
                 f"snapshot valid: {args.input} "
                 f"(schema={snapshot.schema_version}, candidates={len(snapshot.candidates)})"
+            )
+        elif args.command == "exit":
+            snapshot = exit_command(
+                args.output,
+                live=args.live,
+                watchlist_path=args.watchlist,
+                market_date=args.date,
+                cache_dir=args.cache_dir,
+                disable_dart=args.disable_dart,
+            )
+            print(
+                f"exit snapshot written: {args.output} "
+                f"(mode={snapshot.meta.data_mode}, positions={len(snapshot.positions)})"
+            )
+        else:
+            snapshot = validate_exit_command(args.input)
+            print(
+                f"exit snapshot valid: {args.input} "
+                f"(schema={snapshot.schema_version}, positions={len(snapshot.positions)})"
             )
     except (OSError, ValidationError, ValueError, TypeError, KeyError, RuntimeError) as exc:
         print(f"k_bottom_radar: {exc}", file=sys.stderr)
