@@ -145,3 +145,38 @@
 ### 3.4 UI 하이브리드 랭킹 (`web/app.js`)
 - `data/ml_snapshot.json`의 예측값이 존재할 때 레이더 테이블에 종목별 AI 60D 상승확률 배지를 표시하고, `규칙+AI 하이브리드순`(`0.6 * total_score + 0.4 * win_prob_60d_pct`) 및 `AI 60D 상승확률순` 정렬을 지원합니다.
 
+---
+
+## 4. Phase 6: 시장 국면 · 지수 대비 상대강도(RS) · 업종 분산 캡 · 대장주 품질 보정
+
+실전 600종목 스캔 및 역사적 부트스트랩에서 확인된 **하락장 동반 손실**과 **특정 업종(반도체·엔터) 과밀 쏠림**을 구조적으로 차단하기 위한 정량 방어 규격입니다.
+
+### 4.1 시장 국면(Market Regime) 판별 & 하락장 방어 컷오프
+- 소속 시장(KOSPI/KOSDAQ, 또는 대표 벤치마크 KOSPI) 지수의 최근 종가와 20일·60일 이동평균선으로 국면을 판별합니다:
+  - `BULL` (`+1.0`): 지수 종가 `>= MA20` AND `MA20 >= MA60`
+  - `BEAR` (`-1.0`): 지수 종가 `< MA60` AND 지수 종가 `< MA20`
+  - `NEUTRAL` (`0.0`): 그 외 전환/횡보 구간
+- **하락장 방어 컷오프**: `market_regime == "BEAR"`이고 명시적 `--min-score 0` 해제가 아닐 때, 최종 후보 최소 점수를 자동으로 `bear_regime_min_score_delta` (기본 `+5.0점`, 예: `50 → 55점`) 상향 적용합니다.
+- **계약 하위 호환**: `SnapshotMeta`에 선택 필드 `market_regime: Literal["BULL", "NEUTRAL", "BEAR"] | None = None` 및 `effective_min_score: float | None = None`을 추가(기본 `None`으로 기존 v1.0.0 스냅샷과 100% 호환).
+
+### 4.2 20일 지수 대비 상대강도 (Relative Strength, RS)
+- 종목의 최근 20거래일 수익률에서 소속 시장 지수(KOSPI 또는 KOSDAQ, 미가용 시 KOSPI)의 동일 기간 20거래일 수익률을 뺀 `relative_strength_20d_pct` (`%p`)를 계산합니다.
+- `CandidateStock`에 선택 필드 `relative_strength_20d_pct: float | None = None`으로 기록하며, `relative_strength_20d_pct >= 3.0`이면 근거(`evidence_reasons`)에 "지수 대비 초과강세"를 기록하고 `-5.0` 이하이면 리스크(`risk_notes`)에 경고합니다.
+- Stage 2 추세 반전 점수 내에서 20일선 회복/상승과 함께 지수 대비 초과강세(`RS >= +2.0%p`)가 확인될 때 보강 근거 및 가점(총 Stage 2 상한 30점 이내)을 반영합니다.
+
+### 4.3 업종 분산 캡 (Sector Diversity Cap)
+- `RadarConfig.max_candidates_per_sector: int = 3` (CLI `--max-per-sector`, `0` 입력 시 제한 해제).
+- 최종 후보를 점수 내림차순으로 선별할 때 동일 `sector`에서 이미 `max_candidates_per_sector` 종목이 채택됐으면 초과 종목은 건너뜁니다.
+- `ml-bootstrap` 과거 시점 재생에도 동일한 업종 분산 캡을 적용해 부트스트랩 학습셋이 특정 테마(예: 엔터 3종목 동시 편입)에 편향되지 않도록 합니다.
+
+### 4.4 업종 대장주 품질 보정 & WICS 업종명 보완
+- `_assign_sector_context`에서 52주 신고가 근접(`dist_from_52w_high_pct >= -15%`) 강세 대장주를 고를 때 소형주 착시를 막기 위해, **업종 내 시가총액 상위 30%(최소 1종목) 또는 시가총액 5,000억 원 이상인 종목 풀**에서만 강세 대장주를 우선 선정하고, 없으면 업종 시가총액 최대 종목으로 폴백합니다.
+- `WICS_UPJONG_NAMES` 정적 매핑에 실전 스캔에서 확인된 누락 코드(`266: "화장품"` 등)를 보완합니다.
+
+### 4.5 ML 피처 벡터 확장 (12 → 14개, 기존 원장 100% 하위 호환)
+- `MLFeatureVector`에 두 선택 필드를 기본값 `None`으로 추가합니다:
+  13. `relative_strength_20d_pct: float | None = None` — 20D 지수 대비 상대강도 (%p)
+  14. `market_regime_score: float | None = None` — 시장 국면 점수 (`+1.0` 상승 / `0.0` 횡보 / `-1.0` 하락)
+- 기존 12개 피처로 저장된 `picks_ledger.jsonl` / `bootstrap_ledger.jsonl` 행은 자동으로 `None`으로 로드되어 학습셋 중앙값 대체로 처리되며, 기존 `model_active.json`의 `feature_names`가 현재 `FEATURE_NAMES`와 다르면 `trainer.py`가 안전하게 이전 Champion을 무시하고 새 14피처 모델로 재검증합니다.
+
+
