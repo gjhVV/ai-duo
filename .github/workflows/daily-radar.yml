@@ -7,9 +7,14 @@ on:
   workflow_dispatch:
     inputs:
       max_stocks:
-        description: "수집할 최대 종목 수 (비워두면 전 종목, 빠른 테스트는 50~200 권장)"
+        description: "수집할 최대 종목 수 (기본 200 = KOSPI 100 + KOSDAQ 100, 전체는 all 입력)"
         required: false
-        default: "100"
+        default: "200"
+        type: string
+      min_score:
+        description: "최종 후보 최소 점수 (기본 50, 0 입력 시 점수 컷오프 해제)"
+        required: false
+        default: "50"
         type: string
       markets:
         description: "대상 시장 (KOSPI,KOSDAQ)"
@@ -68,16 +73,20 @@ jobs:
         env:
           OPENDART_API_KEY: ${{ secrets.OPENDART_API_KEY }}
           INPUT_MAX_STOCKS: ${{ inputs.max_stocks }}
+          INPUT_MIN_SCORE: ${{ inputs.min_score }}
           INPUT_MARKETS: ${{ inputs.markets }}
           INPUT_MARKET_DATE: ${{ inputs.market_date }}
           INPUT_DISABLE_DART: ${{ inputs.disable_dart }}
         run: |
           ARGS=("--live" "--output" "data/radar_snapshot.json")
-          if [ -n "$INPUT_MARKETS" ]; then
-            ARGS+=("--markets" "$INPUT_MARKETS")
+          MARKETS_VAL="${INPUT_MARKETS:-KOSPI,KOSDAQ}"
+          ARGS+=("--markets" "$MARKETS_VAL")
+          MAX_VAL="${INPUT_MAX_STOCKS:-200}"
+          if [ "$MAX_VAL" != "all" ] && [ "$MAX_VAL" != "ALL" ]; then
+            ARGS+=("--max-stocks" "$MAX_VAL")
           fi
-          if [ -n "$INPUT_MAX_STOCKS" ]; then
-            ARGS+=("--max-stocks" "$INPUT_MAX_STOCKS")
+          if [ -n "$INPUT_MIN_SCORE" ]; then
+            ARGS+=("--min-score" "$INPUT_MIN_SCORE")
           fi
           if [ -n "$INPUT_MARKET_DATE" ]; then
             ARGS+=("--date" "$INPUT_MARKET_DATE")
