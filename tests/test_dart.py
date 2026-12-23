@@ -244,6 +244,7 @@ def test_live_pipeline_uses_injected_dart_and_surfaces_catalyst_summary(tmp_path
         naver_collector=SmallNaverCollector(),
         dart_collector=dart,
         market_date=AS_OF,
+        source="krx",
         config=config,
     )
 
@@ -269,6 +270,7 @@ def test_live_pipeline_skips_dart_without_key_or_when_disabled(tmp_path: Path) -
         "krx_collector": SmallKRXCollector(),
         "naver_collector": SmallNaverCollector(),
         "market_date": AS_OF,
+        "source": "krx",
         "config": config,
     }
 
@@ -292,6 +294,7 @@ def test_configured_api_key_activates_pipeline_dart_without_network(
         krx_collector=SmallKRXCollector(),
         naver_collector=SmallNaverCollector(),
         market_date=AS_OF,
+        source="krx",
         cache_dir=str(tmp_path / "cache"),
     )
 
@@ -305,6 +308,7 @@ def test_dart_overhang_result_drives_stage1_gate(tmp_path: Path) -> None:
         naver_collector=SmallNaverCollector(),
         dart_collector=MockCompanyEvents(overhang_safe=False),
         market_date=AS_OF,
+        source="krx",
         config=RadarConfig(cache_dir=tmp_path / "cache", opendart_api_key=None),
     )
 
@@ -327,6 +331,7 @@ def test_dart_collection_error_is_logged_and_fails_overhang_closed(
         naver_collector=SmallNaverCollector(),
         dart_collector=FailingDart(),
         market_date=AS_OF,
+        source="krx",
         config=RadarConfig(cache_dir=tmp_path / "cache", opendart_api_key=None),
     )
 

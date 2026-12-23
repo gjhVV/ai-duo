@@ -150,6 +150,7 @@ def run_command(
     markets: str = "KOSPI,KOSDAQ",
     max_stocks: int | None = None,
     cache_dir: Path | None = None,
+    source: str = "auto",
     disable_dart: bool = False,
 ) -> RadarSnapshot:
     """Run a prepared bundle, validate a snapshot, or use the sample fixture.
@@ -166,6 +167,7 @@ def run_command(
             markets=markets,
             max_stocks=max_stocks,
             cache_dir=str(cache_dir) if cache_dir is not None else None,
+            source=source,
             disable_dart=disable_dart,
         )
         snapshot = _build_snapshot(bundle)
@@ -197,7 +199,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser = subparsers.add_parser("run", help="validate and write a snapshot")
     run_parser.add_argument("--input", type=Path, help="prepared snapshot input (default: sample fixture)")
     run_parser.add_argument("--output", type=Path, required=True, help="snapshot output path")
-    run_parser.add_argument("--live", action="store_true", help="collect KRX and Naver live data")
+    run_parser.add_argument("--live", action="store_true", help="collect live data from the selected source")
     run_parser.add_argument(
         "--date", type=date.fromisoformat, help="market date in YYYY-MM-DD format (default: latest trading day)"
     )
@@ -206,6 +208,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run_parser.add_argument("--max-stocks", type=int, help="limit the live universe for quick runs")
     run_parser.add_argument("--cache-dir", type=Path, help="live response cache directory")
+    run_parser.add_argument(
+        "--source", choices=("auto", "naver", "krx"), default="auto",
+        help="live data source (auto uses Naver directly without KRX credentials)",
+    )
     run_parser.add_argument(
         "--disable-dart", action="store_true", help="skip OpenDART even when an API key is configured"
     )
@@ -228,6 +234,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 markets=args.markets,
                 max_stocks=args.max_stocks,
                 cache_dir=args.cache_dir,
+                source=args.source,
                 disable_dart=args.disable_dart,
             )
             print(
