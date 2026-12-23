@@ -5,11 +5,12 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta
 from io import BytesIO
 import logging
+import threading
 from typing import Any, Mapping
 from xml.etree import ElementTree
 from zipfile import BadZipFile, ZipFile
 
-from .cache import JsonCache, RateLimitedJsonClient
+from .cache import JsonCache, RateLimitedJsonClient, iso_week_cache_date
 
 
 BASE_URL = "https://opendart.fss.or.kr/api"
@@ -123,11 +124,17 @@ class DartCollector:
         self.base_url = base_url.rstrip("/")
         self.corp_code_url = f"{self.base_url}/corpCode.xml"
         self.list_url = f"{self.base_url}/list.json"
+        self._corp_map_lock = threading.Lock()
 
     def get_corp_code_map(self, as_of_date: date | str | None = None) -> dict[str, str]:
         """Return the 6-digit stock-code to 8-digit DART corporation-code map."""
+        with self._corp_map_lock:
+            return self._load_corp_code_map(as_of_date)
+
+    def _load_corp_code_map(self, as_of_date: date | str | None = None) -> dict[str, str]:
         cache_date = _as_date(as_of_date)
-        cached = self.cache.get("opendart-corp-map", "stock-to-corp", cache_date)
+        weekly_date = iso_week_cache_date(cache_date)
+        cached = self.cache.get("opendart-corp-map", "stock-to-corp", weekly_date)
         if isinstance(cached, dict):
             return {str(stock).zfill(6): str(corp) for stock, corp in cached.items()}
         payload = self.client.get_bytes(
@@ -135,7 +142,7 @@ class DartCollector:
             params={"crtfc_key": self.api_key},
             namespace="opendart-corp-zip",
             cache_key="corpCode.xml",
-            cache_date=cache_date,
+            cache_date=weekly_date,
         )
         try:
             with ZipFile(BytesIO(payload)) as archive:
@@ -154,7 +161,7 @@ class DartCollector:
             corp_code = (item.findtext("corp_code") or "").strip()
             if stock_code.isdigit() and corp_code.isdigit():
                 mapping[stock_code.zfill(6)] = corp_code.zfill(8)
-        self.cache.set("opendart-corp-map", "stock-to-corp", mapping, cache_date)
+        self.cache.set("opendart-corp-map", "stock-to-corp", mapping, weekly_date)
         return mapping
 
     def get_corp_code(self, stock_code: str, as_of_date: date | str | None = None) -> str | None:

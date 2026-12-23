@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 import logging
 import math
@@ -24,6 +25,8 @@ from .screener.stage1_filter import evaluate_stage1, filter_stage1
 WON_PER_EOK = 100_000_000
 HISTORY_CALENDAR_DAYS = 430
 BACKTEST_TRADING_DAY_OFFSETS = (240, 180, 120)
+FULL_TREND_MAX_PAGES = 10
+REFERENCE_SAMPLE_PER_GROUP = 20
 LOGGER = logging.getLogger(__name__)
 
 
@@ -368,6 +371,27 @@ def _assign_sector_context(entries: Sequence[dict[str, Any]]) -> None:
             }
 
 
+def _passes_candidate_cutoffs(
+    stock: Mapping[str, Any],
+    total_score: float,
+    config: RadarConfig,
+    *,
+    min_score: float | None = None,
+) -> bool:
+    """Apply the configured low-rebound and score limits to a scored stock."""
+    score_floor = config.min_candidate_score if min_score is None else min_score
+    if not math.isfinite(total_score) or (score_floor > 0 and total_score < score_floor):
+        return False
+    low_distance = _finite(stock.get("dist_from_52w_low_pct"))
+    high_distance = _finite(stock.get("dist_from_52w_high_pct"))
+    return bool(
+        low_distance is not None
+        and 0 <= low_distance <= config.max_candidate_low_distance_pct
+        and high_distance is not None
+        and high_distance <= config.max_candidate_high_distance_pct
+    )
+
+
 def _reference_observation(entry: Mapping[str, Any]) -> dict[str, Any] | None:
     daily = entry["daily"]
     flow_by_day = entry["flows"]
@@ -450,8 +474,13 @@ def _benchmark_history(
 
 
 def _make_backtest_periods(
-    entries: Sequence[dict[str, Any]], benchmark: Mapping[date, float]
+    entries: Sequence[dict[str, Any]],
+    benchmark: Mapping[date, float],
+    *,
+    config: RadarConfig | None = None,
+    min_score: float | None = None,
 ) -> list[dict[str, Any]]:
+    active_config = config or RadarConfig.from_env()
     periods: list[dict[str, Any]] = []
     if not entries:
         return periods
@@ -474,8 +503,12 @@ def _make_backtest_periods(
             entry = item["entry"]
             bars = entry["daily"]
             anchor = item["anchor_index"]
-            analysis = score_candidate(item["stock"])
+            analysis = score_candidate(item["stock"], active_config)
             if not analysis["passed"]:
+                continue
+            if not _passes_candidate_cutoffs(
+                item["stock"], float(analysis["total_score"]), active_config, min_score=min_score
+            ):
                 continue
             start_close = float(bars[anchor]["close"])
             if start_close <= 0:
@@ -585,6 +618,9 @@ def build_live_bundle(
     market_date: date | datetime | str | None = None,
     markets: str | Iterable[str] = ("KOSPI", "KOSDAQ"),
     max_stocks: int | None = None,
+    workers: int = 4,
+    full_history: bool = False,
+    min_score: float | None = None,
     cache_dir: str | None = None,
     source: str = "auto",
     disable_dart: bool = False,
@@ -600,6 +636,10 @@ def build_live_bundle(
     log = logger or LOGGER
     if max_stocks is not None and max_stocks < 1:
         raise ValueError("max_stocks must be positive")
+    if workers < 1:
+        raise ValueError("workers must be positive")
+    if min_score is not None and (not math.isfinite(min_score) or min_score < 0):
+        raise ValueError("min_score must be a finite number greater than or equal to zero")
     if source not in {"auto", "naver", "krx"}:
         raise ValueError("source must be auto, naver, or krx")
     active_config = config or RadarConfig.from_env()
@@ -616,6 +656,9 @@ def build_live_bundle(
                     market_date=market_date,
                     markets=markets,
                     max_stocks=max_stocks,
+                    workers=workers,
+                    full_history=full_history,
+                    min_score=min_score,
                     cache_dir=cache_dir,
                     source="krx",
                     disable_dart=disable_dart,
@@ -631,6 +674,9 @@ def build_live_bundle(
             market_date=market_date,
             markets=markets,
             max_stocks=max_stocks,
+            workers=workers,
+            full_history=full_history,
+            min_score=min_score,
             cache_dir=cache_dir,
             source="naver",
             disable_dart=disable_dart,
@@ -711,23 +757,97 @@ def build_live_bundle(
     primary = krx if source == "krx" else naver
 
     start_day = end_day - timedelta(days=HISTORY_CALENDAR_DAYS)
-    entries: list[dict[str, Any]] = []
-    failures = 0
-    dart_failures = 0
+    exclusion_keys = (
+        "normal_listing", "common_stock", "market_cap_ok", "liquidity_ok",
+        "financial_safe", "debt_ok", "overhang_safe",
+    )
+    exclusions = {key: 0 for key in exclusion_keys}
+    preselected_master: list[dict[str, Any]] = []
     for master_row in master:
         ticker = str(master_row.get("ticker", "")).zfill(6)
+        naver_row = naver_by_ticker.get(ticker, {})
+        listing = {**master_row, **naver_row}
+        name = str(master_row.get("name") or naver_row.get("name") or ticker)
+        common_stock = _is_common_stock(name, {})
+        if not common_stock:
+            exclusions["common_stock"] += 1
+        has_market_cap = any(
+            listing.get(key) is not None for key in ("market_cap_eok", "market_cap")
+        )
+        market_cap = _market_cap_eok([], listing)
+        undersized = has_market_cap and market_cap < active_config.min_market_cap_eok
+        if undersized:
+            exclusions["market_cap_ok"] += 1
+        if not common_stock or undersized:
+            continue
+        preselected_master.append(master_row)
+
+    industry_map: dict[str, str] = {}
+    get_industry_map = getattr(naver, "get_industry_map", None)
+    if preselected_master and callable(get_industry_map):
+        try:
+            candidate_map = get_industry_map(end_day)
+            if isinstance(candidate_map, Mapping):
+                industry_map = {str(code).strip(): str(name).strip() for code, name in candidate_map.items()}
+        except Exception as exc:
+            log.warning("Naver industry list collection failed: %s", exc)
+
+    def collect_one(
+        master_row: dict[str, Any],
+    ) -> tuple[dict[str, Any] | None, tuple[str, ...], str | None, int]:
+        ticker = str(master_row.get("ticker", "")).zfill(6)
+        naver_row = naver_by_ticker.get(ticker, {})
         try:
             daily = _daily_rows(primary.get_daily_market_data(ticker, start_day, end_day))
             if len(daily) < 10:
                 raise ValueError(f"only {len(daily)} valid daily bars")
-            flows = _flow_rows(primary.get_investor_trading_value(ticker, start_day, end_day))
+            trailing = daily[-20:]
+            average_value_eok = (
+                sum(float(row["trading_value"]) for row in trailing)
+                / len(trailing)
+                / WON_PER_EOK
+            )
+            early_rejections: list[str] = []
+            if average_value_eok < active_config.min_avg_value_20d_eok:
+                early_rejections.append("liquidity_ok")
+            if float(daily[-1]["volume"]) <= 0:
+                early_rejections.append("normal_listing")
+            if early_rejections:
+                return None, tuple(early_rejections), None, 0
+
+            if source == "naver":
+                trend_pages = FULL_TREND_MAX_PAGES if full_history else 1
+                raw_flows = primary.get_investor_trading_value(
+                    ticker, start_day, end_day, max_pages=trend_pages
+                )
+            else:
+                raw_flows = primary.get_investor_trading_value(ticker, start_day, end_day)
+            flows = _flow_rows(raw_flows)
             profile = naver.get_stock_profile(ticker, cache_date=end_day)
             if not isinstance(profile, Mapping):
                 raise ValueError("Naver profile response is not an object")
-            naver_row = naver_by_ticker.get(ticker, {})
-            stock = _build_stock_features(master_row, daily, flows, profile, naver_row)
+            profile = dict(profile)
+            industry_code = str(profile.get("industry_code") or "").strip()
+            if (not profile.get("sector") or profile.get("sector") == "업종 미분류") and industry_code:
+                normalized_code = industry_code
+                if industry_code.isdigit():
+                    normalized_code = industry_code.lstrip("0") or "0"
+                profile["sector"] = (
+                    industry_map.get(industry_code)
+                    or industry_map.get(normalized_code)
+                    or f"업종#{industry_code}"
+                )
+            feature_naver_row = dict(naver_row)
+            if (
+                feature_naver_row.get("market_cap") is None
+                and feature_naver_row.get("market_cap_eok") is None
+                and profile.get("market_cap") is not None
+            ):
+                feature_naver_row["market_cap"] = profile["market_cap"]
+            stock = _build_stock_features(master_row, daily, flows, profile, feature_naver_row)
             if stock is None:
                 raise ValueError("insufficient price history to build a candidate")
+            dart_failures = 0
             if dart is not None and stock.get("is_common_stock", True) and stock.get("normal_listing", True):
                 try:
                     result = dart.get_company_events(
@@ -751,39 +871,97 @@ def build_live_bundle(
                         result.get("shareholder_event_summary", "") or ""
                     )
                 except Exception as exc:
-                    dart_failures += 1
-                    # Missing disclosures cannot safely certify an issuer as clear of dilution.
+                    dart_failures = 1
                     stock["overhang_safe"] = False
                     stock["shareholder_event_summary"] = ""
                     log.warning("OpenDART collection failed for %s: %s", ticker, exc)
-            entries.append(
+            return (
                 {
                     "master": master_row,
                     "daily": daily,
                     "flows": flows,
-                    "profile": dict(profile),
-                    "naver_row": naver_row,
+                    "profile": profile,
+                    "naver_row": feature_naver_row,
                     "stock": stock,
-                }
+                },
+                (),
+                None,
+                dart_failures,
             )
         except Exception as exc:
-            failures += 1
-            log.warning("Skipping %s (%s): %s", ticker, master_row.get("name", "unknown"), exc)
-    if not entries:
-        raise RuntimeError("live pipeline collected no usable stocks")
+            return None, (), str(exc), 0
 
-    _, exclusions = filter_stage1(entry["stock"] for entry in entries)
+    if workers == 1:
+        results = [collect_one(master_row) for master_row in preselected_master]
+    else:
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="radar-stock") as pool:
+            results = list(pool.map(collect_one, preselected_master))
+    entries: list[dict[str, Any]] = []
+    collection_failures = 0
+    dart_failures = 0
+    for master_row, (entry, early_rejections, failure, dart_error_count) in zip(preselected_master, results):
+        ticker = str(master_row.get("ticker", "")).zfill(6)
+        dart_failures += dart_error_count
+        for key in early_rejections:
+            exclusions[key] += 1
+        if failure:
+            collection_failures += 1
+            log.warning("Skipping %s (%s): %s", ticker, master_row.get("name", "unknown"), failure)
+        elif entry is not None:
+            entries.append(entry)
+
+    _, observed_exclusions = filter_stage1(
+        (entry["stock"] for entry in entries), active_config
+    )
+    for key, count in observed_exclusions.items():
+        exclusions[key] += count
     _assign_sector_context(entries)
     reference_observations = [
         observation for entry in entries
         if (observation := _reference_observation(entry)) is not None
     ]
     winners, controls = classify_reference_groups(reference_observations)
+    if source == "naver" and not full_history:
+        selected_references = [
+            *winners[:REFERENCE_SAMPLE_PER_GROUP],
+            *controls[:REFERENCE_SAMPLE_PER_GROUP],
+        ]
+        selected_tickers = {str(row.get("ticker", "")).zfill(6) for row in selected_references}
+        history_entries = [entry for entry in entries if entry["stock"]["ticker"] in selected_tickers]
+
+        def collect_full_trend(entry: dict[str, Any]) -> tuple[dict[str, Any], dict[date, dict[str, float]] | None]:
+            try:
+                rows = naver.get_investor_trading_value(
+                    entry["stock"]["ticker"], start_day, end_day, max_pages=FULL_TREND_MAX_PAGES
+                )
+                return entry, _flow_rows(rows)
+            except Exception as exc:
+                log.warning("Naver full trend expansion failed for %s: %s", entry["stock"]["ticker"], exc)
+                return entry, None
+
+        if history_entries:
+            if workers == 1:
+                expanded = [collect_full_trend(entry) for entry in history_entries]
+            else:
+                with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="radar-history") as pool:
+                    expanded = list(pool.map(collect_full_trend, history_entries))
+            for entry, historical_flows in expanded:
+                if historical_flows is not None:
+                    entry["flows"] = historical_flows
+            reference_observations = [
+                observation for entry in entries
+                if entry["stock"]["ticker"] in selected_tickers
+                and (observation := _reference_observation(entry)) is not None
+            ]
+            winners, controls = classify_reference_groups(reference_observations)
     benchmark = _benchmark_history(primary, start_day, end_day, log)
-    backtest_periods = _make_backtest_periods(entries, benchmark)
+    backtest_periods = _make_backtest_periods(
+        entries, benchmark, config=active_config, min_score=min_score
+    )
     log.info(
-        "Live pipeline collected %d/%d tickers; skipped %d; reference samples %d winners/%d controls; backtest periods %d",
-        len(entries), len(master), failures, len(winners), len(controls), len(backtest_periods),
+        "Live pipeline collected %d/%d tickers; skipped %d (%d collection failures); reference samples %d winners/%d controls; backtest periods %d",
+        len(entries), len(master), len(master) - len(entries), collection_failures,
+        len(winners), len(controls), len(backtest_periods),
     )
     return {
         "market_date": end_day.isoformat(),
@@ -801,7 +979,8 @@ def build_live_bundle(
         "collection_stats": {
             "requested": len(master),
             "collected": len(entries),
-            "skipped": failures,
+            "skipped": len(master) - len(entries),
+            "collection_failures": collection_failures,
             "dart_failures": dart_failures,
             "source": source,
             "exclusions": exclusions,

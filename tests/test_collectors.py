@@ -7,7 +7,7 @@ import pandas as pd
 import pytest
 import requests
 
-from k_bottom_radar.collectors.cache import JsonCache, RateLimitedJsonClient
+from k_bottom_radar.collectors.cache import JsonCache, RateLimitedJsonClient, iso_week_cache_date
 from k_bottom_radar.collectors.krx import KRXCollector
 from k_bottom_radar.collectors.naver import DEFAULT_USER_AGENT, NaverCollector
 
@@ -80,6 +80,16 @@ def test_json_cache_is_date_scoped(tmp_path) -> None:
 
     assert cache.get("naver", "ticker:005930", date(2026, 12, 22)) == {"price": 100}
     assert cache.get("naver", "ticker:005930", date(2026, 12, 23)) is None
+
+
+def test_json_cache_can_share_entries_across_one_iso_week(tmp_path) -> None:
+    cache = JsonCache(tmp_path / "cache")
+    tuesday = date(2026, 12, 22)
+    thursday = date(2026, 12, 24)
+    cache.set("static", "industry-map", {"001": "반도체"}, iso_week_cache_date(tuesday))
+
+    assert iso_week_cache_date(tuesday) == iso_week_cache_date(thursday) == date(2026, 12, 21)
+    assert cache.get("static", "industry-map", iso_week_cache_date(thursday)) == {"001": "반도체"}
 
 
 def test_http_client_retries_then_caches_success(tmp_path) -> None:
@@ -191,7 +201,7 @@ def test_naver_profile_parses_metric_rows() -> None:
         "week52_low": 50000.0, "per": 12.4, "pbr": 1.8, "roe_pct": 14.2,
         "debt_ratio_pct": 110.0, "op_margin_pct": 18.5, "market_cap": None,
         "earnings_turnaround": False, "yoy_op_profit_growth_pct": None,
-        "consecutive_operating_loss_years": 0,
+        "consecutive_operating_loss_years": 0, "industry_code": None,
     }
 
 
@@ -290,7 +300,7 @@ def test_naver_profile_keeps_integration_values_when_annual_finance_fails() -> N
     assert profile["op_margin_pct"] == 6.2
 
 
-def test_naver_profile_fetches_basic_for_missing_integration_industry() -> None:
+def test_naver_profile_keeps_industry_code_without_per_stock_basic_request() -> None:
     class FakeClient:
         def __init__(self) -> None:
             self.urls: list[str] = []
@@ -298,22 +308,83 @@ def test_naver_profile_fetches_basic_for_missing_integration_industry() -> None:
         def get_json(self, url: str, **kwargs: Any) -> Any:
             self.urls.append(url)
             if url.endswith("/integration"):
-                return {"stockInfo": {"stockName": "샘플바이오"}}
+                return {"stockInfo": {"stockName": "샘플바이오", "industryCode": "0017"}}
             if url.endswith("/finance/annual"):
                 return {"financeInfo": {}}
-            if url.endswith("/basic"):
-                return {"basicInfo": {"wicsIndustryName": "생명과학"}}
             raise AssertionError(f"unexpected URL: {url}")
 
     client = FakeClient()
     profile = NaverCollector(client=client).get_stock_profile("1234")
 
-    assert profile["sector"] == "생명과학"
+    assert profile["sector"] is None
+    assert profile["industry_code"] == "0017"
     assert client.urls == [
         "https://m.stock.naver.com/api/stock/001234/integration",
         "https://m.stock.naver.com/api/stock/001234/finance/annual",
-        "https://m.stock.naver.com/api/stock/001234/basic",
     ]
+
+
+def test_naver_industry_map_uses_weekly_cached_upjong_endpoint() -> None:
+    class FakeClient:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, dict[str, Any]]] = []
+
+        def get_json(self, url: str, **kwargs: Any) -> Any:
+            self.calls.append((url, kwargs))
+            return {
+                "upjongList": [
+                    {"industryCode": "0017", "industryName": "생명과학"},
+                    {"industryCode": 20, "industryName": "반도체"},
+                ]
+            }
+
+    client = FakeClient()
+    mapping = NaverCollector(client=client).get_industry_map(date(2026, 12, 24))
+
+    assert mapping == {"0017": "생명과학", "20": "반도체"}
+    assert client.calls[0][0].endswith("/stocks/upjong")
+    assert client.calls[0][1]["cache_date"] == date(2026, 12, 21)
+
+
+def test_naver_industry_map_tries_industry_endpoint_after_upjong_failure() -> None:
+    class FakeClient:
+        def __init__(self) -> None:
+            self.urls: list[str] = []
+
+        def get_json(self, url: str, **kwargs: Any) -> Any:
+            self.urls.append(url)
+            if url.endswith("/stocks/upjong"):
+                raise RuntimeError("upjong endpoint unavailable")
+            return {"industryList": [{"code": "009", "name": "2차전지"}]}
+
+    client = FakeClient()
+    mapping = NaverCollector(client=client).get_industry_map(date(2026, 12, 24))
+
+    assert mapping == {"009": "2차전지"}
+    assert client.urls[1].endswith("/stocks/industry")
+
+
+def test_naver_annual_finance_cache_hits_across_same_iso_week(tmp_path) -> None:
+    class Session:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def get(self, url: str, *, params: Any = None, timeout: int = 20) -> FakeResponse:
+            self.calls.append(url)
+            if url.endswith("/integration"):
+                payload = {"stockInfo": {"stockName": "테스트", "industryName": "반도체"}}
+            else:
+                payload = {"financeInfo": {}}
+            return FakeResponse(payload)
+
+    session = Session()
+    client = RateLimitedJsonClient(JsonCache(tmp_path / "cache"), session=session, min_interval=0)
+    collector = NaverCollector(client=client)
+    collector.get_stock_profile("000001", cache_date=date(2026, 12, 22))
+    collector.get_stock_profile("000001", cache_date=date(2026, 12, 24))
+
+    assert session.calls.count("https://m.stock.naver.com/api/stock/000001/integration") == 2
+    assert session.calls.count("https://m.stock.naver.com/api/stock/000001/finance/annual") == 1
 
 
 def test_naver_finance_annual_parses_columns_keys_and_consensus_forecasts() -> None:
@@ -384,7 +455,7 @@ def test_naver_investor_trend_stops_on_repeated_page_and_passes_bizdate_cursor()
     client = FakeClient()
     start_day = end_day - timedelta(days=120)
     rows = NaverCollector(client=client).get_investor_trading_value(
-        "005930", start_day, end_day
+        "005930", start_day, end_day, max_pages=2
     )
 
     assert len(client.calls) == 2
@@ -401,6 +472,7 @@ def test_naver_default_session_sets_browser_user_agent() -> None:
     collector = NaverCollector()
 
     assert collector.client.session.headers["User-Agent"] == DEFAULT_USER_AGENT
+    assert collector.client.min_interval == 0.15
 
 
 def test_naver_daily_market_data_normalizes_chart_response() -> None:
