@@ -90,6 +90,9 @@ class MockKRXCollector:
 
 
 class MockNaverCollector:
+    def __init__(self) -> None:
+        self.market_master_calls: list[dict[str, object]] = []
+
     def get_market_stocks(self, market: str, *, cache_date: date, max_pages: int = 1000) -> list[dict]:
         return [
             {"ticker": ticker, "name": spec["name"], "market": spec["market"], "sector": "반도체", "change_1d_pct": 2.1}
@@ -97,7 +100,10 @@ class MockNaverCollector:
             if spec["market"] == market
         ]
 
-    def get_market_master(self, market_date: date, markets: tuple[str, ...]) -> list[dict]:
+    def get_market_master(
+        self, market_date: date, markets: tuple[str, ...], *, max_pages: int = 1000
+    ) -> list[dict]:
+        self.market_master_calls.append({"market_date": market_date, "markets": markets, "max_pages": max_pages})
         return [
             {**row, "market_cap": MockKRXCollector().specs[row["ticker"]]["cap"] * WON_PER_EOK}
             for market in markets
@@ -170,7 +176,7 @@ def test_mock_live_pipeline_builds_contract_snapshot_and_backtest() -> None:
     assert len(follower.price_series) == 20
 
 
-def test_live_cli_passes_options_and_writes_valid_snapshot(tmp_path, monkeypatch, caplog) -> None:
+def test_live_cli_passes_options_and_writes_valid_snapshot(tmp_path, monkeypatch, caplog, capsys) -> None:
     krx = MockKRXCollector()
     naver = MockNaverCollector()
     actual_builder = build_live_bundle
@@ -202,8 +208,10 @@ def test_live_cli_passes_options_and_writes_valid_snapshot(tmp_path, monkeypatch
     snapshot = cli.validate_command(output)
     assert snapshot.meta.data_mode == "live"
     assert snapshot.meta.data_sources == ["naver_stock_api"]
+    assert naver.market_master_calls[0]["max_pages"] == 1
     assert len(snapshot.candidates) == 2
     assert "Skipping 000003" in caplog.text
+    assert "Stage 1 exclusions=" in capsys.readouterr().err
 
 
 def test_auto_live_pipeline_uses_naver_only_without_krx_credentials(tmp_path, monkeypatch) -> None:
@@ -249,6 +257,64 @@ def test_auto_live_pipeline_falls_back_to_naver_after_krx_failure(tmp_path, monk
     assert bundle["collection_stats"]["source"] == "naver"
     assert bundle["data_sources"] == ["naver_stock_api"]
     assert "falling back to Naver only" in caplog.text
+
+
+def test_pipeline_skips_dart_for_preferred_stock_and_reports_stage1_exclusions(tmp_path) -> None:
+    class PreferredNaverCollector(MockNaverCollector):
+        def get_market_master(
+            self, market_date: date, markets: tuple[str, ...], *, max_pages: int = 1000
+        ) -> list[dict]:
+            rows = super().get_market_master(market_date, markets, max_pages=max_pages)
+            rows.append(
+                {
+                    "ticker": "005935", "name": "삼성전자우", "market": "KOSPI",
+                    "market_cap": 1_000 * WON_PER_EOK, "sector": "반도체", "change_1d_pct": 1.0,
+                }
+            )
+            return rows
+
+        def get_daily_market_data(self, ticker: str, start_date: date, end_date: date) -> list[dict]:
+            source_ticker = "000001" if ticker == "005935" else ticker
+            return MockKRXCollector().get_daily_market_data(source_ticker, start_date, end_date)
+
+        def get_investor_trading_value(self, ticker: str, start_date: date, end_date: date) -> list[dict]:
+            source_ticker = "000001" if ticker == "005935" else ticker
+            return MockKRXCollector().get_investor_trading_value(source_ticker, start_date, end_date)
+
+        def get_stock_profile(self, ticker: str, *, cache_date: date) -> dict:
+            if ticker == "005935":
+                profile = super().get_stock_profile("000001", cache_date=cache_date)
+                profile.update({"name": "삼성전자우", "is_common_stock": False})
+                return profile
+            return super().get_stock_profile(ticker, cache_date=cache_date)
+
+    class RecordingDartCollector:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, object]] = []
+
+        def get_company_events(self, ticker: str, **kwargs: object) -> dict[str, object]:
+            self.calls.append({"ticker": ticker, **kwargs})
+            return {
+                "available": True,
+                "overhang_safe": True,
+                "shareholder_event": False,
+                "shareholder_event_summary": "",
+            }
+
+    naver = PreferredNaverCollector()
+    dart = RecordingDartCollector()
+
+    bundle = build_live_bundle(
+        naver_collector=naver,
+        dart_collector=dart,
+        market_date=MARKET_DATE,
+        source="naver",
+        config=RadarConfig(cache_dir=tmp_path / "cache", opendart_api_key=None),
+    )
+
+    assert "005935" in {stock["ticker"] for stock in bundle["stocks"]}
+    assert "005935" not in {call["ticker"] for call in dart.calls}
+    assert bundle["collection_stats"]["exclusions"]["common_stock"] == 1
 
 
 def test_historical_cutoff_uses_cutoff_daily_change_not_current_naver_quote() -> None:

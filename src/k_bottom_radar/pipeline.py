@@ -18,7 +18,7 @@ from .collectors.naver import NaverCollector
 from .config import RadarConfig
 from .screener import score_candidate
 from .screener.stage3_flow import flow_price_divergence_detected
-from .screener.stage1_filter import evaluate_stage1
+from .screener.stage1_filter import evaluate_stage1, filter_stage1
 
 
 WON_PER_EOK = 100_000_000
@@ -618,9 +618,12 @@ def build_live_bundle(
         ]
     else:
         end_day = requested_day or date.today()
+        listing_options: dict[str, Any] = {}
+        if max_stocks is not None:
+            listing_options["max_pages"] = max(1, math.ceil(max_stocks / 100))
         master = [
             dict(row)
-            for row in naver.get_market_master(end_day, selected_markets)
+            for row in naver.get_market_master(end_day, selected_markets, **listing_options)
             if str(row.get("market", "")).upper() in selected_markets
         ]
     if max_stocks is not None:
@@ -662,7 +665,7 @@ def build_live_bundle(
             stock = _build_stock_features(master_row, daily, flows, profile, naver_row)
             if stock is None:
                 raise ValueError("insufficient price history to build a candidate")
-            if dart is not None:
+            if dart is not None and stock.get("is_common_stock", True) and stock.get("normal_listing", True):
                 try:
                     result = dart.get_company_events(
                         ticker,
@@ -706,6 +709,7 @@ def build_live_bundle(
     if not entries:
         raise RuntimeError("live pipeline collected no usable stocks")
 
+    _, exclusions = filter_stage1(entry["stock"] for entry in entries)
     _assign_sector_context(entries)
     reference_observations = [
         observation for entry in entries
@@ -737,6 +741,7 @@ def build_live_bundle(
             "skipped": failures,
             "dart_failures": dart_failures,
             "source": source,
+            "exclusions": exclusions,
         },
         "reference_groups": {"winners": len(winners), "controls": len(controls)},
     }

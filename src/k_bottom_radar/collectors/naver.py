@@ -61,7 +61,7 @@ def _number(value: Any) -> float | None:
         return None
     if isinstance(value, (int, float)):
         return float(value)
-    text = str(value).strip().replace(",", "").replace("%", "")
+    text = str(value).strip().replace(",", "").replace("%", "").replace("−", "-")
     if not text or text in {"-", "N/A", "—", "없음"}:
         return None
     # Naver may render market-cap values in Korean large-number units.
@@ -145,7 +145,7 @@ def _money_amount_won(value: Any) -> float | None:
 def _investor_net_won(row: Mapping[str, Any], kind: str, close: float) -> float:
     names = {
         "foreign": ("foreign", "foreigner", "외국인"),
-        "institutional": ("institutional", "institution", "기관"),
+        "institutional": ("institutional", "institution", "organ", "기관"),
         "individual": ("individual", "retail", "개인"),
     }[kind]
     direct_aliases: list[str] = []
@@ -163,6 +163,7 @@ def _investor_net_won(row: Mapping[str, Any], kind: str, close: float) -> float:
             (
                 f"{name}NetBuyQuantity", f"{name}NetBuyVolume", f"{name}NetBuy",
                 f"{name}NetPurchaseQuantity", f"{name}NetPurchaseVolume", f"{name}NetPurchase",
+                f"{name}PureBuyQuant", f"{name}PureBuyQuantity",
                 f"{name}순매수수량", f"{name}순매수량", f"{name}순매수",
             )
         )
@@ -180,6 +181,164 @@ def _investor_net_won(row: Mapping[str, Any], kind: str, close: float) -> float:
     if buy is not None or sell is not None:
         return ((buy or 0.0) - (sell or 0.0)) * close
     return 0.0
+
+
+def _finance_label(value: Any) -> str:
+    if isinstance(value, Mapping):
+        label = _direct_value(value, ("title", "label", "name", "period", "date", "value", "code"))
+        return str(label or "").strip()
+    return str(value or "").strip()
+
+
+def _finance_period_key(label: str) -> tuple[int, int] | None:
+    match = re.search(r"(?<!\d)(20\d{2})(?!\d)", label)
+    if not match:
+        return None
+    remainder = label[match.end():]
+    month_match = re.search(r"(?:[./-]\s*(0?[1-9]|1[0-2])\b|\b(0?[1-9]|1[0-2])\s*월)", remainder)
+    quarter_match = re.search(r"\bQ\s*([1-4])|([1-4])\s*분기", remainder, re.IGNORECASE)
+    month = int(next((value for value in month_match.groups() if value), 0)) if month_match else 0
+    if quarter_match and not month:
+        quarter = int(next(value for value in quarter_match.groups() if value))
+        month = quarter * 3
+    return int(match.group(1)), month
+
+
+def _finance_is_estimate(value: Any, label: str) -> bool:
+    if isinstance(value, Mapping):
+        flag = _direct_value(value, ("isEstimate", "isForecast", "estimated", "forecast"))
+        if isinstance(flag, bool):
+            return flag
+        if flag is not None and str(flag).strip().lower() in {
+            "1", "true", "yes", "y", "예상", "추정", "estimated", "forecast"
+        }:
+            return True
+    return bool(re.search(r"\(\s*E\s*\)|\bE\b|예상|추정|전망", label, re.IGNORECASE))
+
+
+def _finance_columns(finance_info: Mapping[str, Any]) -> tuple[list[str], list[int]]:
+    raw_titles = _direct_value(finance_info, ("trTitleList", "titleList", "periodList"))
+    if not isinstance(raw_titles, list):
+        return [], []
+    titles = [_finance_label(value) for value in raw_titles]
+    actual_indices = [
+        index for index, (raw, label) in enumerate(zip(raw_titles, titles))
+        if label and not _finance_is_estimate(raw, label)
+    ]
+    if any(_finance_period_key(titles[index]) is not None for index in actual_indices):
+        actual_indices.sort(
+            key=lambda index: (_finance_period_key(titles[index]) or (-1, -1), index)
+        )
+    return titles, actual_indices
+
+
+def _finance_row_value(row: Mapping[str, Any], titles: list[str], index: int) -> Any | None:
+    cell_source = _direct_value(row, ("dataList", "valueList", "values", "cells", "data", "items"))
+    if isinstance(cell_source, list):
+        mapped: dict[str, Any] = {}
+        for cell in cell_source:
+            if not isinstance(cell, Mapping):
+                continue
+            label = _finance_label(cell)
+            if label and _direct_value(cell, ("value", "text", "rawValue", "displayValue", "amount")) is not None:
+                mapped[_key(label)] = _direct_value(
+                    cell, ("value", "text", "rawValue", "displayValue", "amount")
+                )
+        if mapped and index < len(titles):
+            target = _key(titles[index])
+            if target in mapped:
+                return mapped[target]
+        if index < len(cell_source):
+            cell = cell_source[index]
+            if isinstance(cell, Mapping):
+                return _find(cell, ("value", "text", "rawValue", "displayValue", "amount"))
+            return cell
+        return None
+    if isinstance(cell_source, Mapping):
+        wanted = _key(titles[index]) if index < len(titles) else ""
+        for label, value in cell_source.items():
+            if _key(label) == wanted:
+                return _find(value, ("value", "text", "rawValue", "displayValue", "amount"))
+    if index < len(titles):
+        wanted = _key(titles[index])
+        for label, value in row.items():
+            if _key(label) == wanted:
+                return value
+    return None
+
+
+def _finance_metrics(payload: Any) -> dict[str, Any]:
+    finance_info = _find(payload, ("financeInfo",))
+    if not isinstance(finance_info, Mapping):
+        return {}
+    titles, actual_indices = _finance_columns(finance_info)
+    row_list = _direct_value(finance_info, ("rowList", "rows", "financeRows"))
+    if not isinstance(row_list, list) or not actual_indices:
+        return {}
+
+    rows: dict[str, Mapping[str, Any]] = {}
+    for row in row_list:
+        if not isinstance(row, Mapping):
+            continue
+        label = _finance_label(_direct_value(row, ("title", "label", "name", "itemName", "code")))
+        normalized = _key(label)
+        if "부채비율" in normalized or "debtratio" in normalized:
+            rows["debt_ratio_pct"] = row
+        elif normalized == "roe" or "자기자본이익률" in normalized or "returnonequity" in normalized:
+            rows["roe_pct"] = row
+        elif "영업이익률" in normalized or "operatingprofitmargin" in normalized:
+            rows["op_margin_pct"] = row
+        elif (
+            ("영업이익" in normalized or "operatingprofit" in normalized)
+            and "률" not in normalized and "margin" not in normalized
+        ):
+            rows["operating_profit"] = row
+
+    values: dict[str, Any] = {}
+    latest_index = actual_indices[-1]
+    for field in ("debt_ratio_pct", "roe_pct", "op_margin_pct"):
+        row = rows.get(field)
+        values[field] = _number(_finance_row_value(row, titles, latest_index)) if row else None
+
+    profit_row = rows.get("operating_profit")
+    profit_values = [
+        _number(_finance_row_value(profit_row, titles, index)) if profit_row else None
+        for index in actual_indices
+    ]
+    latest_profit = profit_values[-1] if profit_values else None
+    prior_profit = profit_values[-2] if len(profit_values) >= 2 else None
+    values["earnings_turnaround"] = bool(
+        latest_profit is not None and prior_profit is not None and latest_profit > 0 and prior_profit < 0
+    )
+    values["yoy_op_profit_growth_pct"] = (
+        round((latest_profit - prior_profit) / abs(prior_profit) * 100, 4)
+        if latest_profit is not None and prior_profit not in (None, 0)
+        else None
+    )
+    consecutive_losses = 0
+    for profit in reversed(profit_values[-3:]):
+        if profit is None or profit >= 0:
+            break
+        consecutive_losses += 1
+    values["consecutive_operating_loss_years"] = consecutive_losses
+    return values
+
+
+def _sector_name(payload: Any) -> Any | None:
+    stock_info = _find(payload, ("stockInfo",))
+    compare_info = _find(payload, ("industryCompareInfo", "industryInfo"))
+    aliases = ("industryName", "sectorName", "industry", "sector", "industryGroupName", "업종명", "업종")
+    for source in (stock_info, compare_info, payload):
+        if source is None:
+            continue
+        sector = _find(source, aliases)
+        if sector is not None and not isinstance(sector, (Mapping, list)) and str(sector).strip():
+            return sector
+    if isinstance(compare_info, Mapping):
+        sector = _find(compare_info, ("name", "value"))
+        if sector is not None and not isinstance(sector, (Mapping, list)):
+            return sector
+    return None
 
 
 def _stock_rows(payload: Any) -> list[Mapping[str, Any]]:
@@ -277,18 +436,24 @@ class NaverCollector:
         self,
         market_date: date | datetime | str,
         markets: Iterable[str] = ("KOSPI", "KOSDAQ"),
+        *,
+        max_pages: int = 1000,
     ) -> list[dict[str, Any]]:
         """Return Naver listings in the common KRX master row shape.
 
         Market capitalization is normalized to raw won; the shared pipeline
         converts it to 억 for screening just as it does for KRX responses.
         """
+        if max_pages < 1:
+            raise ValueError("max_pages must be positive")
         cache_day = _as_date(market_date)
         rows: list[dict[str, Any]] = []
         selected_markets = (markets,) if isinstance(markets, str) else markets
         for market_value in selected_markets:
             market = str(market_value).upper()
-            for stock in self.get_market_stocks(market, cache_date=cache_day):
+            for stock in self.get_market_stocks(
+                market, cache_date=cache_day, max_pages=max_pages
+            ):
                 cap = _market_cap_won(stock.get("market_cap"))
                 rows.append(
                     {
@@ -393,9 +558,10 @@ class NaverCollector:
                 namespace="naver-investor",
                 cache_date=end_day,
             )
-            page_rows = _dated_rows(payload, ("localDate", "date", "businessDay", "tradingDate"))
+            date_aliases = ("localDate", "date", "businessDay", "tradingDate", "bizdate", "bizDate")
+            page_rows = _dated_rows(payload, date_aliases)
             parsed_days = [
-                _date_from_row(_direct_value(row, ("localDate", "date", "businessDay", "tradingDate")))
+                _date_from_row(_direct_value(row, date_aliases))
                 for row in page_rows
             ]
             page_rows_with_dates = [
@@ -460,10 +626,26 @@ class NaverCollector:
             namespace="naver-stock",
             cache_date=cache_date,
         )
+        try:
+            finance_payload = self.client.get_json(
+                f"{self.base_url}/stock/{code}/finance/annual",
+                namespace="naver-finance-annual",
+                cache_date=cache_date,
+            )
+        except Exception:
+            # The finance endpoint is an enrichment source; retain the
+            # integration profile if annual statements are temporarily absent.
+            finance_payload = None
+        finance = _finance_metrics(finance_payload)
+        integration_roe = _number(_find(payload, ("roe", "ROE", "자기자본이익률")))
+        integration_debt = _number(_find(payload, ("debtRatio", "debtRatioPct", "부채비율")))
+        integration_op_margin = _number(
+            _find(payload, ("operatingProfitMargin", "opMargin", "영업이익률"))
+        )
         return {
             "ticker": code,
             "name": _find(payload, ("stockName", "itemName", "name")),
-            "sector": _find(payload, ("industryName", "sectorName", "industry", "sector")),
+            "sector": _sector_name(payload),
             "week52_high": _number(
                 _find(payload, ("highPriceOf52Weeks", "high52Week", "52주 최고가", "52주 최고"))
             ),
@@ -472,12 +654,19 @@ class NaverCollector:
             ),
             "per": _number(_find(payload, ("per", "PER", "주가수익비율"))),
             "pbr": _number(_find(payload, ("pbr", "PBR", "주가순자산비율"))),
-            "roe_pct": _number(_find(payload, ("roe", "ROE", "자기자본이익률"))),
-            "debt_ratio_pct": _number(
-                _find(payload, ("debtRatio", "debtRatioPct", "부채비율"))
+            "roe_pct": finance.get("roe_pct") if finance.get("roe_pct") is not None else integration_roe,
+            "debt_ratio_pct": (
+                finance.get("debt_ratio_pct")
+                if finance.get("debt_ratio_pct") is not None else integration_debt
             ),
-            "op_margin_pct": _number(
-                _find(payload, ("operatingProfitMargin", "opMargin", "영업이익률"))
+            "op_margin_pct": (
+                finance.get("op_margin_pct")
+                if finance.get("op_margin_pct") is not None else integration_op_margin
+            ),
+            "earnings_turnaround": bool(finance.get("earnings_turnaround", False)),
+            "yoy_op_profit_growth_pct": finance.get("yoy_op_profit_growth_pct"),
+            "consecutive_operating_loss_years": int(
+                finance.get("consecutive_operating_loss_years", 0)
             ),
             "market_cap": _market_cap_won(
                 _find(payload, ("marketValue", "marketCap", "시가총액"))

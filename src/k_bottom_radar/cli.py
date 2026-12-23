@@ -170,6 +170,9 @@ def run_command(
             source=source,
             disable_dart=disable_dart,
         )
+        stats = bundle.get("collection_stats")
+        if isinstance(stats, dict) and isinstance(stats.get("exclusions"), dict):
+            print(f"Stage 1 exclusions={stats['exclusions']}", file=sys.stderr)
         snapshot = _build_snapshot(bundle)
     elif input_path is None:
         snapshot = RadarSnapshot.model_validate_json(SAMPLE_PATH.read_text(encoding="utf-8"))
