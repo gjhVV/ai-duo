@@ -200,8 +200,28 @@
       return true;
     });
 
+    const mlProbOf = (ticker) => {
+      const pred = (state.mlSnapshot?.predictions || []).find((p) => p.ticker === ticker);
+      return pred ? Number(pred.win_prob_60d_pct) : null;
+    };
+
     const sorted = [...list];
     sorted.sort((a, b) => {
+      if (state.sortBy === "hybrid") {
+        const pa = mlProbOf(a.ticker);
+        const pb = mlProbOf(b.ticker);
+        const ha = pa !== null ? 0.6 * a.total_score + 0.4 * pa : a.total_score;
+        const hb = pb !== null ? 0.6 * b.total_score + 0.4 * pb : b.total_score;
+        return hb - ha;
+      }
+      if (state.sortBy === "ml_prob") {
+        const pa = mlProbOf(a.ticker);
+        const pb = mlProbOf(b.ticker);
+        if (pa !== null && pb !== null && pb !== pa) return pb - pa;
+        if (pb !== null && pa === null) return 1;
+        if (pa !== null && pb === null) return -1;
+        return b.total_score - a.total_score;
+      }
       if (state.sortBy === "smart_money") {
         return (b.flow_20d?.smart_money_mcap_pct || 0) - (a.flow_20d?.smart_money_mcap_pct || 0);
       }
@@ -244,11 +264,20 @@
       state.selectedTicker = filtered[0].ticker;
     }
 
+    const mlStatus = state.mlSnapshot?.meta?.model_status || "SHADOW";
+    const mlPredMap = new Map(
+      (state.mlSnapshot?.predictions || []).map((p) => [p.ticker, p])
+    );
+
     els.candidatesTbody.innerHTML = filtered
       .map((c) => {
         const isSelected = c.ticker === state.selectedTicker;
         const chgClass = c.change_1d_pct > 0 ? "is-up" : c.change_1d_pct < 0 ? "is-down" : "";
         const posPct = calcPositionRatio(c).toFixed(0);
+        const mlPred = mlPredMap.get(c.ticker);
+        const mlBadgeHtml = mlPred
+          ? `<div><span class="ml-inline-badge ${mlStatus === "ACTIVE" ? "" : "is-shadow"}" title="AI 60거래일 상승 확률 (${escapeHtml(mlStatus)})">AI ${Number(mlPred.win_prob_60d_pct).toFixed(1)}%</span></div>`
+          : "";
         return `
           <tr class="${isSelected ? "is-selected" : ""}" data-ticker="${escapeHtml(c.ticker)}">
             <td class="rank-num">${c.rank}</td>
@@ -288,6 +317,7 @@
                 <span class="score-val">${c.total_score.toFixed(1)}</span>
                 <span class="grade-badge grade-${escapeHtml(c.grade)}">${escapeHtml(c.grade)}</span>
               </span>
+              ${mlBadgeHtml}
             </td>
           </tr>
         `;
