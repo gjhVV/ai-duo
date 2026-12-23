@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import re
 from datetime import date, datetime, timedelta
+from html import unescape
 from typing import Any, Iterable, Mapping, Sequence
+from urllib.parse import parse_qs, urlparse
 
 import requests
 
@@ -412,6 +414,51 @@ def _industry_map(payload: Any) -> dict[str, str]:
     return result
 
 
+def _html_industry_map(payload: bytes) -> dict[str, str]:
+    """Parse Naver Finance's legacy upjong table into code/name pairs."""
+    if not payload:
+        return {}
+    declared = re.search(rb"charset\s*=\s*['\"]?([A-Za-z0-9._-]+)", payload[:4096], re.IGNORECASE)
+    encodings = ([declared.group(1).decode("ascii", "ignore")] if declared else [])
+    encodings.extend(("cp949", "euc-kr", "utf-8-sig", "utf-8"))
+    decoded: list[str] = []
+    for encoding in dict.fromkeys(encodings):
+        try:
+            decoded.append(payload.decode(encoding))
+        except (LookupError, UnicodeDecodeError):
+            continue
+    if not decoded:
+        decoded.append(payload.decode("utf-8", errors="replace"))
+    # Prefer the candidate that preserves the most Hangul; cp949 can decode
+    # arbitrary UTF-8 bytes without raising, so successful decoding alone is
+    # not enough to identify the source encoding.
+    document = max(
+        decoded,
+        key=lambda value: sum("\uac00" <= char <= "\ud7a3" for char in value)
+        - value.count("\ufffd"),
+    )
+    result: dict[str, str] = {}
+    for anchor in re.finditer(r"<a\b([^>]*)>(.*?)</a\s*>", document, re.IGNORECASE | re.DOTALL):
+        href_match = re.search(r"\bhref\s*=\s*(['\"])(.*?)\1", anchor.group(1), re.IGNORECASE | re.DOTALL)
+        if href_match is None:
+            continue
+        href = unescape(href_match.group(2))
+        query = parse_qs(urlparse(href).query)
+        if query.get("type", [""])[0].lower() != "upjong":
+            continue
+        code = query.get("no", [""])[0].strip()
+        if not code.isdigit():
+            continue
+        name = unescape(re.sub(r"<[^>]*>", " ", anchor.group(2)))
+        name = re.sub(r"\s+", " ", name).strip()
+        if name:
+            result[code] = name
+            normalized_code = code.lstrip("0") or "0"
+            result[normalized_code] = name
+            result[code.zfill(4)] = name
+    return result
+
+
 def _stock_rows(payload: Any) -> list[Mapping[str, Any]]:
     if isinstance(payload, list):
         return [item for item in payload if isinstance(item, Mapping)]
@@ -541,7 +588,7 @@ class NaverCollector:
     def get_industry_map(self, cache_date: date | None = None) -> dict[str, str]:
         """Load the Naver industry code/name table once per ISO week."""
         weekly_date = iso_week_cache_date(cache_date)
-        for endpoint in ("stocks/upjong", "stocks/industry"):
+        for endpoint in ("stocks/upjong", "stocks/industry", "stocks/industry/all"):
             try:
                 payload = self.client.get_json(
                     f"{self.base_url}/{endpoint}",
@@ -553,6 +600,18 @@ class NaverCollector:
             mapped = _industry_map(payload)
             if mapped:
                 return mapped
+        get_bytes = getattr(self.client, "get_bytes", None)
+        if callable(get_bytes):
+            try:
+                payload = get_bytes(
+                    "https://finance.naver.com/sise/sise_group.naver?type=upjong",
+                    namespace="naver-upjong-html",
+                    cache_date=weekly_date,
+                )
+            except Exception:
+                return {}
+            if isinstance(payload, bytes):
+                return _html_industry_map(payload)
         return {}
 
     def get_daily_market_data(

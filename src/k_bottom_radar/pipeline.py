@@ -200,9 +200,14 @@ def _build_stock_features(
 
     recent_days = [row["date"] for row in trailing20]
     flow20_rows = [flow_by_day.get(day, {}) for day in recent_days]
+    flow5_rows = [flow_by_day.get(day, {}) for day in recent_days[-5:]]
     prior_rows = [flow_by_day.get(row["date"], {}) for row in bars[-40:-20]]
     foreign20 = sum(float(row.get("foreign", 0.0)) for row in flow20_rows)
     inst20 = sum(float(row.get("institutional", 0.0)) for row in flow20_rows)
+    smart_money_5d = sum(
+        float(row.get("foreign", 0.0)) + float(row.get("institutional", 0.0))
+        for row in flow5_rows
+    )
     retail20 = sum(float(row.get("individual", 0.0)) for row in flow20_rows)
     prior_smart = sum(
         float(row.get("foreign", 0.0)) + float(row.get("institutional", 0.0))
@@ -294,6 +299,7 @@ def _build_stock_features(
             "twin_buy_days": int(twin_days),
             "divergence_detected": False,
         },
+        "smart_money_5d_eok": round(smart_money_5d, 4),
         "prior_foreign_20d_eok": round(sum(float(row.get("foreign", 0.0)) for row in prior_rows), 4),
         "prior_inst_20d_eok": round(sum(float(row.get("institutional", 0.0)) for row in prior_rows), 4),
         "flow_turnaround": flow_turnaround,
@@ -390,6 +396,47 @@ def _passes_candidate_cutoffs(
         and high_distance is not None
         and high_distance <= config.max_candidate_high_distance_pct
     )
+
+
+def _smart_money_flow_totals(stock: Mapping[str, Any]) -> tuple[float, float]:
+    """Return 20D and 5D foreign-plus-institutional flow in eok."""
+    flow20 = stock.get("flow_20d")
+    flow20 = flow20 if isinstance(flow20, Mapping) else {}
+    foreign = _finite(flow20.get("foreign_eok"))
+    institutional = _finite(flow20.get("inst_eok"))
+    if foreign is not None or institutional is not None:
+        twenty_day = (foreign or 0.0) + (institutional or 0.0)
+    else:
+        # Some prepared bundles only have the normalized market-cap percentage.
+        twenty_day = _finite(flow20.get("smart_money_mcap_pct"), 0.0) or 0.0
+
+    five_day = _finite(stock.get("smart_money_5d_eok"))
+    if five_day is None:
+        series = stock.get("price_series")
+        if isinstance(series, Sequence) and not isinstance(series, (str, bytes)):
+            recent = list(series[-6:])
+            if len(recent) >= 6 and all(isinstance(row, Mapping) for row in recent):
+                before = _finite(recent[0].get("cum_smart_flow_eok"))
+                after = _finite(recent[-1].get("cum_smart_flow_eok"))
+                if before is not None and after is not None:
+                    five_day = after - before
+            elif recent and all(isinstance(row, Mapping) for row in recent):
+                daily_values = [
+                    _finite(row.get("foreign_eok"), 0.0) + _finite(row.get("inst_eok"), 0.0)
+                    for row in recent[-5:]
+                ]
+                if any("foreign_eok" in row or "inst_eok" in row for row in recent):
+                    five_day = sum(value or 0.0 for value in daily_values)
+    return twenty_day, five_day if five_day is not None else 0.0
+
+
+def passes_smart_flow_cutoff(stock: Mapping[str, Any], config: RadarConfig | None = None) -> bool:
+    """Require positive 20D or 5D foreign-plus-institutional net buying."""
+    active_config = config or RadarConfig.from_env()
+    if not active_config.require_positive_smart_flow:
+        return True
+    twenty_day, five_day = _smart_money_flow_totals(stock)
+    return twenty_day > 0 or five_day > 0
 
 
 def _reference_observation(entry: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -509,6 +556,8 @@ def _make_backtest_periods(
             if not _passes_candidate_cutoffs(
                 item["stock"], float(analysis["total_score"]), active_config, min_score=min_score
             ):
+                continue
+            if not passes_smart_flow_cutoff(item["stock"], active_config):
                 continue
             start_close = float(bars[anchor]["close"])
             if start_close <= 0:
@@ -830,11 +879,14 @@ def build_live_bundle(
             industry_code = str(profile.get("industry_code") or "").strip()
             if (not profile.get("sector") or profile.get("sector") == "업종 미분류") and industry_code:
                 normalized_code = industry_code
+                padded_code = industry_code
                 if industry_code.isdigit():
                     normalized_code = industry_code.lstrip("0") or "0"
+                    padded_code = industry_code.zfill(4)
                 profile["sector"] = (
                     industry_map.get(industry_code)
                     or industry_map.get(normalized_code)
+                    or industry_map.get(padded_code)
                     or f"업종#{industry_code}"
                 )
             feature_naver_row = dict(naver_row)

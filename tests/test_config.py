@@ -9,6 +9,7 @@ def test_candidate_cutoff_defaults() -> None:
     assert config.min_candidate_score == 50.0
     assert config.max_candidate_low_distance_pct == 35.0
     assert config.max_candidate_high_distance_pct == -15.0
+    assert config.require_positive_smart_flow is True
 
 
 def test_config_reads_threshold_and_cache_overrides(monkeypatch) -> None:
@@ -27,3 +28,9 @@ def test_config_reads_threshold_and_cache_overrides(monkeypatch) -> None:
     assert config.min_candidate_score == 62.5
     assert config.max_candidate_low_distance_pct == 32
     assert config.max_candidate_high_distance_pct == -20
+
+
+def test_positive_smart_flow_setting_can_be_disabled_by_environment(monkeypatch) -> None:
+    monkeypatch.setenv("RADAR_REQUIRE_POSITIVE_SMART_FLOW", "false")
+
+    assert RadarConfig.from_env().require_positive_smart_flow is False

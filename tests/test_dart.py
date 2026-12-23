@@ -256,7 +256,10 @@ class MockCompanyEvents:
 
 def test_live_pipeline_uses_injected_dart_and_surfaces_catalyst_summary(tmp_path: Path) -> None:
     dart = MockCompanyEvents()
-    config = RadarConfig(cache_dir=tmp_path / "cache", opendart_api_key=None)
+    config = RadarConfig(
+        cache_dir=tmp_path / "cache", opendart_api_key=None,
+        require_positive_smart_flow=False,
+    )
 
     bundle = build_live_bundle(
         krx_collector=SmallKRXCollector(),
@@ -275,7 +278,7 @@ def test_live_pipeline_uses_injected_dart_and_surfaces_catalyst_summary(tmp_path
     assert bundle["stocks"][0]["shareholder_event_summary"] == "자기주식취득 결정"
     bundle["stocks"][0]["dist_from_52w_high_pct"] = -20.0
 
-    snapshot = _build_snapshot(bundle, min_score=0)
+    snapshot = _build_snapshot(bundle, min_score=0, config=config)
 
     assert snapshot.meta.data_sources[-1] == "opendart"
     candidate = snapshot.candidates[0]

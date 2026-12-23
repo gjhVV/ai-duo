@@ -364,6 +364,42 @@ def test_naver_industry_map_tries_industry_endpoint_after_upjong_failure() -> No
     assert client.urls[1].endswith("/stocks/industry")
 
 
+@pytest.mark.parametrize("encoding", ["cp949", "euc-kr"])
+def test_naver_industry_map_falls_back_to_cached_korean_html(encoding: str) -> None:
+    html = """<html><body>
+      <a href='/sise/sise_group_detail.naver?type=upjong&amp;no=278'>반도체와반도체장비</a>
+      <a href='/sise/sise_group_detail.naver?type=upjong&amp;no=264'><span>백화점과일반상점</span></a>
+      <a href='/sise/sise_group_detail.naver?type=theme&amp;no=999'>제외테마</a>
+    </body></html>"""
+
+    class FakeClient:
+        def __init__(self) -> None:
+            self.json_calls: list[tuple[str, dict[str, Any]]] = []
+            self.bytes_calls: list[tuple[str, dict[str, Any]]] = []
+
+        def get_json(self, url: str, **kwargs: Any) -> Any:
+            self.json_calls.append((url, kwargs))
+            return {}
+
+        def get_bytes(self, url: str, **kwargs: Any) -> bytes:
+            self.bytes_calls.append((url, kwargs))
+            return html.encode(encoding)
+
+    client = FakeClient()
+    mapping = NaverCollector(client=client).get_industry_map(date(2026, 12, 24))
+
+    assert mapping["278"] == "반도체와반도체장비"
+    assert mapping["0278"] == "반도체와반도체장비"
+    assert mapping["264"] == "백화점과일반상점"
+    assert mapping["0264"] == "백화점과일반상점"
+    assert "999" not in mapping
+    assert len(client.json_calls) == 3
+    assert client.bytes_calls == [(
+        "https://finance.naver.com/sise/sise_group.naver?type=upjong",
+        {"namespace": "naver-upjong-html", "cache_date": date(2026, 12, 21)},
+    )]
+
+
 def test_naver_annual_finance_cache_hits_across_same_iso_week(tmp_path) -> None:
     class Session:
         def __init__(self) -> None:
