@@ -347,13 +347,22 @@ def _finance_metrics(payload: Any) -> dict[str, Any]:
 def _sector_name(payload: Any) -> Any | None:
     stock_info = _find(payload, ("stockInfo",))
     compare_info = _find(payload, ("industryCompareInfo", "industryInfo"))
-    aliases = ("industryName", "sectorName", "industry", "sector", "industryGroupName", "업종명", "업종")
+    aliases = (
+        "industryName", "wicsIndustryName", "sectorName", "industry", "sector",
+        "industryGroupName", "industryNameText", "industryCodeName", "wicsSectorName",
+        "업종명", "업종",
+    )
     for source in (stock_info, compare_info, payload):
         if source is None:
             continue
         sector = _find(source, aliases)
         if sector is not None and not isinstance(sector, (Mapping, list)) and str(sector).strip():
             return sector
+        code_info = _find(source, ("industryCode", "wicsIndustryCode"))
+        if isinstance(code_info, Mapping):
+            sector = _find(code_info, ("industryName", "name", "text", "displayName"))
+            if sector is not None and not isinstance(sector, (Mapping, list)) and str(sector).strip():
+                return sector
     if isinstance(compare_info, Mapping):
         sector = _find(compare_info, ("name", "value"))
         if sector is not None and not isinstance(sector, (Mapping, list)):
@@ -675,10 +684,21 @@ class NaverCollector:
         integration_op_margin = _number(
             _find(payload, ("operatingProfitMargin", "opMargin", "영업이익률"))
         )
+        sector = _sector_name(payload)
+        if not sector:
+            try:
+                basic_payload = self.client.get_json(
+                    f"{self.base_url}/stock/{code}/basic",
+                    namespace="naver-basic",
+                    cache_date=cache_date,
+                )
+            except Exception:
+                basic_payload = None
+            sector = _sector_name(basic_payload)
         return {
             "ticker": code,
             "name": _find(payload, ("stockName", "itemName", "name")),
-            "sector": _sector_name(payload),
+            "sector": sector,
             "week52_high": _number(
                 _find(payload, ("highPriceOf52Weeks", "high52Week", "52주 최고가", "52주 최고"))
             ),

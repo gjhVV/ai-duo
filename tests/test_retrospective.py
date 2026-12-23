@@ -17,6 +17,10 @@ from k_bottom_radar.analysis.retrospective import (
     signal_hits,
 )
 from k_bottom_radar.models import RadarSnapshot, StageScores
+from k_bottom_radar.cli import _build_snapshot
+from k_bottom_radar.config import RadarConfig
+from k_bottom_radar.pipeline import _assign_sector_context
+from k_bottom_radar.screener import score_candidate
 from k_bottom_radar.screener.stage2_price import score_stage2
 from k_bottom_radar.screener.stage4_catalyst import score_stage4
 
@@ -266,3 +270,104 @@ def test_cli_runs_scoring_retrospective_and_backtest_bundle(tmp_path) -> None:
     assert generated.backtest.sample_picks == 1
     assert generated.retrospective.winner_count == 1
     assert generated.candidates[0].grade in {"S", "A", "B"}
+
+
+def test_candidate_cutoffs_exclude_low_scores_and_far_from_low_but_keep_full_sector_context() -> None:
+    payload = json.loads(SAMPLE.read_text(encoding="utf-8"))
+    strong = payload["candidates"][0]
+    strong.update(
+        {
+            "ticker": "000001",
+            "name": "바닥반등 후보",
+            "sector": "테스트 업종",
+            "normal_listing": True,
+            "is_common_stock": True,
+            "consecutive_operating_loss_years": 0,
+            "capital_impaired": False,
+            "debt_ratio_pct": 34.2,
+            "recent_bars": [{"open": 80000, "close": 83000, "volume_ratio_20d": 2.5}],
+            "volume_std_20d": 3,
+            "volume_std_60d": 5,
+            "ma20": 80000,
+            "ma20_slope_positive": True,
+            "earnings_turnaround": True,
+            "shareholder_event": True,
+        }
+    )
+    weak = json.loads(json.dumps(strong))
+    weak.update(
+        {
+            "ticker": "000002",
+            "name": "저득점 후보",
+            "market_cap_eok": 1_000,
+            "dist_from_52w_low_pct": 20.0,
+            "dist_from_52w_high_pct": -30.0,
+            "flow_20d": {
+                "foreign_eok": 0,
+                "inst_eok": 0,
+                "retail_eok": 0,
+                "smart_money_mcap_pct": 0,
+                "twin_buy_days": 0,
+                "divergence_detected": False,
+            },
+            "recent_bars": [],
+            "volume_ratio_20d": 0,
+            "ma20": None,
+            "ma60": None,
+            "ma20_slope_positive": False,
+            "above_ma60": False,
+            "earnings_turnaround": False,
+            "shareholder_event": False,
+            "pbr": 1.8,
+            "roe_pct": 0,
+        }
+    )
+    far_from_low_leader = json.loads(json.dumps(strong))
+    far_from_low_leader.update(
+        {
+            "ticker": "000003",
+            "name": "급등 업종 대장주",
+            "market_cap_eok": 100_000,
+            "dist_from_52w_low_pct": 269.6,
+            "dist_from_52w_high_pct": -1.0,
+        }
+    )
+    stocks = [strong, weak, far_from_low_leader]
+    _assign_sector_context([{"stock": stock} for stock in stocks])
+    weak_score = sum(score_candidate(weak)["scores"].values())
+    far_leader_score = sum(score_candidate(far_from_low_leader)["scores"].values())
+    bundle = {
+        "market_date": "2026-12-22",
+        "data_mode": "live",
+        "data_sources": ["mock"],
+        "universe_count": len(stocks),
+        "stocks": stocks,
+        "reference_observations": [
+            {
+                "stage1_passed": True,
+                "dist_from_52w_low_pct": far_from_low_leader["dist_from_52w_low_pct"],
+                "dist_from_52w_high_pct": far_from_low_leader["dist_from_52w_high_pct"],
+            },
+            {
+                "stage1_passed": True,
+                "hit_52w_low": True,
+                "return_60d_pct": 4.0,
+                "dist_from_52w_low_pct": 2.0,
+                "dist_from_52w_high_pct": -60.0,
+            },
+        ],
+    }
+
+    default_snapshot = _build_snapshot(bundle, config=RadarConfig())
+    no_score_cutoff = _build_snapshot(bundle, min_score=0, config=RadarConfig())
+
+    assert weak_score < 50
+    assert far_leader_score >= 50
+    assert default_snapshot.meta.passed_stage1_count == 3
+    assert default_snapshot.retrospective.winner_count == 1
+    assert default_snapshot.retrospective.control_count == 1
+    assert {candidate.ticker for candidate in default_snapshot.candidates} == {"000001"}
+    assert {candidate.ticker for candidate in no_score_cutoff.candidates} == {"000001", "000002"}
+    strong_candidate = default_snapshot.candidates[0]
+    assert strong_candidate.sector_context.leader_ticker == "000003"
+    assert strong_candidate.sector_context.catchup_gap_pct > 0

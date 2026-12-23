@@ -254,8 +254,9 @@ def test_live_pipeline_uses_injected_dart_and_surfaces_catalyst_summary(tmp_path
     assert bundle["stocks"][0]["overhang_safe"] is True
     assert bundle["stocks"][0]["shareholder_event"] is True
     assert bundle["stocks"][0]["shareholder_event_summary"] == "자기주식취득 결정"
+    bundle["stocks"][0]["dist_from_52w_high_pct"] = -20.0
 
-    snapshot = _build_snapshot(bundle)
+    snapshot = _build_snapshot(bundle, min_score=0)
 
     assert snapshot.meta.data_sources[-1] == "opendart"
     candidate = snapshot.candidates[0]

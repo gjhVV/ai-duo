@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from datetime import date, datetime
 from pathlib import Path
@@ -13,6 +14,7 @@ from pydantic import ValidationError
 
 from .analysis.backtest import run_backtest
 from .analysis.retrospective import analyze_retrospective, classify_reference_groups
+from .config import RadarConfig
 from .models import CandidateStock, RadarSnapshot
 from .pipeline import build_live_bundle
 from .screener import grade_for_score, score_candidate
@@ -22,7 +24,12 @@ from .screener.stage3_flow import flow_price_divergence_detected
 SAMPLE_PATH = Path(__file__).resolve().parents[2] / "data" / "radar_snapshot.sample.json"
 
 
-def _build_snapshot(bundle: dict) -> RadarSnapshot:
+def _build_snapshot(
+    bundle: dict,
+    *,
+    min_score: float | None = None,
+    config: RadarConfig | None = None,
+) -> RadarSnapshot:
     """Run scoring, retrospective calibration, and backtest on a prepared bundle.
 
     Bundle format: ``stocks`` plus optional ``winners``, ``controls``, and
@@ -40,6 +47,10 @@ def _build_snapshot(bundle: dict) -> RadarSnapshot:
         raise ValueError("winners, controls, reference_observations, and backtest_periods must be arrays")
     if any(not isinstance(row, dict) for row in (*stocks, *winners, *controls, *references, *periods)):
         raise ValueError("stock, retrospective, and backtest rows must be JSON objects")
+    active_config = config or RadarConfig.from_env()
+    effective_min_score = active_config.min_candidate_score if min_score is None else min_score
+    if not math.isfinite(effective_min_score) or effective_min_score < 0:
+        raise ValueError("min_score must be a finite number greater than or equal to zero")
     if references and not winners and not controls:
         winners, controls = classify_reference_groups(references)
     retrospective = analyze_retrospective(
@@ -72,6 +83,19 @@ def _build_snapshot(bundle: dict) -> RadarSnapshot:
             stage2_count += 1
         if scores["stage2_price"] > 0 and scores["stage3_flow"] > 0:
             stage3_count += 1
+        try:
+            low_distance = float(stock.get("dist_from_52w_low_pct"))
+            high_distance = float(stock.get("dist_from_52w_high_pct"))
+        except (TypeError, ValueError):
+            continue
+        if (
+            (effective_min_score > 0 and total < effective_min_score)
+            or not math.isfinite(low_distance)
+            or not 0 <= low_distance <= active_config.max_candidate_low_distance_pct
+            or not math.isfinite(high_distance)
+            or high_distance > active_config.max_candidate_high_distance_pct
+        ):
+            continue
         candidate = {key: value for key, value in stock.items() if key in fields}
         if isinstance(candidate.get("flow_20d"), dict):
             flow = dict(candidate["flow_20d"])
@@ -151,6 +175,7 @@ def run_command(
     max_stocks: int | None = None,
     cache_dir: Path | None = None,
     source: str = "auto",
+    min_score: float | None = None,
     disable_dart: bool = False,
 ) -> RadarSnapshot:
     """Run a prepared bundle, validate a snapshot, or use the sample fixture.
@@ -159,6 +184,8 @@ def run_command(
     inputs) or a prebuilt snapshot. Without it, the bundled fixture is written
     unchanged and remains marked ``sample``.
     """
+    if min_score is not None and (not math.isfinite(min_score) or min_score < 0):
+        raise ValueError("min_score must be a finite number greater than or equal to zero")
     if live:
         if input_path is not None:
             raise ValueError("--input cannot be combined with --live")
@@ -173,7 +200,7 @@ def run_command(
         stats = bundle.get("collection_stats")
         if isinstance(stats, dict) and isinstance(stats.get("exclusions"), dict):
             print(f"Stage 1 exclusions={stats['exclusions']}", file=sys.stderr)
-        snapshot = _build_snapshot(bundle)
+        snapshot = _build_snapshot(bundle, min_score=min_score)
     elif input_path is None:
         snapshot = RadarSnapshot.model_validate_json(SAMPLE_PATH.read_text(encoding="utf-8"))
     else:
@@ -181,7 +208,7 @@ def run_command(
         if not isinstance(payload, dict):
             raise ValueError("run input JSON must be an object")
         if isinstance(payload, dict) and "stocks" in payload:
-            snapshot = _build_snapshot(payload)
+            snapshot = _build_snapshot(payload, min_score=min_score)
         else:
             snapshot = RadarSnapshot.model_validate(payload)
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -210,6 +237,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--markets", default="KOSPI,KOSDAQ", help="comma-separated market list (KOSPI,KOSDAQ)"
     )
     run_parser.add_argument("--max-stocks", type=int, help="limit the live universe for quick runs")
+    run_parser.add_argument(
+        "--min-score",
+        type=float,
+        default=RadarConfig.from_env().min_candidate_score,
+        help="minimum final candidate score; 0 disables the score cutoff",
+    )
     run_parser.add_argument("--cache-dir", type=Path, help="live response cache directory")
     run_parser.add_argument(
         "--source", choices=("auto", "naver", "krx"), default="auto",
@@ -238,6 +271,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 max_stocks=args.max_stocks,
                 cache_dir=args.cache_dir,
                 source=args.source,
+                min_score=args.min_score,
                 disable_dart=args.disable_dart,
             )
             print(

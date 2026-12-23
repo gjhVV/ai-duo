@@ -41,6 +41,9 @@ class RadarConfig:
     stage4_leader_high_distance_max_pct: float = -5.0
     stage4_earnings_yoy_growth_min_pct: float = 20.0
     stage4_weight: float = 35.0
+    min_candidate_score: float = 50.0
+    max_candidate_low_distance_pct: float = 35.0
+    max_candidate_high_distance_pct: float = -15.0
     cache_dir: Path = Path("data/cache")
     opendart_api_key: str | None = None
     overhang_lookback_days: int = 365
@@ -71,6 +74,13 @@ class RadarConfig:
                 "RADAR_STAGE4_EARNINGS_YOY_GROWTH_MIN_PCT", 20.0
             ),
             stage4_weight=_env_float("RADAR_STAGE4_WEIGHT", 35.0),
+            min_candidate_score=_env_float("RADAR_MIN_CANDIDATE_SCORE", 50.0),
+            max_candidate_low_distance_pct=_env_float(
+                "RADAR_MAX_CANDIDATE_LOW_DISTANCE_PCT", 35.0
+            ),
+            max_candidate_high_distance_pct=_env_float(
+                "RADAR_MAX_CANDIDATE_HIGH_DISTANCE_PCT", -15.0
+            ),
             cache_dir=Path(os.getenv("RADAR_CACHE_DIR", "data/cache")),
             opendart_api_key=os.getenv("OPENDART_API_KEY") or None,
             overhang_lookback_days=_env_int("RADAR_OVERHANG_LOOKBACK_DAYS", 365),
