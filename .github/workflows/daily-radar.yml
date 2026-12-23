@@ -33,7 +33,7 @@ on:
         type: boolean
 
 permissions:
-  contents: read
+  contents: write
   issues: write
   pages: write
   id-token: write
@@ -138,6 +138,40 @@ jobs:
             echo "data/watchlist.json not found; skipping live Exit Monitor (UI will show sample preview)."
           fi
 
+      - name: Track daily picks & run ML evolution
+        env:
+          INPUT_MARKET_DATE: ${{ inputs.market_date }}
+        run: |
+          TRACK_ARGS=("--snapshot" "data/radar_snapshot.json" "--ledger" "data/history/picks_ledger.jsonl" "--evaluate" "--cache-dir" "data/cache")
+          if [ -n "$INPUT_MARKET_DATE" ]; then
+            TRACK_ARGS+=("--date" "$INPUT_MARKET_DATE")
+          fi
+          python -m k_bottom_radar track "${TRACK_ARGS[@]}"
+          python -m k_bottom_radar ml-train \
+            --snapshot data/radar_snapshot.json \
+            --ledger data/history/picks_ledger.jsonl \
+            --model data/ml/model_active.json \
+            --output data/ml_snapshot.json
+          python -m k_bottom_radar validate-ml --input data/ml_snapshot.json
+
+      - name: Persist ledger & active ML model to repository
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ -f data/history/picks_ledger.jsonl ]; then
+            git add data/history/picks_ledger.jsonl
+          fi
+          if [ -f data/ml/model_active.json ]; then
+            git add data/ml/model_active.json
+          fi
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(ml): update daily picks ledger and model [skip ci]"
+            git pull --rebase origin main || true
+            git push origin HEAD:main
+          else
+            echo "No ledger or active model changes to commit."
+          fi
+
       - name: Build Markdown report & publish to Job Summary
         run: |
           python - <<'PY' > /tmp/radar_report.md
@@ -215,6 +249,44 @@ jobs:
                           f"| {p['suggested_stop_price']:,}원 (20선 {round(p['ma20']):,}) "
                           f"| {p['action_label']} |"
                       )
+
+          ml_path = Path("data/ml_snapshot.json")
+          if ml_path.exists():
+              ml = json.loads(ml_path.read_text(encoding="utf-8"))
+              mm = ml["meta"]
+              ls = ml["ledger_stats"]
+              val = ml["validation"]
+              status_badge = "🟢 ACTIVE" if mm["model_status"] == "ACTIVE" else "🟡 SHADOW"
+              hr20 = (
+                  f"{ls['live_hit_rate_20d_pct']:.1f}%"
+                  if ls.get("live_hit_rate_20d_pct") is not None
+                  else "집계 대기"
+              )
+              hr60 = (
+                  f"{ls['live_hit_rate_60d_pct']:.1f}%"
+                  if ls.get("live_hit_rate_60d_pct") is not None
+                  else "집계 대기"
+              )
+              print()
+              print(f"### 🤖 AI 자가학습 (ML) 현황 ({mm['market_date']})")
+              print(
+                  f"- **모델 상태**: `{status_badge}` (`{mm['model_version']}`) · **승격 판정**: `{mm['promotion_verdict']}`"
+              )
+              print(
+                  f"- **누적 추천 원장**: 총 `{ls['total_logged_picks']}`건 기록 · 20D 채점 `{ls['evaluated_20d_count']}`건 (승률 `{hr20}`) · 60D 채점 `{ls['evaluated_60d_count']}`건 (승률 `{hr60}`)"
+              )
+              if val.get("oos_samples", 0) > 0:
+                  print(
+                      f"- **Walk-Forward 검증 (OOS {val['oos_samples']}건)**: ML 60D 승률 `{val['ml_oos_hit_rate_60d_pct']:.1f}%` vs 규칙 `{val['rule_oos_hit_rate_60d_pct']:.1f}%` (Brier `{val['brier_score']:.3f}`)"
+                  )
+              print(f"- **판정 사유**: {mm['promotion_reason']}")
+              preds = ml.get("predictions", [])
+              if preds:
+                  top_preds = ", ".join(
+                      f"{p['name']} `{p['win_prob_60d_pct']:.1f}%`({p['confidence']})"
+                      for p in preds[:5]
+                  )
+                  print(f"- **AI 60D 상승확률 상위**: {top_preds}")
           PY
           cat /tmp/radar_report.md >> "$GITHUB_STEP_SUMMARY"
           cat /tmp/radar_report.md
@@ -240,6 +312,7 @@ jobs:
           path: |
             data/radar_snapshot.json
             data/exit_snapshot.json
+            data/ml_snapshot.json
           retention-days: 30
 
       - name: Prepare static Pages bundle
@@ -251,8 +324,12 @@ jobs:
           cp data/radar_snapshot.json _site/data/radar_snapshot.json
           cp data/radar_snapshot.sample.json _site/data/radar_snapshot.sample.json
           cp data/exit_snapshot.sample.json _site/data/exit_snapshot.sample.json
+          cp data/ml_snapshot.sample.json _site/data/ml_snapshot.sample.json
           if [ -f data/exit_snapshot.json ]; then
             cp data/exit_snapshot.json _site/data/exit_snapshot.json
+          fi
+          if [ -f data/ml_snapshot.json ]; then
+            cp data/ml_snapshot.json _site/data/ml_snapshot.json
           fi
 
       - name: Upload Pages artifact
