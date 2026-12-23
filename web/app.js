@@ -30,6 +30,7 @@
     twinOnlyToggle: document.getElementById("twin-only-toggle"),
     sortSelect: document.getElementById("sort-select"),
     resultCounter: document.getElementById("result-counter"),
+    sectorDiversityBar: document.getElementById("sector-diversity-bar"),
     candidatesTbody: document.getElementById("candidates-tbody"),
     inspectorPanel: document.getElementById("inspector-panel"),
     exitTabBadge: document.getElementById("exit-tab-badge"),
@@ -154,15 +155,51 @@
 
     els.modeBanner.classList.toggle("is-live", isLive);
     els.modeTag.textContent = isLive ? "LIVE SNAPSHOT" : "SAMPLE PREVIEW";
-    els.modeMessage.textContent = isLive
-      ? `실데이터 스냅샷이 연결되었습니다. (${meta.market_date} 기준)`
-      : "현재 UI·계약 검증용 샘플 스냅샷(data/radar_snapshot.sample.json)을 표시 중입니다. Codex 백엔드 실행 시 실데이터로 자동 전환됩니다.";
+    const regimeMap = {
+      BULL: { label: "🟢 상승장", cls: "is-bull" },
+      NEUTRAL: { label: "🟡 횡보장", cls: "is-neutral" },
+      BEAR: { label: "🔴 하락장 방어", cls: "is-bear" },
+    };
+    const regimeInfo = meta.market_regime ? regimeMap[meta.market_regime] : null;
+    const cutoffText =
+      meta.market_regime === "BEAR" && meta.effective_min_score != null
+        ? ` · 컷오프 ${Number(meta.effective_min_score).toFixed(0)}점`
+        : "";
+    const regimeHtml = regimeInfo
+      ? `<span class="regime-badge ${regimeInfo.cls}">${regimeInfo.label}${escapeHtml(cutoffText)}</span>`
+      : "";
+    els.modeMessage.innerHTML = isLive
+      ? `실데이터 스냅샷이 연결되었습니다. (${escapeHtml(meta.market_date)} 기준)${regimeHtml}`
+      : `현재 UI·계약 검증용 샘플 스냅샷(data/radar_snapshot.sample.json)을 표시 중입니다. Codex 백엔드 실행 시 실데이터로 자동 전환됩니다.${regimeHtml}`;
     els.modeMeta.textContent = `schema v${snapshot.schema_version}`;
 
     els.statMarketDate.textContent = meta.market_date;
     els.statPassedStage1.textContent = `${formatInt(meta.passed_stage1_count)} / ${formatInt(meta.universe_count)}`;
     els.statFinalCount.textContent = `Top ${meta.final_candidate_count}`;
     els.footerSources.textContent = `Sources: ${(meta.data_sources || []).join(" · ")}`;
+  }
+
+  function renderSectorDiversityBar(candidates) {
+    if (!els.sectorDiversityBar) return;
+    if (!Array.isArray(candidates) || candidates.length === 0) {
+      els.sectorDiversityBar.hidden = true;
+      return;
+    }
+    const counts = new Map();
+    candidates.forEach((c) => {
+      const sec = c.sector || "업종 미분류";
+      counts.set(sec, (counts.get(sec) || 0) + 1);
+    });
+    const entries = [...counts.entries()].sort((a, b) => b[1] - a[1]);
+    const currentSearch = state.search.trim();
+    els.sectorDiversityBar.hidden = false;
+    els.sectorDiversityBar.innerHTML = [
+      `<button type="button" class="sector-chip ${currentSearch === "" ? "is-active" : ""}" data-sector-chip="">전체 업종 (${candidates.length})</button>`,
+      ...entries.map(
+        ([sector, count]) =>
+          `<button type="button" class="sector-chip ${currentSearch === sector ? "is-active" : ""}" data-sector-chip="${escapeHtml(sector)}">${escapeHtml(sector)} ${count}</button>`
+      ),
+    ].join("");
   }
 
   function renderFunnel(snapshot) {
@@ -222,6 +259,12 @@
         if (pa !== null && pb === null) return -1;
         return b.total_score - a.total_score;
       }
+      if (state.sortBy === "rs_20d") {
+        const ra = a.relative_strength_20d_pct != null ? Number(a.relative_strength_20d_pct) : -999;
+        const rb = b.relative_strength_20d_pct != null ? Number(b.relative_strength_20d_pct) : -999;
+        if (rb !== ra) return rb - ra;
+        return b.total_score - a.total_score;
+      }
       if (state.sortBy === "smart_money") {
         return (b.flow_20d?.smart_money_mcap_pct || 0) - (a.flow_20d?.smart_money_mcap_pct || 0);
       }
@@ -246,6 +289,7 @@
   }
 
   function renderCandidatesTable() {
+    renderSectorDiversityBar(state.snapshot?.candidates || []);
     const filtered = getFilteredCandidates();
     els.resultCounter.textContent = `${filtered.length}개 종목 표시 중`;
 
@@ -278,6 +322,11 @@
         const mlBadgeHtml = mlPred
           ? `<div><span class="ml-inline-badge ${mlStatus === "ACTIVE" ? "" : "is-shadow"}" title="AI 60거래일 상승 확률 (${escapeHtml(mlStatus)})">AI ${Number(mlPred.win_prob_60d_pct).toFixed(1)}%</span></div>`
           : "";
+        const rsVal = c.relative_strength_20d_pct != null ? Number(c.relative_strength_20d_pct) : null;
+        const rsHtml =
+          rsVal !== null && Number.isFinite(rsVal)
+            ? `<div class="rs-inline ${rsVal >= 0 ? "is-pos" : "is-neg"}" title="최근 20거래일 시장 지수 대비 초과수익률">RS ${rsVal >= 0 ? "+" : ""}${rsVal.toFixed(1)}%p</div>`
+            : "";
         return `
           <tr class="${isSelected ? "is-selected" : ""}" data-ticker="${escapeHtml(c.ticker)}">
             <td class="rank-num">${c.rank}</td>
@@ -294,6 +343,7 @@
             <td class="align-right">
               <div class="price-main">${formatInt(c.current_price)}</div>
               <div class="price-chg ${chgClass}">${formatSignedPct(c.change_1d_pct, 2)}</div>
+              ${rsHtml}
             </td>
             <td class="range-cell">
               <div class="range-numbers">
@@ -1055,6 +1105,17 @@
       state.sortBy = e.target.value;
       renderCandidatesTable();
     });
+
+    if (els.sectorDiversityBar) {
+      els.sectorDiversityBar.addEventListener("click", (e) => {
+        const btn = e.target.closest("button[data-sector-chip]");
+        if (!btn) return;
+        const sector = btn.dataset.sectorChip || "";
+        state.search = state.search.trim() === sector ? "" : sector;
+        els.searchInput.value = state.search;
+        renderCandidatesTable();
+      });
+    }
   }
 
   async function init() {
