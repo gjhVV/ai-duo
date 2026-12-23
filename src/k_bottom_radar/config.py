@@ -56,6 +56,8 @@ class RadarConfig:
     min_candidate_score: float = 50.0
     max_candidate_low_distance_pct: float = 35.0
     max_candidate_high_distance_pct: float = -15.0
+    max_candidates_per_sector: int = 3
+    bear_regime_min_score_delta: float = 5.0
     require_positive_smart_flow: bool = True
     cache_dir: Path = Path("data/cache")
     opendart_api_key: str | None = None
@@ -93,6 +95,10 @@ class RadarConfig:
             ),
             max_candidate_high_distance_pct=_env_float(
                 "RADAR_MAX_CANDIDATE_HIGH_DISTANCE_PCT", -15.0
+            ),
+            max_candidates_per_sector=_env_int("RADAR_MAX_CANDIDATES_PER_SECTOR", 3),
+            bear_regime_min_score_delta=_env_float(
+                "RADAR_BEAR_REGIME_MIN_SCORE_DELTA", 5.0
             ),
             require_positive_smart_flow=_env_bool("RADAR_REQUIRE_POSITIVE_SMART_FLOW", True),
             cache_dir=Path(os.getenv("RADAR_CACHE_DIR", "data/cache")),

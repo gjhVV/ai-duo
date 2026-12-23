@@ -147,7 +147,9 @@ def test_snapshot_tracking_is_idempotent_and_keeps_scored_outcomes(tmp_path: Pat
     assert append_snapshot_to_ledger(snapshot, path, allow_sample=True) == count
     entries = load_ledger(path)
     assert len(entries) == count
-    assert len(entries[0].features.model_dump()) == 12
+    assert len(entries[0].features.model_dump()) == 14
+    assert entries[0].features.relative_strength_20d_pct is None
+    assert entries[0].features.market_regime_score is None
 
     scored = entries[0].model_copy(update={"return_60d_pct": 14.2, "hit_tp1_60d": True})
     upsert_ledger_entries(path, [scored])

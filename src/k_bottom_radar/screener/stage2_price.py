@@ -90,6 +90,16 @@ def _trend_reversal(stock: Mapping[str, Any]) -> tuple[float, list[str], list[st
         evidence.append("20일선 기울기 양전환 또는 60일선 안착 신호가 확인됐습니다.")
     else:
         risks.append("20일선 기울기 양전환·60일선 안착을 추가 확인해야 합니다.")
+    relative_strength = number(stock.get("relative_strength_20d_pct"), float("nan"))
+    if (
+        relative_strength == relative_strength
+        and relative_strength >= 2.0
+        and (above20 or positive_turn)
+    ):
+        # A small auxiliary trend point rewards market-relative strength while
+        # keeping the trend component and total Stage 2 score within 8/30.
+        score = min(8.0, score + 1.0)
+        evidence.append(f"20D 지수 대비 상대강도 +{relative_strength:.1f}%p로 초과강세입니다.")
     return score, evidence, risks
 
 

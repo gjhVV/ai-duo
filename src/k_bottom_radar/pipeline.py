@@ -149,6 +149,101 @@ def _rolling_volume_ratio(rows: Sequence[Mapping[str, Any]], index: int) -> floa
     return float(rows[index]["volume"]) / average if average > 0 else 0.0
 
 
+def _index_close_map(rows: Any) -> dict[date, float]:
+    """Normalize index rows or a date-to-close mapping without reordering time."""
+    result: dict[date, float] = {}
+    if isinstance(rows, Mapping):
+        iterator = rows.items()
+        for raw_day, raw_close in iterator:
+            day = _row_date(raw_day)
+            close = _finite(raw_close)
+            if day is not None and close is not None and close > 0:
+                result[day] = close
+    elif isinstance(rows, Sequence) and not isinstance(rows, (str, bytes)):
+        for row in rows:
+            if not isinstance(row, Mapping):
+                continue
+            day = _row_date(row.get("date"))
+            close = _finite(row.get("close"))
+            if day is not None and close is not None and close > 0:
+                result[day] = close
+    return result
+
+
+def classify_market_regime(index_rows: Any) -> str:
+    """Classify one market index from its last 60 available closes."""
+    closes = _index_close_map(index_rows)
+    ordered = [closes[day] for day in sorted(closes)]
+    if len(ordered) < 60:
+        return "NEUTRAL"
+    latest = ordered[-1]
+    ma20 = sum(ordered[-20:]) / 20
+    ma60 = sum(ordered[-60:]) / 60
+    if latest >= ma20 and ma20 >= ma60:
+        return "BULL"
+    if latest < ma60 and latest < ma20:
+        return "BEAR"
+    return "NEUTRAL"
+
+
+def market_regime_score(regime: str | None) -> float | None:
+    return {"BULL": 1.0, "NEUTRAL": 0.0, "BEAR": -1.0}.get(regime)
+
+
+def _combined_market_regime(index_histories: Mapping[str, Any]) -> str:
+    classified = {
+        market: classify_market_regime(rows)
+        for market, rows in index_histories.items()
+        if len(_index_close_map(rows)) >= 60
+    }
+    if not classified:
+        return "NEUTRAL"
+    # Treat a bear signal from either broad market as a defensive regime;
+    # call BULL only when every available benchmark confirms the uptrend.
+    if "BEAR" in classified.values():
+        return "BEAR"
+    if all(value == "BULL" for value in classified.values()):
+        return "BULL"
+    return "NEUTRAL"
+
+
+def relative_strength_20d_pct(
+    daily: Sequence[Mapping[str, Any]],
+    index_histories: Mapping[str, Any] | None,
+    market: str,
+    *,
+    end_index: int | None = None,
+) -> float | None:
+    """Compute stock minus benchmark 20-session return using the same dates."""
+    bars = list(daily[:end_index + 1] if end_index is not None else daily)
+    if len(bars) < 21 or not index_histories:
+        return None
+    window = bars[-21:]
+    start_day = _row_date(window[0].get("date"))
+    end_day = _row_date(window[-1].get("date"))
+    start_close = _finite(window[0].get("close"))
+    end_close = _finite(window[-1].get("close"))
+    if start_day is None or end_day is None or not start_close or not end_close:
+        return None
+    normalized = {
+        str(key).upper(): _index_close_map(value)
+        for key, value in index_histories.items()
+    }
+    market_key = str(market).upper()
+    benchmark = normalized.get(market_key) or normalized.get("KOSPI")
+    if benchmark is None:
+        benchmark = normalized.get("KOSDAQ")
+    if not benchmark or start_day not in benchmark or end_day not in benchmark:
+        return None
+    benchmark_start = benchmark[start_day]
+    benchmark_end = benchmark[end_day]
+    if benchmark_start <= 0 or start_close <= 0:
+        return None
+    stock_return = (end_close / start_close - 1) * 100
+    market_return = (benchmark_end / benchmark_start - 1) * 100
+    return round(stock_return - market_return, 4)
+
+
 def _build_stock_features(
     master: Mapping[str, Any],
     daily: Sequence[Mapping[str, Any]],
@@ -157,6 +252,8 @@ def _build_stock_features(
     naver_row: Mapping[str, Any],
     *,
     end_index: int | None = None,
+    index_histories: Mapping[str, Any] | None = None,
+    regime_score: float | None = None,
 ) -> dict[str, Any] | None:
     """Build screener inputs using no price/flow rows after ``end_index``."""
     bars = list(daily[:end_index + 1] if end_index is not None else daily)
@@ -246,7 +343,8 @@ def _build_stock_features(
         )
 
     name = str(master.get("name") or profile.get("name") or naver_row.get("name") or master.get("ticker"))
-    sector = str(profile.get("sector") or naver_row.get("sector") or "업종 미분류")
+    sector = str(profile.get("sector") or naver_row.get("sector") or "업종 미분류").strip()
+    sector = sector or "업종 미분류"
     status = str(profile.get("listing_status", profile.get("status", "NORMAL")) or "NORMAL")
     normal_listing = bool(profile.get("normal_listing", True)) and not bool(profile.get("trading_halted", False))
     normal_listing = normal_listing and not any(term in status.upper() for term in ("HALT", "SUSPEND", "관리", "거래정지"))
@@ -282,6 +380,10 @@ def _build_stock_features(
         "dist_from_52w_low_pct": round(low_distance, 4),
         "dist_from_52w_high_pct": round(high_distance, 4),
         "volume_ratio_20d": round(ratio, 4),
+        "relative_strength_20d_pct": relative_strength_20d_pct(
+            bars, index_histories, str(master.get("market", "KOSPI"))
+        ),
+        "market_regime_score": regime_score,
         "recent_bars": recent_bars,
         "volume_std_20d": round(std20, 4),
         "volume_std_60d": round(std60, 4),
@@ -351,15 +453,31 @@ def _assign_sector_context(entries: Sequence[dict[str, Any]]) -> None:
             "sector_high_count": 0,
         }
     for sector_entries in sectors.values():
-        strong_near_high = [
+        def market_cap_eok(item: Mapping[str, Any]) -> float:
+            stock = item["stock"]
+            return _finite(stock.get("market_cap_eok"), 0.0) or 0.0
+
+        ranked_by_cap = sorted(
+            sector_entries,
+            key=market_cap_eok,
+            reverse=True,
+        )
+        top_count = max(1, math.ceil(len(ranked_by_cap) * 0.30))
+        qualified_ids = {id(item) for item in ranked_by_cap[:top_count]}
+        qualified_pool = [
             item for item in sector_entries
+            if id(item) in qualified_ids
+            or market_cap_eok(item) >= 5000
+        ]
+        strong_near_high = [
+            item for item in qualified_pool
             if float(item["stock"].get("dist_from_52w_high_pct", -100)) >= -15.0
         ]
         leader_pool = strong_near_high or sector_entries
         leader = max(
             leader_pool,
             key=lambda item: (
-                int(item["stock"].get("market_cap_eok", 0)),
+                market_cap_eok(item),
                 float(item["stock"].get("dist_from_52w_high_pct", -100)),
             ),
         )
@@ -543,14 +661,53 @@ def _benchmark_history(
     return result
 
 
+def _collect_market_index_histories(
+    collector: Any,
+    start_day: date,
+    end_day: date,
+    logger: logging.Logger,
+) -> dict[str, dict[date, float]]:
+    """Fetch KOSPI and KOSDAQ index series where the configured collector supports them."""
+    method = getattr(collector, "get_index_daily_market_data", None)
+    if not callable(method):
+        return {}
+    result: dict[str, dict[date, float]] = {}
+    for market in ("KOSPI", "KOSDAQ"):
+        try:
+            rows = method(market, start_day, end_day)
+        except Exception as exc:
+            if market == "KOSPI":
+                logger.warning("%s benchmark collection failed: %s", market, exc)
+            else:
+                logger.debug("Optional %s benchmark unavailable: %s", market, exc)
+            continue
+        close_map = _index_close_map(rows)
+        if close_map:
+            result[market] = close_map
+    return result
+
+
+def _indexes_as_of(
+    index_histories: Mapping[str, Mapping[date, float]], cutoff: date
+) -> dict[str, dict[date, float]]:
+    return {
+        market: {day: close for day, close in values.items() if day <= cutoff}
+        for market, values in index_histories.items()
+    }
+
+
 def _make_backtest_periods(
     entries: Sequence[dict[str, Any]],
     benchmark: Mapping[date, float],
     *,
     config: RadarConfig | None = None,
     min_score: float | None = None,
+    index_histories: Mapping[str, Mapping[date, float]] | None = None,
 ) -> list[dict[str, Any]]:
     active_config = config or RadarConfig.from_env()
+    if active_config.max_candidates_per_sector < 0:
+        raise ValueError("max_candidates_per_sector must be zero or a positive integer")
+    score_floor = active_config.min_candidate_score if min_score is None else min_score
     periods: list[dict[str, Any]] = []
     if not entries:
         return periods
@@ -561,9 +718,18 @@ def _make_backtest_periods(
             anchor_index = len(daily) - offset - 1
             if anchor_index < 60 or anchor_index + 60 >= len(daily):
                 continue
+            anchor_day = _row_date(daily[anchor_index].get("date"))
+            as_of_indexes = _indexes_as_of(index_histories or {}, anchor_day) if anchor_day else {}
+            regime = _combined_market_regime(as_of_indexes)
+            feature_options: dict[str, Any] = {"end_index": anchor_index}
+            if index_histories is not None:
+                feature_options.update(
+                    index_histories=index_histories,
+                    regime_score=market_regime_score(regime),
+                )
             stock = _build_stock_features(
                 entry["master"], daily, entry["flows"], entry["profile"], entry["naver_row"],
-                end_index=anchor_index,
+                **feature_options,
             )
             if stock is not None:
                 historical.append({"entry": entry, "stock": stock, "anchor_index": anchor_index})
@@ -576,8 +742,18 @@ def _make_backtest_periods(
             analysis = score_candidate(item["stock"], active_config)
             if not analysis["passed"]:
                 continue
+            item_score_floor = score_floor
+            if (
+                item["stock"].get("market_regime_score") == -1.0
+                and score_floor > 0
+                and min_score != 0
+            ):
+                item_score_floor += active_config.bear_regime_min_score_delta
             if not _passes_candidate_cutoffs(
-                item["stock"], float(analysis["total_score"]), active_config, min_score=min_score
+                item["stock"],
+                float(analysis["total_score"]),
+                active_config,
+                min_score=item_score_floor,
             ):
                 continue
             if not passes_smart_flow_cutoff(item["stock"], active_config):
@@ -596,6 +772,23 @@ def _make_backtest_periods(
                 }
             )
         picks.sort(key=lambda row: row["score"], reverse=True)
+        if active_config.max_candidates_per_sector > 0:
+            sectors_by_ticker = {
+                item["stock"]["ticker"]: (
+                    str(item["stock"].get("sector") or "업종 미분류").strip()
+                    or "업종 미분류"
+                )
+                for item in historical
+            }
+            capped: list[dict[str, Any]] = []
+            sector_counts: dict[str, int] = defaultdict(int)
+            for pick in picks:
+                sector = sectors_by_ticker.get(pick["ticker"], "업종 미분류")
+                if sector_counts[sector] >= active_config.max_candidates_per_sector:
+                    continue
+                sector_counts[sector] += 1
+                capped.append(pick)
+            picks = capped
         picks = picks[:20]
         anchor_days = [
             item["entry"]["daily"][item["anchor_index"]]["date"]
@@ -715,6 +908,13 @@ def build_live_bundle(
     if source not in {"auto", "naver", "krx"}:
         raise ValueError("source must be auto, naver, or krx")
     active_config = config or RadarConfig.from_env()
+    if active_config.max_candidates_per_sector < 0:
+        raise ValueError("max_candidates_per_sector must be zero or a positive integer")
+    if (
+        not math.isfinite(active_config.bear_regime_min_score_delta)
+        or active_config.bear_regime_min_score_delta < 0
+    ):
+        raise ValueError("bear_regime_min_score_delta must be finite and non-negative")
     if source == "auto":
         has_krx_credentials = bool(
             (os.getenv("KRX_ID") or "").strip() and (os.getenv("KRX_PW") or "").strip()
@@ -1068,9 +1268,23 @@ def build_live_bundle(
                 and (observation := _reference_observation(entry)) is not None
             ]
             winners, controls = classify_reference_groups(reference_observations)
-    benchmark = _benchmark_history(primary, start_day, end_day, log)
+    index_histories = _collect_market_index_histories(primary, start_day, end_day, log)
+    regime = _combined_market_regime(index_histories)
+    regime_score = market_regime_score(regime)
+    for entry in entries:
+        entry["stock"]["relative_strength_20d_pct"] = relative_strength_20d_pct(
+            entry["daily"],
+            index_histories,
+            str(entry["master"].get("market", "KOSPI")),
+        )
+        entry["stock"]["market_regime_score"] = regime_score
+    benchmark = index_histories.get("KOSPI", {})
     backtest_periods = _make_backtest_periods(
-        entries, benchmark, config=active_config, min_score=min_score
+        entries,
+        benchmark,
+        config=active_config,
+        min_score=min_score,
+        index_histories=index_histories,
     )
     log.info(
         "Live pipeline collected %d/%d tickers; skipped %d (%d collection failures); reference samples %d winners/%d controls; backtest periods %d",
@@ -1079,6 +1293,8 @@ def build_live_bundle(
     )
     return {
         "market_date": end_day.isoformat(),
+        "market_regime": regime,
+        "market_regime_score": regime_score,
         "data_mode": "live",
         "data_sources": (
             (["pykrx", "naver_stock_api"] if source == "krx" else ["naver_stock_api"])

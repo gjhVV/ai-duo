@@ -46,6 +46,7 @@ def _build_snapshot(
     *,
     min_score: float | None = None,
     config: RadarConfig | None = None,
+    max_per_sector: int | None = None,
 ) -> RadarSnapshot:
     """Run scoring, retrospective calibration, and backtest on a prepared bundle.
 
@@ -65,7 +66,24 @@ def _build_snapshot(
     if any(not isinstance(row, dict) for row in (*stocks, *winners, *controls, *references, *periods)):
         raise ValueError("stock, retrospective, and backtest rows must be JSON objects")
     active_config = config or RadarConfig.from_env()
-    effective_min_score = active_config.min_candidate_score if min_score is None else min_score
+    if max_per_sector is not None:
+        if max_per_sector < 0:
+            raise ValueError("max_per_sector must be zero or a positive integer")
+        active_config = replace(active_config, max_candidates_per_sector=max_per_sector)
+    if active_config.max_candidates_per_sector < 0:
+        raise ValueError("max_candidates_per_sector must be zero or a positive integer")
+    if (
+        not math.isfinite(active_config.bear_regime_min_score_delta)
+        or active_config.bear_regime_min_score_delta < 0
+    ):
+        raise ValueError("bear_regime_min_score_delta must be finite and non-negative")
+    base_min_score = active_config.min_candidate_score if min_score is None else min_score
+    market_regime = bundle.get("market_regime")
+    if market_regime not in {"BULL", "NEUTRAL", "BEAR"}:
+        market_regime = None
+    effective_min_score = base_min_score
+    if market_regime == "BEAR" and base_min_score > 0 and min_score != 0:
+        effective_min_score += active_config.bear_regime_min_score_delta
     if not math.isfinite(effective_min_score) or effective_min_score < 0:
         raise ValueError("min_score must be a finite number greater than or equal to zero")
     if references and not winners and not controls:
@@ -85,7 +103,7 @@ def _build_snapshot(
     prepared: list[dict] = []
     fields = set(CandidateStock.model_fields)
     for stock in stocks:
-        analysis = score_candidate(stock)
+        analysis = score_candidate(stock, active_config)
         if not analysis["passed"]:
             continue
         passed_stage1 += 1
@@ -129,6 +147,20 @@ def _build_snapshot(
             elif evidence_reasons:
                 evidence_reasons[-1] = dart_reason
         risk_notes = list(analysis["risk_notes"])
+        relative_strength = stock.get("relative_strength_20d_pct")
+        try:
+            relative_strength = float(relative_strength) if relative_strength is not None else None
+        except (TypeError, ValueError):
+            relative_strength = None
+        if relative_strength is not None and math.isfinite(relative_strength):
+            if relative_strength >= 3.0:
+                evidence_reasons.append(
+                    f"지수 대비 초과강세: 20D 상대강도 +{relative_strength:.1f}%p"
+                )
+            if relative_strength <= -5.0:
+                risk_notes.append(
+                    f"지수 대비 약세 주의: 20D 상대강도 {relative_strength:.1f}%p"
+                )
         twenty_day_flow, five_day_flow = _smart_money_flow_totals(stock)
         if twenty_day_flow <= 0 < five_day_flow:
             guidance = "20일 누적 수급은 음수이나 최근 5거래일 외인·기관 순매수로 반전 초입"
@@ -146,6 +178,16 @@ def _build_snapshot(
         )
         prepared.append(candidate)
     prepared.sort(key=lambda candidate: candidate["total_score"], reverse=True)
+    if active_config.max_candidates_per_sector > 0:
+        sector_counts: dict[str, int] = {}
+        diverse: list[dict] = []
+        for candidate in prepared:
+            sector = str(candidate.get("sector") or "업종 미분류").strip() or "업종 미분류"
+            if sector_counts.get(sector, 0) >= active_config.max_candidates_per_sector:
+                continue
+            sector_counts[sector] = sector_counts.get(sector, 0) + 1
+            diverse.append(candidate)
+        prepared = diverse
     prepared = prepared[:20]
     for rank, candidate in enumerate(prepared, start=1):
         candidate["rank"] = rank
@@ -166,6 +208,8 @@ def _build_snapshot(
                 "passed_stage1_count": passed_stage1,
                 "final_candidate_count": len(prepared),
                 "data_sources": bundle.get("data_sources", []),
+                "market_regime": market_regime,
+                "effective_min_score": effective_min_score,
             },
             "funnel_stats": [
                 {"stage": "universe", "label": "전체 분석 대상", "count": universe_count, "note": "KRX 전체 종목 마스터 기준"},
@@ -196,6 +240,7 @@ def run_command(
     min_score: float | None = None,
     disable_dart: bool = False,
     allow_negative_flow: bool = False,
+    max_per_sector: int | None = None,
 ) -> RadarSnapshot:
     """Run a prepared bundle, validate a snapshot, or use the sample fixture.
 
@@ -208,6 +253,10 @@ def run_command(
     if workers < 1:
         raise ValueError("workers must be positive")
     active_config = RadarConfig.from_env()
+    if max_per_sector is not None:
+        if max_per_sector < 0:
+            raise ValueError("max_per_sector must be zero or a positive integer")
+        active_config = replace(active_config, max_candidates_per_sector=max_per_sector)
     if allow_negative_flow:
         active_config = replace(active_config, require_positive_smart_flow=False)
     if live:
@@ -228,7 +277,10 @@ def run_command(
         stats = bundle.get("collection_stats")
         if isinstance(stats, dict) and isinstance(stats.get("exclusions"), dict):
             print(f"Stage 1 exclusions={stats['exclusions']}", file=sys.stderr)
-        snapshot = _build_snapshot(bundle, min_score=min_score, config=active_config)
+        snapshot = _build_snapshot(
+            bundle, min_score=min_score, config=active_config,
+            max_per_sector=max_per_sector,
+        )
     elif input_path is None:
         snapshot = RadarSnapshot.model_validate_json(SAMPLE_PATH.read_text(encoding="utf-8"))
     else:
@@ -236,7 +288,10 @@ def run_command(
         if not isinstance(payload, dict):
             raise ValueError("run input JSON must be an object")
         if isinstance(payload, dict) and "stocks" in payload:
-            snapshot = _build_snapshot(payload, min_score=min_score, config=active_config)
+            snapshot = _build_snapshot(
+                payload, min_score=min_score, config=active_config,
+                max_per_sector=max_per_sector,
+            )
         else:
             snapshot = RadarSnapshot.model_validate(payload)
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -356,6 +411,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run_parser.add_argument("--max-stocks", type=int, help="limit the live universe for quick runs")
     run_parser.add_argument(
+        "--max-per-sector", type=int,
+        default=RadarConfig.from_env().max_candidates_per_sector,
+        help="maximum final picks per sector; 0 disables the cap (default: 3)",
+    )
+    run_parser.add_argument(
         "--workers", type=int, default=4, help="parallel stock collection workers (default: 4; use 1 for sequential)"
     )
     run_parser.add_argument(
@@ -471,6 +531,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 min_score=args.min_score,
                 disable_dart=args.disable_dart,
                 allow_negative_flow=args.allow_negative_flow,
+                max_per_sector=args.max_per_sector,
             )
             print(
                 f"snapshot written: {args.output} "
