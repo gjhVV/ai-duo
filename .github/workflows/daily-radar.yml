@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       max_stocks:
-        description: "수집할 최대 종목 수 (기본 200 = KOSPI 100 + KOSDAQ 100, 전체는 all 입력)"
+        description: "수집할 최대 종목 수 (기본 600 = KOSPI 300 + KOSDAQ 300, 전체는 all 입력)"
         required: false
-        default: "200"
+        default: "600"
         type: string
       min_score:
         description: "최종 후보 최소 점수 (기본 50, 0 입력 시 점수 컷오프 해제)"
@@ -102,7 +102,7 @@ jobs:
           ARGS=("--live" "--output" "data/radar_snapshot.json")
           MARKETS_VAL="${INPUT_MARKETS:-KOSPI,KOSDAQ}"
           ARGS+=("--markets" "$MARKETS_VAL")
-          MAX_VAL="${INPUT_MAX_STOCKS:-200}"
+          MAX_VAL="${INPUT_MAX_STOCKS:-600}"
           if [ "$MAX_VAL" != "all" ] && [ "$MAX_VAL" != "ALL" ]; then
             ARGS+=("--max-stocks" "$MAX_VAL")
           fi
