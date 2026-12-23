@@ -187,8 +187,19 @@ jobs:
 
           print(f"## K-Bottom Radar 일일 리포트 ({meta['market_date']})")
           print()
+          regime = meta.get("market_regime")
+          regime_labels = {
+              "BULL": "🟢 상승장 (BULL)",
+              "NEUTRAL": "🟡 횡보장 (NEUTRAL)",
+              "BEAR": "🔴 하락장 방어 (BEAR)",
+          }
+          regime_part = ""
+          if regime in regime_labels:
+              eff = meta.get("effective_min_score")
+              cutoff_note = f", 적용 컷오프 {eff:.0f}점" if regime == "BEAR" and eff is not None else ""
+              regime_part = f" | **시장 국면**: `{regime_labels[regime]}{cutoff_note}`"
           print(
-              f"- **모드**: `{meta['data_mode']}` | **데이터 소스**: `{', '.join(meta['data_sources'])}`"
+              f"- **모드**: `{meta['data_mode']}` | **데이터 소스**: `{', '.join(meta['data_sources'])}`{regime_part}"
           )
           funnel_line = " → ".join(f"{item['label']} `{item['count']}`" for item in funnel)
           if funnel_line:
@@ -205,17 +216,19 @@ jobs:
           if not candidates:
               print("> 오늘 조건을 충족한 후보 종목이 없습니다.")
           else:
-              print("| # | 종목 (코드) | 시장/업종 | 현재가 | 52주 저/고점 | 20D 수급(시총비) | 업종 키맞추기 | 점수/등급 | 핵심 근거 |")
+              print("| # | 종목 (코드) | 시장/업종 | 현재가 / 20D RS | 52주 저/고점 | 20D 수급(시총비) | 업종 키맞추기 | 점수/등급 | 핵심 근거 |")
               print("|---:|---|---|---:|---:|---:|---:|---:|---|")
               for c in candidates:
                   reason = c["evidence_reasons"][0] if c.get("evidence_reasons") else "-"
                   f20 = c["flow_20d"]
                   sc = c["sector_context"]
                   div = " · 괴리" if f20.get("divergence_detected") else ""
+                  rs = c.get("relative_strength_20d_pct")
+                  rs_txt = f" · RS {rs:+.1f}%p" if rs is not None else ""
                   print(
                       f"| {c['rank']} | [{c['name']}]({c['naver_url']}) (`{c['ticker']}`) "
                       f"| {c['market']} · {c['sector']} "
-                      f"| {c['current_price']:,}원 ({c['change_1d_pct']:+.2f}%) "
+                      f"| {c['current_price']:,}원 ({c['change_1d_pct']:+.2f}%{rs_txt}) "
                       f"| 저 +{c['dist_from_52w_low_pct']:.1f}% / 고 {c['dist_from_52w_high_pct']:.1f}% "
                       f"| {f20['smart_money_mcap_pct']:+.2f}% (쌍끌이 {f20['twin_buy_days']}일{div}) "
                       f"| -{sc['catchup_gap_pct']:.1f}%p (vs {sc['leader_name']}) "
