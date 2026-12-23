@@ -190,7 +190,104 @@ def test_naver_profile_parses_metric_rows() -> None:
         "ticker": "005930", "name": "샘플", "sector": "반도체", "week52_high": 85000.0,
         "week52_low": 50000.0, "per": 12.4, "pbr": 1.8, "roe_pct": 14.2,
         "debt_ratio_pct": 110.0, "op_margin_pct": 18.5, "market_cap": None,
+        "earnings_turnaround": False, "yoy_op_profit_growth_pct": None,
+        "consecutive_operating_loss_years": 0,
     }
+
+
+def test_naver_profile_parses_actual_finance_annual_response() -> None:
+    class FakeClient:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def get_json(self, url: str, **kwargs: Any) -> Any:
+            self.calls.append(url)
+            if url.endswith("/finance/annual"):
+                return {
+                    "code": "005930",
+                    "financeInfo": {
+                        "trTitleList": [
+                            {"title": "2022.12"}, {"title": "2023.12"},
+                            {"title": "2024.12"}, {"title": "2025.12(E)"},
+                        ],
+                        "rowList": [
+                            {"title": "부채비율", "dataList": ["180.2", "140.0", "101.5", "90.0"]},
+                            {"title": "ROE", "dataList": ["5.2", "9.0", "13.3", "15.0"]},
+                            {"title": "영업이익률", "dataList": ["4.1", "6.0", "9.4", "10.0"]},
+                            {"title": "영업이익", "dataList": ["-100", "-50", "+100", "+120"]},
+                        ],
+                    },
+                }
+            return {
+                "stockInfo": {"stockName": "삼성전자"},
+                "industryCompareInfo": {"industryName": "반도체"},
+                "totalInfos": [
+                    {"code": "highPriceOf52Weeks", "value": "85,000"},
+                    {"code": "lowPriceOf52Weeks", "value": "50,000"},
+                    {"code": "per", "value": "12.4"},
+                    {"code": "pbr", "value": "1.8"},
+                    {"code": "marketValue", "value": "420조"},
+                ],
+            }
+
+    client = FakeClient()
+    profile = NaverCollector(client=client).get_stock_profile("5930")
+
+    assert profile["sector"] == "반도체"
+    assert profile["debt_ratio_pct"] == 101.5
+    assert profile["roe_pct"] == 13.3
+    assert profile["op_margin_pct"] == 9.4
+    assert profile["earnings_turnaround"] is True
+    assert profile["yoy_op_profit_growth_pct"] == 300.0
+    assert profile["consecutive_operating_loss_years"] == 0
+    assert profile["market_cap"] == 420_000_000_000_000.0
+    assert client.calls == [
+        "https://m.stock.naver.com/api/stock/005930/integration",
+        "https://m.stock.naver.com/api/stock/005930/finance/annual",
+    ]
+
+
+def test_naver_profile_counts_recent_consecutive_operating_losses() -> None:
+    class FakeClient:
+        def get_json(self, url: str, **kwargs: Any) -> Any:
+            if url.endswith("/finance/annual"):
+                return {
+                    "financeInfo": {
+                        "trTitleList": ["2022.12", "2023.12", "2024.12", "2025.12(E)"],
+                        "rowList": [{
+                            "title": "영업이익",
+                            "values": [{"value": "-1,000"}, {"value": "-500"}, {"value": "-200"}, {"value": "80"}],
+                        }],
+                    }
+                }
+            return {"stockInfo": {"stockName": "적자기업"}}
+
+    profile = NaverCollector(client=FakeClient()).get_stock_profile("000001")
+
+    assert profile["consecutive_operating_loss_years"] == 3
+    assert profile["earnings_turnaround"] is False
+
+
+def test_naver_profile_keeps_integration_values_when_annual_finance_fails() -> None:
+    class FakeClient:
+        def get_json(self, url: str, **kwargs: Any) -> Any:
+            if url.endswith("/finance/annual"):
+                raise RuntimeError("annual statements temporarily unavailable")
+            return {
+                "stockInfo": {"stockName": "샘플", "industryName": "전자"},
+                "totalInfos": [
+                    {"code": "debtRatio", "value": "120%"},
+                    {"code": "roe", "value": "8.5%"},
+                    {"code": "operatingProfitMargin", "value": "6.2%"},
+                ],
+            }
+
+    profile = NaverCollector(client=FakeClient()).get_stock_profile("005930")
+
+    assert profile["sector"] == "전자"
+    assert profile["debt_ratio_pct"] == 120.0
+    assert profile["roe_pct"] == 8.5
+    assert profile["op_margin_pct"] == 6.2
 
 
 def test_naver_default_session_sets_browser_user_agent() -> None:
@@ -254,6 +351,33 @@ def test_naver_investor_trading_value_converts_share_quantity_to_won() -> None:
         {
             "date": "2026-12-22", "ticker": "001234", "foreign": 120_000.0,
             "institutional": 150_000.0, "individual": -300_000_000.0,
+        }
+    ]
+
+
+def test_naver_investor_trend_parses_actual_bizdate_and_pure_buy_quant_keys() -> None:
+    class FakeClient:
+        def get_json(self, url: str, *, params: dict[str, Any], **kwargs: Any) -> Any:
+            return {
+                "result": [
+                    {
+                        "bizdate": "20261222",
+                        "closePrice": "1,000",
+                        "foreignerPureBuyQuant": "+123,456",
+                        "organPureBuyQuant": "-45,000",
+                        "individualPureBuyQuant": "+78,456",
+                    }
+                ]
+            }
+
+    rows = NaverCollector(client=FakeClient()).get_investor_trading_value(
+        "5930", date(2026, 12, 1), date(2026, 12, 22)
+    )
+
+    assert rows == [
+        {
+            "date": "2026-12-22", "ticker": "005930", "foreign": 123_456_000.0,
+            "institutional": -45_000_000.0, "individual": 78_456_000.0,
         }
     ]
 
