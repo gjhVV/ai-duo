@@ -70,6 +70,15 @@
           발굴 후보 레이더
         </button>
         <button
+          id="tab-btn-exit"
+          class="tab-btn"
+          role="tab"
+          aria-selected="false"
+          data-tab="exit"
+        >
+          매도 시그널 (Exit) <span id="exit-tab-badge" class="tab-alert-count" hidden></span>
+        </button>
+        <button
           id="tab-btn-retro"
           class="tab-btn"
           role="tab"
@@ -154,7 +163,35 @@
         </div>
       </section>
 
-      <!-- TAB 2: Retrospective & Backtest -->
+      <!-- TAB 2: Exit Monitor -->
+      <section id="panel-exit" class="tab-panel" aria-labelledby="tab-btn-exit">
+        <div id="exit-mode-bar" class="exit-notice"></div>
+        <div id="exit-kpis" class="kpi-row kpi-row-4"></div>
+
+        <div class="radar-layout">
+          <div class="sheet">
+            <div class="table-wrap">
+              <table class="radar-table" aria-label="보유 종목 매도 시그널 목록">
+                <thead>
+                  <tr>
+                    <th>상태</th>
+                    <th>종목 / 업종</th>
+                    <th class="align-right">매수가 → 현재가</th>
+                    <th class="align-right">수익률</th>
+                    <th class="align-right">5D / 20D 수급</th>
+                    <th class="align-right">방어 손절가</th>
+                  </tr>
+                </thead>
+                <tbody id="exit-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <aside id="exit-inspector" class="sheet inspector" aria-label="보유 종목 상세 매도 시그널 카드"></aside>
+        </div>
+      </section>
+
+      <!-- TAB 3: Retrospective & Backtest -->
       <section id="panel-retro" class="tab-panel" aria-labelledby="tab-btn-retro">
         <div id="backtest-kpis" class="kpi-row"></div>
 
