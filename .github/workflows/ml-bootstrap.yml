@@ -83,6 +83,7 @@ jobs:
 
       - name: Run leakage-safe historical ML bootstrap
         env:
+          RADAR_MIN_MARKET_CAP_EOK: "300"
           INPUT_MAX_STOCKS: ${{ inputs.max_stocks }}
           INPUT_MIN_SCORE: ${{ inputs.min_score }}
           INPUT_TOP_PER_OFFSET: ${{ inputs.top_per_offset }}

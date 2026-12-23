@@ -16,6 +16,11 @@ on:
         required: false
         default: "50"
         type: string
+      min_market_cap:
+        description: "최소 시가총액(억 원, 기본 300 = 공격형 스몰캡 포함 · 거래대금 5억↑/재무/오버행 안전 종목)"
+        required: false
+        default: "300"
+        type: string
       markets:
         description: "대상 시장 (KOSPI,KOSDAQ)"
         required: false
@@ -95,10 +100,12 @@ jobs:
           OPENDART_API_KEY: ${{ secrets.OPENDART_API_KEY }}
           INPUT_MAX_STOCKS: ${{ inputs.max_stocks }}
           INPUT_MIN_SCORE: ${{ inputs.min_score }}
+          INPUT_MIN_MARKET_CAP: ${{ inputs.min_market_cap }}
           INPUT_MARKETS: ${{ inputs.markets }}
           INPUT_MARKET_DATE: ${{ inputs.market_date }}
           INPUT_DISABLE_DART: ${{ inputs.disable_dart }}
         run: |
+          export RADAR_MIN_MARKET_CAP_EOK="${INPUT_MIN_MARKET_CAP:-300}"
           ARGS=("--live" "--output" "data/radar_snapshot.json")
           MARKETS_VAL="${INPUT_MARKETS:-KOSPI,KOSDAQ}"
           ARGS+=("--markets" "$MARKETS_VAL")
