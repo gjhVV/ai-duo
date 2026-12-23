@@ -6,6 +6,7 @@
     selectedTicker: null,
     exitSnapshot: null,
     selectedExitTicker: null,
+    mlSnapshot: null,
     search: "",
     market: "ALL",
     grade: "ALL",
@@ -36,6 +37,12 @@
     exitKpis: document.getElementById("exit-kpis"),
     exitTbody: document.getElementById("exit-tbody"),
     exitInspector: document.getElementById("exit-inspector"),
+    mlStatusBar: document.getElementById("ml-status-bar"),
+    mlKpis: document.getElementById("ml-kpis"),
+    mlValidationSubtitle: document.getElementById("ml-validation-subtitle"),
+    mlBrierPill: document.getElementById("ml-brier-pill"),
+    mlFeaturesTbody: document.getElementById("ml-features-tbody"),
+    mlPredictionsPanel: document.getElementById("ml-predictions-panel"),
     backtestKpis: document.getElementById("backtest-kpis"),
     retroSubtitle: document.getElementById("retro-subtitle"),
     calibratedWeightsPill: document.getElementById("calibrated-weights-pill"),
@@ -108,6 +115,29 @@
         if (res.ok) {
           const data = await res.json();
           if (data && Array.isArray(data.positions)) {
+            return { data, loadedFrom: url };
+          }
+        }
+      } catch (_) {
+        // Fallback to next URL
+      }
+    }
+    return null;
+  }
+
+  async function loadMLSnapshot() {
+    const urls = [
+      "./data/ml_snapshot.json",
+      "../data/ml_snapshot.json",
+      "./data/ml_snapshot.sample.json",
+      "../data/ml_snapshot.sample.json",
+    ];
+    for (const url of urls) {
+      try {
+        const res = await fetch(url, { cache: "no-store" });
+        if (res.ok) {
+          const data = await res.json();
+          if (data && data.meta && Array.isArray(data.feature_importances)) {
             return { data, loadedFrom: url };
           }
         }
@@ -412,6 +442,20 @@
             <span class="score-bar-num">${c.scores.stage4_catalyst.toFixed(1)} / ${max4.toFixed(1)}</span>
           </div>
         </div>
+        ${(() => {
+          const pred = (state.mlSnapshot?.predictions || []).find((p) => p.ticker === c.ticker);
+          if (!pred) return "";
+          const modeLabel = state.mlSnapshot?.meta?.model_status === "ACTIVE" ? "AI 60일 상승 확률 (ACTIVE)" : "AI 60일 상승 확률 (SHADOW)";
+          return `
+            <div class="ml-prob-box">
+              <div>
+                <div class="ml-prob-title">${modeLabel}</div>
+                <div class="ml-prob-drivers">${escapeHtml((pred.top_drivers || []).join(" · "))}</div>
+              </div>
+              <span class="ml-prob-val">${Number(pred.win_prob_60d_pct).toFixed(1)}%</span>
+            </div>
+          `;
+        })()}
       </div>
 
       <div class="section-block">
@@ -794,6 +838,131 @@
     renderExitInspector(selected);
   }
 
+  function renderMLPanel(mlSnap) {
+    if (!mlSnap) {
+      els.mlStatusBar.innerHTML = `<span>ML 자가학습 스냅샷이 아직 없습니다. 매일 추천 기록이 누적되면 자동으로 활성화됩니다.</span>`;
+      els.mlFeaturesTbody.innerHTML = `<tr><td colspan="3" class="empty-state">학습된 팩터 데이터가 없습니다.</td></tr>`;
+      els.mlPredictionsPanel.innerHTML = `<div class="empty-state">예측 결과가 없습니다.</div>`;
+      return;
+    }
+
+    const { meta, ledger_stats: ls, validation: val, feature_importances: feats, predictions } = mlSnap;
+    const isActive = meta.model_status === "ACTIVE";
+    const statusChip = isActive
+      ? `<span class="status-chip status-HOLD">ACTIVE CHAMPION</span>`
+      : `<span class="status-chip status-TAKE_PROFIT">SHADOW MODE</span>`;
+
+    els.mlStatusBar.innerHTML = `
+      <span>${statusChip} <strong>${escapeHtml(meta.model_version)}</strong> — ${escapeHtml(meta.promotion_reason)}</span>
+      <span class="mono">${escapeHtml(meta.promotion_verdict)} · ${escapeHtml(meta.market_date)}</span>
+    `;
+
+    const live20 = ls.live_hit_rate_20d_pct !== null && ls.live_hit_rate_20d_pct !== undefined
+      ? `${Number(ls.live_hit_rate_20d_pct).toFixed(1)}% (${formatSignedPct(ls.live_avg_return_20d_pct, 1)})`
+      : "채점 대기 중";
+    const live60 = ls.live_hit_rate_60d_pct !== null && ls.live_hit_rate_60d_pct !== undefined
+      ? `${Number(ls.live_hit_rate_60d_pct).toFixed(1)}% (${formatSignedPct(ls.live_avg_return_60d_pct, 1)})`
+      : "채점 대기 중";
+
+    const kpis = [
+      {
+        label: "누적 추천 원장 (Ledger)",
+        value: `${formatInt(ls.total_logged_picks)}건`,
+        sub: `20일 채점 ${ls.evaluated_20d_count} · 60일 채점 ${ls.evaluated_60d_count}`,
+        cls: "",
+      },
+      {
+        label: "실전 누적 20D / 60D 승률",
+        value: live60 !== "채점 대기 중" ? `${Number(ls.live_hit_rate_60d_pct).toFixed(1)}%` : (ls.live_hit_rate_20d_pct != null ? `${Number(ls.live_hit_rate_20d_pct).toFixed(1)}%` : "대기"),
+        sub: `20D ${live20}`,
+        cls: "is-pass",
+      },
+      {
+        label: "OOS 승률 (ML vs 규칙)",
+        value: `${Number(val.ml_oos_hit_rate_60d_pct).toFixed(1)}% vs ${Number(val.rule_oos_hit_rate_60d_pct).toFixed(1)}%`,
+        sub: `학습 ${val.train_samples}건 · 미학습 검증 ${val.oos_samples}건`,
+        cls: val.ml_oos_hit_rate_60d_pct >= val.rule_oos_hit_rate_60d_pct ? "is-pass" : "",
+      },
+      {
+        label: "OOS 60D 평균 수익률",
+        value: `${formatSignedPct(val.ml_oos_avg_return_60d_pct, 1)} vs ${formatSignedPct(val.rule_oos_avg_return_60d_pct, 1)}`,
+        sub: "Champion 승격 가드레일 비교",
+        cls: val.ml_oos_avg_return_60d_pct >= val.rule_oos_avg_return_60d_pct ? "is-up" : "is-down",
+      },
+    ];
+    els.mlKpis.innerHTML = kpis
+      .map(
+        (k) => `
+          <div class="kpi-card">
+            <div class="kpi-label">${escapeHtml(k.label)}</div>
+            <div class="kpi-value ${k.cls}" style="font-size:19px;">${escapeHtml(k.value)}</div>
+            <div class="kpi-sub">${escapeHtml(k.sub)}</div>
+          </div>
+        `
+      )
+      .join("");
+
+    els.mlValidationSubtitle.textContent = `학습 ${val.train_samples}건 → 시간순 미학습(OOS) ${val.oos_samples}건 검증 · 원장 기간 ${ls.first_logged_date || "—"} ~ ${ls.latest_logged_date || "—"}`;
+    els.mlBrierPill.textContent = `Brier Score: ${Number(val.brier_score).toFixed(3)} (낮을수록 정확)`;
+
+    const maxAbs = Math.max(0.1, ...(feats || []).map((f) => Math.abs(Number(f.weight) || 0)));
+    els.mlFeaturesTbody.innerHTML = (feats || []).length
+      ? feats
+          .map((f) => {
+            const w = Number(f.weight) || 0;
+            const pct = Math.min(100, (Math.abs(w) / maxAbs) * 100).toFixed(0);
+            const isPos = w >= 0;
+            return `
+              <tr>
+                <td>
+                  <div style="font-weight:700;">${escapeHtml(f.label)}</div>
+                  <div class="stock-sub mono">${escapeHtml(f.feature)}</div>
+                </td>
+                <td>
+                  <div class="ml-weight-bar-bg">
+                    <div class="${isPos ? "ml-weight-pos" : "ml-weight-neg"}" style="width:${pct}%"></div>
+                  </div>
+                </td>
+                <td class="align-right mono ${isPos ? "is-up" : "is-down"}" style="font-weight:700;">
+                  ${w >= 0 ? "+" : ""}${w.toFixed(2)}
+                </td>
+              </tr>
+            `;
+          })
+          .join("")
+      : `<tr><td colspan="3" class="empty-state">표본 누적 후 학습된 팩터 가중치가 표시됩니다.</td></tr>`;
+
+    const preds = predictions || [];
+    els.mlPredictionsPanel.innerHTML = `
+      <div class="section-block no-border" style="margin-top:0;">
+        <div class="section-kicker">
+          <span>후보별 AI 60일 상승 확률 예측</span>
+          <span class="mono">${preds.length}개 종목</span>
+        </div>
+        ${
+          preds.length
+            ? preds
+                .map(
+                  (p) => `
+                    <div class="ml-prob-box">
+                      <div>
+                        <div class="ml-prob-title">${escapeHtml(p.name)} <span class="mono" style="color:var(--muted); font-weight:500;">${escapeHtml(p.ticker)}</span></div>
+                        <div class="ml-prob-drivers">${escapeHtml((p.top_drivers || []).join(" · "))}</div>
+                      </div>
+                      <div style="text-align:right;">
+                        <div class="ml-prob-val">${Number(p.win_prob_60d_pct).toFixed(1)}%</div>
+                        <div class="flow-sub mono">${escapeHtml(p.confidence || "")}</div>
+                      </div>
+                    </div>
+                  `
+                )
+                .join("")
+            : `<div class="empty-state">현재 예측 대상 후보가 없습니다.</div>`
+        }
+      </div>
+    `;
+  }
+
   function bindEvents() {
     document.querySelectorAll(".tab-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -811,6 +980,7 @@
           radar: "종목을 클릭하면 오른쪽에서 바닥 수급 차트와 선정 근거를 확인할 수 있습니다.",
           exit: "보유 종목의 🟢 유지 / 🟡 분할 익절 / 🔴 20일선·수급·오버행 경보를 매일 장 마감 후 자동 점검합니다.",
           retro: "52주 신고가 성공군과 저가 정체 대조군의 바닥 구간 차이를 비교한 변별력 지표입니다.",
+          ml: "매일 추천 원장(picks_ledger.jsonl)을 누적·자동 채점해 L2 로지스틱 회귀 모델을 워크포워드 가드레일로 검증합니다.",
           strategy: "docs/SPEC.md에 정의된 4단계 필터 및 100점 배점 기준입니다.",
         };
         els.tabCaption.textContent = captions[target] || "";
@@ -860,14 +1030,20 @@
   async function init() {
     bindEvents();
     try {
-      const [{ data }, exitLoaded] = await Promise.all([loadSnapshot(), loadExitSnapshot()]);
+      const [{ data }, exitLoaded, mlLoaded] = await Promise.all([
+        loadSnapshot(),
+        loadExitSnapshot(),
+        loadMLSnapshot(),
+      ]);
       state.snapshot = data;
       state.exitSnapshot = exitLoaded?.data || null;
+      state.mlSnapshot = mlLoaded?.data || null;
       renderHeaderAndBanner(data);
       renderFunnel(data);
       renderCandidatesTable();
       renderRetrospective(data);
       renderExitMonitor(state.exitSnapshot);
+      renderMLPanel(state.mlSnapshot);
     } catch (err) {
       els.modeTag.textContent = "LOAD ERROR";
       els.modeMessage.textContent = err.message;
