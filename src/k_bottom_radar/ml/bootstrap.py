@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
+import logging
 import math
 import os
 from pathlib import Path
@@ -26,6 +27,11 @@ from ..pipeline import (
     _sample_market_master,
     _selected_markets,
     _build_stock_features,
+    _collect_market_index_histories,
+    _combined_market_regime,
+    _indexes_as_of,
+    market_regime_score,
+    relative_strength_20d_pct,
     _passes_candidate_cutoffs,
     passes_smart_flow_cutoff,
 )
@@ -71,6 +77,14 @@ def _feature_vector(stock: Mapping[str, Any]) -> MLFeatureVector:
         roe_pct=None,
         debt_ratio_pct=None,
         op_margin_pct=None,
+        relative_strength_20d_pct=(
+            float(stock["relative_strength_20d_pct"])
+            if stock.get("relative_strength_20d_pct") is not None else None
+        ),
+        market_regime_score=(
+            float(stock["market_regime_score"])
+            if stock.get("market_regime_score") is not None else None
+        ),
     )
 
 
@@ -175,6 +189,8 @@ def _collect_bootstrap_entries(
     if not math.isfinite(min_score) or min_score < 0:
         raise ValueError("min_score must be finite and non-negative")
     active_config = config or RadarConfig.from_env()
+    if active_config.max_candidates_per_sector < 0:
+        raise ValueError("max_candidates_per_sector must be zero or a positive integer")
     selected_markets = _selected_markets(markets)
     active_source = _resolve_source(source, krx_collector)
     cache = JsonCache(cache_dir or active_config.cache_dir)
@@ -236,6 +252,9 @@ def _collect_bootstrap_entries(
 
     primary = krx if active_source == "krx" else naver
     start_day = end_day - timedelta(days=BOOTSTRAP_HISTORY_DAYS)
+    index_histories = _collect_market_index_histories(
+        primary, start_day, end_day, logging.getLogger(__name__)
+    )
     get_industry_map = getattr(naver, "get_industry_map", None)
     try:
         industry_map = get_industry_map(end_day) if callable(get_industry_map) else {}
@@ -307,10 +326,21 @@ def _collect_bootstrap_entries(
             anchor_index = len(daily) - offset - 1
             if anchor_index < 60 or anchor_index + 60 >= len(daily):
                 continue
+            anchor_day = daily[anchor_index]["date"]
+            regime = _combined_market_regime(_indexes_as_of(index_histories, anchor_day))
             stock = _build_stock_features(
                 entry["master"], daily, entry["flows"], entry["profile"], entry["naver_row"],
                 end_index=anchor_index,
+                index_histories=index_histories,
+                regime_score=market_regime_score(regime),
             )
+            if stock is not None:
+                stock["relative_strength_20d_pct"] = relative_strength_20d_pct(
+                    daily,
+                    index_histories,
+                    str(entry["master"].get("market", "KOSPI")),
+                    end_index=anchor_index,
+                )
             if stock is not None:
                 historical.append({"entry": entry, "stock": stock, "anchor_index": anchor_index})
         _assign_sector_context(historical)
@@ -349,6 +379,23 @@ def _collect_bootstrap_entries(
                 )
             )
         picks.sort(key=lambda item: item.rule_score, reverse=True)
+        if active_config.max_candidates_per_sector > 0:
+            sector_for_ticker = {
+                str(item["stock"]["ticker"]): (
+                    str(item["stock"].get("sector") or "업종 미분류").strip()
+                    or "업종 미분류"
+                )
+                for item in historical
+            }
+            sector_counts: dict[str, int] = {}
+            capped: list[LedgerEntry] = []
+            for pick in picks:
+                sector = sector_for_ticker.get(pick.ticker, "업종 미분류")
+                if sector_counts.get(sector, 0) >= active_config.max_candidates_per_sector:
+                    continue
+                sector_counts[sector] = sector_counts.get(sector, 0) + 1
+                capped.append(pick)
+            picks = capped
         generated.extend(picks[:top_per_offset])
     return generated
 

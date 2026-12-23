@@ -208,7 +208,9 @@ def _metric_summary(
     return ml_hit_rate, rule_hit_rate, ml_avg_return, rule_avg_return, brier
 
 
-def _candidate_features(candidate: object) -> MLFeatureVector:
+def _candidate_features(
+    candidate: object, *, market_regime_score: float | None = None
+) -> MLFeatureVector:
     return MLFeatureVector(
         dist_from_52w_low_pct=candidate.dist_from_52w_low_pct,
         dist_from_52w_high_pct=candidate.dist_from_52w_high_pct,
@@ -222,6 +224,8 @@ def _candidate_features(candidate: object) -> MLFeatureVector:
         roe_pct=candidate.fundamentals.roe_pct,
         debt_ratio_pct=candidate.fundamentals.debt_ratio_pct,
         op_margin_pct=candidate.fundamentals.op_margin_pct,
+        relative_strength_20d_pct=candidate.relative_strength_20d_pct,
+        market_regime_score=market_regime_score,
     )
 
 
@@ -243,7 +247,15 @@ def _predictions(
 ) -> list[CandidatePrediction]:
     fit = _fit_from_artifact(artifact)
     candidates = snapshot.candidates
-    rows = [_feature_row(_candidate_features(candidate)) for candidate in candidates]
+    regime_score = {
+        "BULL": 1.0,
+        "NEUTRAL": 0.0,
+        "BEAR": -1.0,
+    }.get(snapshot.meta.market_regime)
+    rows = [
+        _feature_row(_candidate_features(candidate, market_regime_score=regime_score))
+        for candidate in candidates
+    ]
     probabilities = fit.predict_proba(rows)
     output: list[CandidatePrediction] = []
     for candidate, row, probability in zip(candidates, rows, probabilities):
@@ -279,7 +291,11 @@ def _load_active(path: Path) -> MLModelArtifact | None:
     if not path.exists():
         return None
     artifact = MLModelArtifact.model_validate_json(path.read_text(encoding="utf-8"))
-    return artifact if artifact.model_status == "ACTIVE" else None
+    if artifact.model_status != "ACTIVE":
+        return None
+    if artifact.feature_names != list(FEATURE_NAMES):
+        return None
+    return artifact
 
 
 def train_and_predict(

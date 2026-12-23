@@ -385,10 +385,12 @@ def test_candidate_cutoffs_exclude_low_scores_and_far_from_low_but_keep_full_sec
         ],
     }
 
-    default_snapshot = _build_snapshot(bundle, config=RadarConfig())
-    no_score_cutoff = _build_snapshot(bundle, min_score=0, config=RadarConfig())
+    no_sector_cap = RadarConfig(max_candidates_per_sector=0)
+    default_snapshot = _build_snapshot(bundle, config=no_sector_cap)
+    no_score_cutoff = _build_snapshot(bundle, min_score=0, config=no_sector_cap)
     negative_flow_allowed = _build_snapshot(
-        bundle, min_score=0, config=RadarConfig(require_positive_smart_flow=False)
+        bundle, min_score=0,
+        config=RadarConfig(require_positive_smart_flow=False, max_candidates_per_sector=0),
     )
 
     assert weak_score < 50

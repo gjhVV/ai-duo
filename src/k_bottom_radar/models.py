@@ -22,6 +22,8 @@ class SnapshotMeta(ContractModel):
     passed_stage1_count: int = Field(ge=0)
     final_candidate_count: int = Field(ge=0)
     data_sources: list[str]
+    market_regime: Literal["BULL", "NEUTRAL", "BEAR"] | None = None
+    effective_min_score: float | None = None
 
 
 class FunnelStat(ContractModel):
@@ -134,6 +136,7 @@ class CandidateStock(ContractModel):
     dist_from_52w_high_pct: float
     volume_ratio_20d: float = Field(ge=0)
     total_score: float = Field(ge=0, le=100)
+    relative_strength_20d_pct: float | None = None
     grade: Literal["S", "A", "B"]
     scores: StageScores
     stage1_checks: Stage1Checks

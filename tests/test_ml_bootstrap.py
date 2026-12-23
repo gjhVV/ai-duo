@@ -306,6 +306,40 @@ def test_naver_bootstrap_requests_full_trend_history(tmp_path: Path, monkeypatch
     assert naver.trend_pages == [10, 10]
 
 
+def test_bootstrap_applies_sector_cap_per_historical_offset(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(
+        bootstrap_module,
+        "score_candidate",
+        lambda stock, config: {"passed": True, "total_score": 70.0},
+    )
+    monkeypatch.setattr(bootstrap_module, "_passes_candidate_cutoffs", lambda *args, **kwargs: True)
+    monkeypatch.setattr(bootstrap_module, "passes_smart_flow_cutoff", lambda *args, **kwargs: True)
+    output = tmp_path / "sector-capped.jsonl"
+    count = run_ml_bootstrap(
+        output_path=output,
+        markets="KOSPI",
+        max_stocks=2,
+        offsets="70",
+        min_score=0,
+        top_per_offset=2,
+        source="krx",
+        market_date=END_DAY,
+        krx_collector=ReplayKRX(),
+        naver_collector=ReplayNaver(),
+        config=RadarConfig(
+            min_candidate_score=0,
+            max_candidate_low_distance_pct=100,
+            max_candidate_high_distance_pct=0,
+            max_candidates_per_sector=1,
+            require_positive_smart_flow=False,
+            opendart_api_key=None,
+        ),
+    )
+
+    assert count == 1
+    assert len(load_ledger(output)) == 1
+
+
 def test_naver_missing_daily_market_cap_is_backfilled_by_historical_close(
     tmp_path: Path, monkeypatch
 ) -> None:

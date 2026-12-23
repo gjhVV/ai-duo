@@ -21,6 +21,8 @@ FEATURE_NAMES = (
     "roe_pct",
     "debt_ratio_pct",
     "op_margin_pct",
+    "relative_strength_20d_pct",
+    "market_regime_score",
 )
 
 FEATURE_LABELS = {
@@ -36,6 +38,8 @@ FEATURE_LABELS = {
     "roe_pct": "ROE",
     "debt_ratio_pct": "부채비율",
     "op_margin_pct": "영업이익률",
+    "relative_strength_20d_pct": "20D 지수 대비 상대강도",
+    "market_regime_score": "시장 국면 점수",
 }
 
 
@@ -56,6 +60,8 @@ class MLFeatureVector(MLContractModel):
     roe_pct: float | None = None
     debt_ratio_pct: float | None = None
     op_margin_pct: float | None = None
+    relative_strength_20d_pct: float | None = None
+    market_regime_score: float | None = None
 
 
 class LedgerEntry(MLContractModel):

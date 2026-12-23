@@ -169,6 +169,8 @@ def test_mock_live_pipeline_builds_contract_snapshot_and_backtest() -> None:
     )
     follower_stock = next(stock for stock in bundle["stocks"] if stock["ticker"] == "000002")
     assert follower_stock["flow_20d"]["divergence_detected"] is True
+    assert follower_stock["relative_strength_20d_pct"] is not None
+    assert bundle["market_regime"] == "BULL"
     assert score_stage3(follower_stock).details["flow_price_divergence"] == 8.0
     # The CLI should re-derive this contract field even if an input bundle has
     # a stale false flag while its price and cumulative-flow series diverge.
@@ -182,6 +184,8 @@ def test_mock_live_pipeline_builds_contract_snapshot_and_backtest() -> None:
     assert snapshot.meta.data_mode == "live"
     assert snapshot.meta.data_sources == ["pykrx", "naver_stock_api"]
     assert snapshot.meta.market_date == MARKET_DATE
+    assert snapshot.meta.market_regime == "BULL"
+    assert snapshot.meta.effective_min_score == 0
     assert snapshot.meta.universe_count == 3
     assert bundle["reference_observations"]
     assert bundle["backtest_periods"]
@@ -196,6 +200,7 @@ def test_mock_live_pipeline_builds_contract_snapshot_and_backtest() -> None:
     assert follower.sector_context.leader_dist_52w_high_pct >= -5
     assert follower.sector_context.catchup_gap_pct > 0
     assert follower.flow_20d.divergence_detected is True
+    assert follower.relative_strength_20d_pct is not None
     assert len(follower.price_series) == 20
 
 
