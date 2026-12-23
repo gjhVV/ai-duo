@@ -10,7 +10,7 @@ import pytest
 from k_bottom_radar import cli
 from k_bottom_radar.config import RadarConfig
 from k_bottom_radar.ml.bootstrap import run_ml_bootstrap
-from k_bottom_radar.ml.ledger import load_ledger
+from k_bottom_radar.ml.ledger import load_ledger, upsert_ledger_entries
 from k_bottom_radar.ml.trainer import train_and_predict
 from k_bottom_radar.ml_models import FEATURE_NAMES, LedgerEntry, MLFeatureVector, MLModelArtifact
 from k_bottom_radar.models import RadarSnapshot
@@ -306,6 +306,45 @@ def test_naver_bootstrap_requests_full_trend_history(tmp_path: Path, monkeypatch
     assert naver.trend_pages == [10, 10]
 
 
+def test_ml_bootstrap_reset_replaces_existing_ledger_atomically(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(
+        bootstrap_module,
+        "score_candidate",
+        lambda stock, config: {"passed": True, "total_score": 70.0},
+    )
+    monkeypatch.setattr(bootstrap_module, "_passes_candidate_cutoffs", lambda *args, **kwargs: True)
+    monkeypatch.setattr(bootstrap_module, "passes_smart_flow_cutoff", lambda *args, **kwargs: True)
+    output = tmp_path / "history/bootstrap.jsonl"
+    old_entry = _entry(date(2024, 1, 1), "999999", positive=False, return60=-5)
+    upsert_ledger_entries(output, [old_entry])
+
+    count = run_ml_bootstrap(
+        output_path=output,
+        markets="KOSPI",
+        max_stocks=2,
+        offsets="70",
+        min_score=0,
+        top_per_offset=2,
+        source="krx",
+        market_date=END_DAY,
+        krx_collector=ReplayKRX(),
+        naver_collector=ReplayNaver(),
+        config=RadarConfig(
+            min_candidate_score=0,
+            max_candidate_low_distance_pct=100,
+            max_candidate_high_distance_pct=0,
+            require_positive_smart_flow=False,
+            opendart_api_key=None,
+        ),
+        reset=True,
+    )
+
+    rebuilt = load_ledger(output)
+    assert count == len(rebuilt) == 2
+    assert "999999" not in {entry.ticker for entry in rebuilt}
+    assert all(len(entry.features.model_dump()) == 14 for entry in rebuilt)
+
+
 def test_bootstrap_applies_sector_cap_per_historical_offset(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(
         bootstrap_module,
@@ -432,6 +471,7 @@ def test_ml_bootstrap_cli_forwards_options_without_network(tmp_path: Path, monke
             "--offsets", "70,100",
             "--min-score", "42",
             "--top-per-offset", "4",
+            "--reset",
             "--source", "naver",
             "--date", END_DAY.isoformat(),
         ]
@@ -442,4 +482,5 @@ def test_ml_bootstrap_cli_forwards_options_without_network(tmp_path: Path, monke
     assert observed["offsets"] == "70,100"
     assert observed["max_stocks"] == 25
     assert observed["top_per_offset"] == 4
+    assert observed["reset"] is True
     assert "upserted=12" in capsys.readouterr().out

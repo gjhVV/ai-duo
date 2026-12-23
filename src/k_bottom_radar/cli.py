@@ -501,6 +501,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     bootstrap_parser.add_argument("--min-score", type=float, default=45.0)
     bootstrap_parser.add_argument("--top-per-offset", type=int, default=15)
+    bootstrap_parser.add_argument(
+        "--reset", action="store_true",
+        help="replace the bootstrap ledger with newly collected records",
+    )
     bootstrap_parser.add_argument("--cache-dir", type=Path)
     bootstrap_parser.add_argument(
         "--source", choices=("auto", "naver", "krx"), default="auto"
@@ -596,6 +600,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 cache_dir=args.cache_dir,
                 source=args.source,
                 market_date=args.date,
+                reset=args.reset,
             )
             print(f"ML bootstrap ledger updated: {args.output} (upserted={count})")
         else:

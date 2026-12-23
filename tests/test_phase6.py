@@ -157,6 +157,9 @@ def test_old_twelve_feature_rows_load_and_old_champion_is_ignored(tmp_path: Path
         oos_avg_return_60d_pct=8,
         brier_score=0.2,
     )
+    old_artifact_payload = artifact.model_dump()
+    old_artifact_payload.pop("decision_threshold")
+    assert MLModelArtifact.model_validate(old_artifact_payload).decision_threshold == 0.5
     path = tmp_path / "model_active.json"
     path.write_text(artifact.model_dump_json(), encoding="utf-8")
     assert _load_active(path) is None

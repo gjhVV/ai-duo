@@ -25,6 +25,10 @@ from ..models import RadarSnapshot
 from .ledger import compute_ledger_stats
 
 
+L2_REG_GRID = (0.5, 1.0, 3.0, 10.0, 30.0)
+DEFAULT_L2_REG = 1.0
+
+
 @dataclass(frozen=True)
 class LogisticFit:
     medians: np.ndarray
@@ -73,7 +77,7 @@ def fit_logistic_regression(
     max_iter: int = 1600,
 ) -> LogisticFit:
     """Fit a deterministic full-batch logistic model with train-only scaling."""
-    if l2_reg <= 0 or max_iter < 1:
+    if not math.isfinite(l2_reg) or l2_reg <= 0 or max_iter < 1:
         raise ValueError("l2_reg and max_iter must be positive")
     matrix = _to_matrix(values)
     target = np.asarray(labels, dtype=float)
@@ -112,7 +116,7 @@ def fit_logistic_regression(
         logits = np.clip(standardized @ model_weights + intercept, -35.0, 35.0)
         probabilities = 1.0 / (1.0 + np.exp(-logits))
         residual = (probabilities - target) * normalized_sample_weights
-        grad_weights = standardized.T @ residual + l2_reg * model_weights
+        grad_weights = standardized.T @ residual + (l2_reg / len(target)) * model_weights
         grad_intercept = float(residual.sum())
         model_weights -= learning_rate * grad_weights
         intercept -= learning_rate * grad_intercept
@@ -149,6 +153,50 @@ def _label(entry: LedgerEntry) -> int:
     )
 
 
+def _binary_log_loss(labels: Sequence[int], probabilities: np.ndarray) -> float:
+    target = np.asarray(labels, dtype=float)
+    clipped = np.clip(np.asarray(probabilities, dtype=float), 1e-12, 1.0 - 1e-12)
+    return float(-np.mean(target * np.log(clipped) + (1.0 - target) * np.log(1.0 - clipped)))
+
+
+def select_best_l2_reg(
+    train_rows: Sequence[LedgerEntry],
+    *,
+    candidates: Sequence[float] = L2_REG_GRID,
+    default: float = DEFAULT_L2_REG,
+) -> float:
+    """Choose L2 from a chronological validation split inside training rows only."""
+    inner_train, validation = split_walk_forward(train_rows, train_fraction=0.75)
+    validation_labels = [_label(entry) for entry in validation]
+    if (
+        not inner_train
+        or not validation
+        or len(set(validation_labels)) < 2
+        or len({_label(entry) for entry in inner_train}) < 2
+    ):
+        return default
+
+    train_values = [_feature_row(entry.features) for entry in inner_train]
+    train_labels = [_label(entry) for entry in inner_train]
+    validation_values = [_feature_row(entry.features) for entry in validation]
+    results: list[tuple[float, float, int, float]] = []
+    for grid_index, candidate in enumerate(candidates):
+        fit = fit_logistic_regression(train_values, train_labels, l2_reg=float(candidate))
+        probabilities = fit.predict_proba(validation_values)
+        brier = float(np.mean((probabilities - np.asarray(validation_labels, dtype=float)) ** 2))
+        log_loss = _binary_log_loss(validation_labels, probabilities)
+        results.append((brier, log_loss, grid_index, float(candidate)))
+    return min(results)[3] if results else default
+
+
+def _decision_threshold(probabilities: Sequence[float] | np.ndarray) -> float:
+    """Calibrate a selection cutoff from training probabilities only."""
+    values = np.asarray(probabilities, dtype=float)
+    if values.size == 0 or not np.isfinite(values).all():
+        return 0.5
+    return min(0.60, max(0.35, float(np.median(values))))
+
+
 def _make_artifact(
     fit: LogisticFit,
     *,
@@ -159,6 +207,7 @@ def _make_artifact(
     hit_rate: float,
     avg_return: float,
     brier: float,
+    decision_threshold: float,
 ) -> MLModelArtifact:
     return MLModelArtifact(
         model_version="ml-logreg-v1",
@@ -176,6 +225,7 @@ def _make_artifact(
         oos_hit_rate_60d_pct=hit_rate,
         oos_avg_return_60d_pct=avg_return,
         brier_score=brier,
+        decision_threshold=decision_threshold,
     )
 
 
@@ -191,11 +241,14 @@ def _fit_from_artifact(artifact: MLModelArtifact) -> LogisticFit:
 
 
 def _metric_summary(
-    entries: Sequence[LedgerEntry], probabilities: np.ndarray
+    entries: Sequence[LedgerEntry],
+    probabilities: np.ndarray,
+    *,
+    threshold: float = 0.5,
 ) -> tuple[float, float, float, float, float]:
     labels = np.asarray([_label(entry) for entry in entries], dtype=float)
     returns = np.asarray([float(entry.return_60d_pct or 0.0) for entry in entries], dtype=float)
-    selected = probabilities >= 0.5
+    selected = probabilities >= threshold
     if selected.any():
         ml_hit_rate = float(labels[selected].mean() * 100)
         ml_avg_return = float(returns[selected].mean())
@@ -308,7 +361,7 @@ def train_and_predict(
     min_oos_samples: int = 10,
     min_live_only_samples: int = 60,
     min_oos_selected: int = 3,
-    l2_reg: float = 1.0,
+    l2_reg: float | None = None,
 ) -> MLSnapshot:
     """Train a challenger, evaluate its chronological holdout, and promote safely."""
     active_path = Path(model_path)
@@ -356,23 +409,36 @@ def train_and_predict(
             predictions=_predictions(current_snapshot, champion) if champion else [],
         )
 
+    selected_l2_reg = (
+        float(l2_reg) if l2_reg is not None else select_best_l2_reg(train_rows)
+    )
     fit = fit_logistic_regression(
         [_feature_row(entry.features) for entry in train_rows],
         [_label(entry) for entry in train_rows],
         [2.0 if (entry.market_date, entry.ticker) in actual_keys else 1.0 for entry in train_rows],
-        l2_reg=l2_reg,
+        l2_reg=selected_l2_reg,
     )
+    train_probabilities = fit.predict_proba(
+        [_feature_row(entry.features) for entry in train_rows]
+    )
+    decision_threshold = _decision_threshold(train_probabilities)
     oos_values = [_feature_row(entry.features) for entry in oos_rows]
     challenger_probabilities = fit.predict_proba(oos_values)
-    ml_hit, rule_hit, ml_return, rule_return, brier = _metric_summary(oos_rows, challenger_probabilities)
+    ml_hit, rule_hit, ml_return, rule_return, brier = _metric_summary(
+        oos_rows, challenger_probabilities, threshold=decision_threshold
+    )
     meets_rule = ml_hit >= rule_hit and ml_return >= rule_return
-    ml_selected_count = int(np.count_nonzero(challenger_probabilities >= 0.5))
+    ml_selected_count = int(np.count_nonzero(challenger_probabilities >= decision_threshold))
 
     champion_metrics_ok = True
     champion_return = champion_brier = 0.0
     if champion:
         champ_probabilities = _fit_from_artifact(champion).predict_proba(oos_values)
-        _, _, champion_return, _, champion_brier = _metric_summary(oos_rows, champ_probabilities)
+        _, _, champion_return, _, champion_brier = _metric_summary(
+            oos_rows,
+            champ_probabilities,
+            threshold=champion.decision_threshold,
+        )
         champion_metrics_ok = ml_return >= champion_return and brier <= champion_brier
 
     validation = MLValidationSummary(
@@ -418,7 +484,7 @@ def train_and_predict(
             [_feature_row(entry.features) for entry in resolved],
             [_label(entry) for entry in resolved],
             [2.0 if (entry.market_date, entry.ticker) in actual_keys else 1.0 for entry in resolved],
-            l2_reg=l2_reg,
+            l2_reg=selected_l2_reg,
         )
         final_artifact = _make_artifact(
             final_fit,
@@ -429,6 +495,7 @@ def train_and_predict(
             hit_rate=ml_hit,
             avg_return=ml_return,
             brier=brier,
+            decision_threshold=decision_threshold,
         )
         if promoted:
             temporary = active_path.with_name(f".{active_path.name}.tmp")

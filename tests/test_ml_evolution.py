@@ -5,7 +5,9 @@ from __future__ import annotations
 from datetime import date, timedelta
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 from pydantic import ValidationError
 
@@ -17,7 +19,15 @@ from k_bottom_radar.ml.ledger import (
     load_ledger,
     upsert_ledger_entries,
 )
-from k_bottom_radar.ml.trainer import fit_logistic_regression, split_walk_forward, train_and_predict
+from k_bottom_radar.ml.trainer import (
+    _decision_threshold,
+    _metric_summary,
+    fit_logistic_regression,
+    select_best_l2_reg,
+    split_walk_forward,
+    train_and_predict,
+)
+import k_bottom_radar.ml.trainer as trainer_module
 from k_bottom_radar.ml_models import (
     FEATURE_NAMES,
     LedgerEntry,
@@ -217,6 +227,102 @@ def test_walk_forward_split_keeps_dates_in_one_fold_and_fit_uses_train_stats() -
     assert fit.means.tolist() == pytest.approx([3.0, 15.0])
     assert fit.scales[1] > 0
     assert fit.transform([[None, None]])[0].tolist() == pytest.approx([0.0, 0.0])
+    assert max(abs(value) for value in fit.weights) > 0.1
+
+
+def test_select_best_l2_reg_uses_only_inner_train_split_and_brier_then_logloss(monkeypatch) -> None:
+    entries = [
+        _entry(
+            date(2026, 1, 1) + timedelta(days=index),
+            f"{index:06d}",
+            outcome=index % 2 == 1,
+            return_60=12 if index % 2 else -5,
+            signal=float(index % 2),
+        )
+        for index in range(32)
+    ]
+    entries = [
+        entry.model_copy(update={
+            "features": entry.features.model_copy(update={"twin_buy_days": float(index)})
+        })
+        for index, entry in enumerate(entries)
+    ]
+    observed: list[tuple[int, float]] = []
+
+    def fake_fit(values, labels, *, l2_reg, **kwargs):
+        observed.append((len(values), l2_reg))
+
+        def predict(rows):
+            probabilities = []
+            for row in rows:
+                label = int(row[0])
+                if l2_reg == 1.0:
+                    error = 0.25
+                elif l2_reg == 3.0:
+                    error = 0.125 if int(row[4]) % 8 < 5 else 0.375
+                else:
+                    error = 0.5
+                probabilities.append(1.0 - error if label else error)
+            return np.asarray(probabilities)
+
+        return SimpleNamespace(predict_proba=predict)
+
+    monkeypatch.setattr("k_bottom_radar.ml.trainer.fit_logistic_regression", fake_fit)
+    selected = select_best_l2_reg(entries)
+
+    inner_train, validation = split_walk_forward(entries, train_fraction=0.75)
+    assert selected == 3.0
+    assert len(observed) == 5
+    assert {size for size, _ in observed} == {len(inner_train)}
+    assert all(size < len(entries) for size, _ in observed)
+    assert len(validation) > 0
+
+
+def test_l2_cv_falls_back_for_single_class_validation_and_explicit_threshold_metrics() -> None:
+    single_class = [_entry(date(2026, 1, 1) + timedelta(days=i), f"{i:06d}") for i in range(30)]
+    assert select_best_l2_reg(single_class) == 1.0
+    assert _decision_threshold([0.1, 0.2, 0.3]) == 0.35
+    assert _decision_threshold([0.4, 0.55, 0.8]) == 0.55
+    assert _decision_threshold([0.8, 0.9, 1.0]) == 0.60
+
+    entries = [
+        _entry(date(2026, 1, 1), "000001", outcome=False, return_60=-4),
+        _entry(date(2026, 1, 2), "000002", outcome=True, return_60=12),
+    ]
+    metrics = _metric_summary(entries, np.asarray([0.4, 0.6]), threshold=0.55)
+    assert metrics[0] == 100.0
+    assert metrics[2] == 12.0
+
+
+def test_train_and_champion_metrics_use_their_own_decision_thresholds(
+    tmp_path: Path, monkeypatch
+) -> None:
+    radar = RadarSnapshot.model_validate_json(RADAR_SAMPLE.read_text(encoding="utf-8"))
+    entries = [
+        _entry(date(2026, 1, 1) + timedelta(days=index), f"{index:06d}", outcome=True)
+        for index in range(45)
+    ]
+    model_path = tmp_path / "model_active.json"
+    _champion(model_path, intercept=2.0)
+    payload = json.loads(model_path.read_text(encoding="utf-8"))
+    payload["decision_threshold"] = 0.73
+    model_path.write_text(json.dumps(payload), encoding="utf-8")
+    original_metric_summary = trainer_module._metric_summary
+    seen_thresholds: list[float] = []
+
+    def record_metric_threshold(rows, probabilities, *, threshold=0.5):
+        seen_thresholds.append(threshold)
+        return original_metric_summary(rows, probabilities, threshold=threshold)
+
+    monkeypatch.setattr(trainer_module, "_decision_threshold", lambda probabilities: 0.42)
+    monkeypatch.setattr(trainer_module, "_metric_summary", record_metric_threshold)
+    result = train_and_predict(entries, radar, model_path=model_path, l2_reg=3.0)
+
+    assert seen_thresholds[0] == 0.42
+    assert 0.73 in seen_thresholds
+    saved = MLModelArtifact.model_validate_json(model_path.read_text(encoding="utf-8"))
+    assert saved.decision_threshold == 0.42
+    assert saved.l2_reg == 3.0
 
 
 def test_insufficient_training_data_stays_shadow_without_model_file(tmp_path: Path) -> None:
