@@ -16,7 +16,7 @@ from .analysis.backtest import run_backtest
 from .analysis.retrospective import analyze_retrospective, classify_reference_groups
 from .config import RadarConfig
 from .models import CandidateStock, RadarSnapshot
-from .pipeline import build_live_bundle
+from .pipeline import _passes_candidate_cutoffs, build_live_bundle
 from .screener import grade_for_score, score_candidate
 from .screener.stage3_flow import flow_price_divergence_detected
 
@@ -83,17 +83,8 @@ def _build_snapshot(
             stage2_count += 1
         if scores["stage2_price"] > 0 and scores["stage3_flow"] > 0:
             stage3_count += 1
-        try:
-            low_distance = float(stock.get("dist_from_52w_low_pct"))
-            high_distance = float(stock.get("dist_from_52w_high_pct"))
-        except (TypeError, ValueError):
-            continue
-        if (
-            (effective_min_score > 0 and total < effective_min_score)
-            or not math.isfinite(low_distance)
-            or not 0 <= low_distance <= active_config.max_candidate_low_distance_pct
-            or not math.isfinite(high_distance)
-            or high_distance > active_config.max_candidate_high_distance_pct
+        if not _passes_candidate_cutoffs(
+            stock, total, active_config, min_score=effective_min_score
         ):
             continue
         candidate = {key: value for key, value in stock.items() if key in fields}
@@ -173,6 +164,8 @@ def run_command(
     market_date: date | None = None,
     markets: str = "KOSPI,KOSDAQ",
     max_stocks: int | None = None,
+    workers: int = 4,
+    full_history: bool = False,
     cache_dir: Path | None = None,
     source: str = "auto",
     min_score: float | None = None,
@@ -186,6 +179,8 @@ def run_command(
     """
     if min_score is not None and (not math.isfinite(min_score) or min_score < 0):
         raise ValueError("min_score must be a finite number greater than or equal to zero")
+    if workers < 1:
+        raise ValueError("workers must be positive")
     if live:
         if input_path is not None:
             raise ValueError("--input cannot be combined with --live")
@@ -193,6 +188,9 @@ def run_command(
             market_date=market_date,
             markets=markets,
             max_stocks=max_stocks,
+            workers=workers,
+            full_history=full_history,
+            min_score=min_score,
             cache_dir=str(cache_dir) if cache_dir is not None else None,
             source=source,
             disable_dart=disable_dart,
@@ -238,6 +236,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run_parser.add_argument("--max-stocks", type=int, help="limit the live universe for quick runs")
     run_parser.add_argument(
+        "--workers", type=int, default=4, help="parallel stock collection workers (default: 4; use 1 for sequential)"
+    )
+    run_parser.add_argument(
+        "--full-history", action="store_true", help="fetch full investor trend history for every selected stock"
+    )
+    run_parser.add_argument(
         "--min-score",
         type=float,
         default=RadarConfig.from_env().min_candidate_score,
@@ -262,6 +266,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "run":
             if args.max_stocks is not None and args.max_stocks < 1:
                 raise ValueError("--max-stocks must be positive")
+            if args.workers < 1:
+                raise ValueError("--workers must be positive")
             snapshot = run_command(
                 args.input,
                 args.output,
@@ -269,6 +275,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 market_date=args.date,
                 markets=args.markets,
                 max_stocks=args.max_stocks,
+                workers=args.workers,
+                full_history=args.full_history,
                 cache_dir=args.cache_dir,
                 source=args.source,
                 min_score=args.min_score,

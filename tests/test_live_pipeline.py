@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 import logging
+import threading
+import time
 
 from k_bottom_radar import cli
 from k_bottom_radar.models import RadarSnapshot
@@ -9,6 +11,7 @@ from k_bottom_radar.pipeline import (
     WON_PER_EOK,
     _build_stock_features,
     _assign_sector_context,
+    _make_backtest_periods,
     _daily_rows,
     build_live_bundle,
 )
@@ -95,6 +98,9 @@ class MockNaverCollector:
         self.market_master_calls: list[dict[str, object]] = []
         self.fail_profile_ticker: str | None = "000003"
         self.data_collector = MockKRXCollector()
+        self.daily_calls: list[str] = []
+        self.profile_calls: list[str] = []
+        self.flow_calls: list[tuple[str, int]] = []
 
     def get_market_stocks(self, market: str, *, cache_date: date, max_pages: int = 1000) -> list[dict]:
         return [
@@ -114,15 +120,20 @@ class MockNaverCollector:
         ]
 
     def get_daily_market_data(self, ticker: str, start_date: date, end_date: date) -> list[dict]:
+        self.daily_calls.append(ticker)
         return self.data_collector.get_daily_market_data(ticker, start_date, end_date)
 
-    def get_investor_trading_value(self, ticker: str, start_date: date, end_date: date) -> list[dict]:
+    def get_investor_trading_value(
+        self, ticker: str, start_date: date, end_date: date, *, max_pages: int = 1
+    ) -> list[dict]:
+        self.flow_calls.append((ticker, max_pages))
         return self.data_collector.get_investor_trading_value(ticker, start_date, end_date)
 
     def get_index_daily_market_data(self, market: str, start_date: date, end_date: date) -> list[dict]:
         return self.data_collector.get_index_daily_market_data(market, start_date, end_date)
 
     def get_stock_profile(self, ticker: str, *, cache_date: date) -> dict:
+        self.profile_calls.append(ticker)
         if ticker == self.fail_profile_ticker:
             raise RuntimeError("mock profile parse failure")
         spec = self.data_collector.specs[ticker]
@@ -147,7 +158,12 @@ def test_mock_live_pipeline_builds_contract_snapshot_and_backtest() -> None:
         market_date=MARKET_DATE,
         markets="KOSPI,KOSDAQ",
         source="krx",
-        config=RadarConfig(opendart_api_key=None),
+        config=RadarConfig(
+            opendart_api_key=None,
+            min_candidate_score=0,
+            max_candidate_low_distance_pct=100,
+            max_candidate_high_distance_pct=0,
+        ),
     )
     follower_stock = next(stock for stock in bundle["stocks"] if stock["ticker"] == "000002")
     assert follower_stock["flow_20d"]["divergence_detected"] is True
@@ -196,7 +212,7 @@ def test_live_cli_passes_options_and_writes_valid_snapshot(tmp_path, monkeypatch
         [
             "run", "--live", "--date", MARKET_DATE.isoformat(), "--markets", "KOSPI,KOSDAQ",
             "--max-stocks", "3", "--cache-dir", str(tmp_path / "cache"), "--disable-dart",
-            "--source", "naver",
+            "--source", "naver", "--workers", "2", "--full-history",
             "--min-score", "0",
             "--output", str(output),
         ]
@@ -206,6 +222,9 @@ def test_live_cli_passes_options_and_writes_valid_snapshot(tmp_path, monkeypatch
     assert observed["market_date"] == MARKET_DATE
     assert observed["markets"] == "KOSPI,KOSDAQ"
     assert observed["max_stocks"] == 3
+    assert observed["workers"] == 2
+    assert observed["full_history"] is True
+    assert observed["min_score"] == 0
     assert observed["cache_dir"] == str(tmp_path / "cache")
     assert observed["source"] == "naver"
     assert observed["disable_dart"] is True
@@ -370,9 +389,252 @@ def test_pipeline_skips_dart_for_preferred_stock_and_reports_stage1_exclusions(t
         config=RadarConfig(cache_dir=tmp_path / "cache", opendart_api_key=None),
     )
 
-    assert "005935" in {stock["ticker"] for stock in bundle["stocks"]}
+    assert "005935" not in {stock["ticker"] for stock in bundle["stocks"]}
+    assert "005935" not in naver.daily_calls
+    assert "005935" not in naver.profile_calls
+    assert "005935" not in {ticker for ticker, _ in naver.flow_calls}
     assert "005935" not in {call["ticker"] for call in dart.calls}
     assert bundle["collection_stats"]["exclusions"]["common_stock"] == 1
+
+
+def test_two_pass_collection_skips_enrichment_for_small_and_low_liquidity_stocks() -> None:
+    class TwoPassNaver:
+        def __init__(self) -> None:
+            self.rows = [
+                ("000001", "양호전자", 1_000, "good"),
+                ("005935", "샘플전자우", 1_000, "good"),
+                ("000002", "초소형기업", 100, "good"),
+                ("000003", "저유동기업", 1_000, "low_value"),
+                ("000004", "무거래기업", 1_000, "zero_volume"),
+            ]
+            self.daily_calls: list[str] = []
+            self.flow_calls: list[str] = []
+            self.profile_calls: list[str] = []
+
+        def get_market_master(self, market_date, markets, *, max_pages=1000):
+            return [
+                {"ticker": ticker, "name": name, "market": "KOSPI", "market_cap": cap * WON_PER_EOK}
+                for ticker, name, cap, _ in self.rows
+            ]
+
+        def get_daily_market_data(self, ticker, start_date, end_date):
+            self.daily_calls.append(ticker)
+            kind = next(kind for code, _, _, kind in self.rows if code == ticker)
+            values = []
+            for index in range(30):
+                day = end_date - timedelta(days=29 - index)
+                volume = 0 if kind == "zero_volume" and index == 29 else 1_000
+                value = WON_PER_EOK if kind == "low_value" else 10 * WON_PER_EOK
+                values.append({
+                    "date": day.isoformat(), "open": 100, "high": 101, "low": 99,
+                    "close": 100 + index, "volume": volume, "trading_value": value,
+                    "market_cap": 1_000 * WON_PER_EOK,
+                })
+            return values
+
+        def get_investor_trading_value(self, ticker, start_date, end_date, *, max_pages=1):
+            self.flow_calls.append(ticker)
+            return []
+
+        def get_stock_profile(self, ticker, *, cache_date):
+            self.profile_calls.append(ticker)
+            return {
+                "ticker": ticker, "sector": "전자", "is_common_stock": True,
+                "debt_ratio_pct": 100, "week52_low": 80, "week52_high": 150,
+            }
+
+        def get_index_daily_market_data(self, market, start_date, end_date):
+            return []
+
+    class RecordingDart:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def get_company_events(self, ticker, **kwargs):
+            self.calls.append(ticker)
+            return {"available": True, "overhang_safe": True, "shareholder_event": False}
+
+    naver = TwoPassNaver()
+    dart = RecordingDart()
+    bundle = build_live_bundle(
+        naver_collector=naver,
+        dart_collector=dart,
+        market_date=MARKET_DATE,
+        markets="KOSPI",
+        source="naver",
+        workers=4,
+        config=RadarConfig(min_market_cap_eok=500, min_avg_value_20d_eok=5),
+    )
+
+    assert set(naver.daily_calls) == {"000001", "000003", "000004"}
+    assert naver.flow_calls == ["000001"]
+    assert naver.profile_calls == ["000001"]
+    assert dart.calls == ["000001"]
+    assert bundle["universe_count"] == 5
+    assert bundle["collection_stats"]["exclusions"]["common_stock"] == 1
+    assert bundle["collection_stats"]["exclusions"]["market_cap_ok"] == 1
+    assert bundle["collection_stats"]["exclusions"]["liquidity_ok"] == 1
+    assert bundle["collection_stats"]["exclusions"]["normal_listing"] == 1
+
+
+def test_industry_code_uses_shared_name_map_then_code_fallback() -> None:
+    class CodeNaverCollector(MockNaverCollector):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_profile_ticker = None
+            self.industry_map_calls = 0
+
+        def get_industry_map(self, cache_date: date) -> dict[str, str]:
+            self.industry_map_calls += 1
+            return {"001": "생명과학"}
+
+        def get_stock_profile(self, ticker: str, *, cache_date: date) -> dict:
+            profile = super().get_stock_profile(ticker, cache_date=cache_date)
+            profile.update({"sector": None, "industry_code": "001" if ticker == "000001" else "999"})
+            return profile
+
+    naver = CodeNaverCollector()
+    bundle = build_live_bundle(
+        naver_collector=naver,
+        market_date=MARKET_DATE,
+        markets="KOSPI",
+        max_stocks=2,
+        source="naver",
+        config=RadarConfig(opendart_api_key=None),
+    )
+
+    sectors = {stock["ticker"]: stock["sector"] for stock in bundle["stocks"]}
+    assert naver.industry_map_calls == 1
+    assert sectors == {"000001": "생명과학", "000002": "업종#999"}
+
+
+def test_naver_trend_is_one_page_by_default_and_expands_only_reference_samples() -> None:
+    krx = MockKRXCollector()
+    krx.specs["000004"] = {
+        "name": "중간반등전자", "market": "KOSDAQ", "low": 100,
+        "price": 180, "high": 200, "cap": 900,
+    }
+    naver = MockNaverCollector()
+    naver.fail_profile_ticker = None
+    naver.data_collector = krx
+
+    bundle = build_live_bundle(
+        naver_collector=naver,
+        market_date=MARKET_DATE,
+        markets="KOSPI,KOSDAQ",
+        max_stocks=4,
+        source="naver",
+        config=RadarConfig(opendart_api_key=None),
+    )
+
+    initial_calls = [call for call in naver.flow_calls if call[1] == 1]
+    expanded_calls = [call for call in naver.flow_calls if call[1] > 1]
+    assert len(initial_calls) == 4
+    assert {ticker for ticker, _ in expanded_calls} == {"000001", "000002", "000003"}
+    assert ("000004", 10) not in expanded_calls
+    assert bundle["reference_groups"]["winners"] == 1
+
+    full_naver = MockNaverCollector()
+    full_naver.fail_profile_ticker = None
+    full_naver.data_collector = krx
+    build_live_bundle(
+        naver_collector=full_naver,
+        market_date=MARKET_DATE,
+        markets="KOSPI,KOSDAQ",
+        max_stocks=4,
+        source="naver",
+        full_history=True,
+        config=RadarConfig(opendart_api_key=None),
+    )
+    assert len(full_naver.flow_calls) == 4
+    assert set(full_naver.flow_calls) == {
+        (ticker, 10) for ticker in ("000001", "000002", "000003", "000004")
+    }
+
+
+def test_parallel_collection_matches_sequential_order_and_content() -> None:
+    class SlowNaverCollector(MockNaverCollector):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_profile_ticker = None
+            self.lock = threading.Lock()
+            self.active = 0
+            self.max_active = 0
+
+        def get_daily_market_data(self, ticker: str, start_date: date, end_date: date) -> list[dict]:
+            with self.lock:
+                self.active += 1
+                self.max_active = max(self.max_active, self.active)
+            try:
+                time.sleep(0.02)
+                return super().get_daily_market_data(ticker, start_date, end_date)
+            finally:
+                with self.lock:
+                    self.active -= 1
+
+    sequential_naver = SlowNaverCollector()
+    parallel_naver = SlowNaverCollector()
+    sequential = build_live_bundle(
+        naver_collector=sequential_naver,
+        market_date=MARKET_DATE,
+        markets="KOSPI,KOSDAQ",
+        source="naver",
+        workers=1,
+        config=RadarConfig(opendart_api_key=None),
+    )
+    parallel = build_live_bundle(
+        naver_collector=parallel_naver,
+        market_date=MARKET_DATE,
+        markets="KOSPI,KOSDAQ",
+        source="naver",
+        workers=4,
+        config=RadarConfig(opendart_api_key=None),
+    )
+
+    assert sequential == parallel
+    assert sequential_naver.max_active == 1
+    assert parallel_naver.max_active > 1
+
+
+def test_backtest_periods_apply_final_candidate_cutoffs(monkeypatch) -> None:
+    from k_bottom_radar import pipeline as pipeline_module
+
+    distances = {
+        "000001": (20.0, -20.0, 60.0),
+        "000002": (36.0, -20.0, 60.0),
+        "000003": (20.0, -14.0, 60.0),
+        "000004": (20.0, -20.0, 49.0),
+    }
+
+    def fake_features(master, daily, flow_by_day, profile, naver_row, *, end_index=None):
+        low_distance, high_distance, _ = distances[master["ticker"]]
+        return {
+            "ticker": master["ticker"], "name": master["ticker"], "sector": "전자",
+            "market_cap_eok": 1_000, "dist_from_52w_low_pct": low_distance,
+            "dist_from_52w_high_pct": high_distance,
+        }
+
+    def fake_score(stock, config):
+        return {"passed": True, "total_score": distances[stock["ticker"]][2]}
+
+    monkeypatch.setattr(pipeline_module, "_build_stock_features", fake_features)
+    monkeypatch.setattr(pipeline_module, "score_candidate", fake_score)
+    days = _trading_days(MARKET_DATE, 350)
+    entries = []
+    for ticker in distances:
+        entries.append({
+            "master": {"ticker": ticker, "name": ticker, "market": "KOSPI"},
+            "daily": [
+                {"date": day, "close": 100, "high": 101, "low": 99}
+                for day in days
+            ],
+            "flows": {}, "profile": {}, "naver_row": {},
+        })
+
+    periods = _make_backtest_periods(entries, {}, config=RadarConfig())
+
+    assert len(periods) == 3
+    assert all([pick["ticker"] for pick in period["picks"]] == ["000001"] for period in periods)
 
 
 def test_historical_cutoff_uses_cutoff_daily_change_not_current_naver_quote() -> None:

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 from io import BytesIO
 import logging
 from pathlib import Path
+import time
 from typing import Any
 from zipfile import ZipFile
 
@@ -81,9 +83,26 @@ def test_corp_code_zip_maps_and_date_cache_reuses_download(tmp_path: Path) -> No
     }
     # A new collector reads the date-specific mapping and ZIP from disk.
     second = DartCollector("test-api-key", client=client, cache=cache)
-    assert second.get_corp_code("1234", AS_OF) == "00401731"
+    assert second.get_corp_code("1234", AS_OF + timedelta(days=1)) == "00401731"
     assert len(session.calls) == 1
     assert session.calls[0][0].endswith("/corpCode.xml")
+
+
+def test_concurrent_corp_code_lookups_share_one_weekly_zip_download(tmp_path: Path) -> None:
+    class SlowClient(FakeDartClient):
+        def get_bytes(self, url: str, **kwargs: Any) -> bytes:
+            self.byte_calls += 1
+            time.sleep(0.02)
+            return _corp_zip()
+
+    client = SlowClient({})
+    collector = DartCollector("test-api-key", client=client, cache=JsonCache(tmp_path / "cache"))
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda _: collector.get_corp_code("5930", AS_OF), range(8)))
+
+    assert results == ["00126380"] * 8
+    assert client.byte_calls == 1
 
 
 def test_dart_list_classifies_overhang_and_recent_catalyst(tmp_path: Path) -> None:

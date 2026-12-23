@@ -8,11 +8,17 @@ import hashlib
 import json
 import threading
 import time
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
 import requests
+
+
+def iso_week_cache_date(cache_date: date | None = None) -> date:
+    """Return the Monday date used as a stable cache bucket for an ISO week."""
+    day = cache_date or date.today()
+    return day - timedelta(days=day.weekday())
 
 
 class JsonCache:

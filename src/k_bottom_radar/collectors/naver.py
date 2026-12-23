@@ -8,7 +8,7 @@ from typing import Any, Iterable, Mapping, Sequence
 
 import requests
 
-from .cache import JsonCache, RateLimitedJsonClient
+from .cache import JsonCache, RateLimitedJsonClient, iso_week_cache_date
 
 
 DEFAULT_BASE_URL = "https://m.stock.naver.com/api"
@@ -370,6 +370,48 @@ def _sector_name(payload: Any) -> Any | None:
     return None
 
 
+def _industry_code(payload: Any) -> str | None:
+    for mapping in _walk(payload):
+        for alias in ("industryCode", "wicsIndustryCode", "upjongCode", "industryCd"):
+            value = _direct_value(mapping, (alias,))
+            if isinstance(value, Mapping):
+                value = _find(value, ("code", "id", "value", "industryCode"))
+            if value is not None and str(value).strip():
+                return str(value).strip()
+    return None
+
+
+def _industry_map(payload: Any) -> dict[str, str]:
+    code_aliases = ("industryCode", "wicsIndustryCode", "upjongCode", "industryCd", "itemCode", "code")
+    name_aliases = (
+        "industryName", "wicsIndustryName", "upjongName", "sectorName", "codeName",
+        "industry", "itemName", "name",
+    )
+    result: dict[str, str] = {}
+    for row in _walk(payload):
+        code = next(
+            (value for alias in code_aliases if (value := _direct_value(row, (alias,))) is not None),
+            None,
+        )
+        name = next(
+            (value for alias in name_aliases if (value := _direct_value(row, (alias,))) is not None),
+            None,
+        )
+        if isinstance(code, Mapping):
+            code_info = code
+            code = _find(code, ("code", "id", "value", "industryCode"))
+            if name is None:
+                name = _find(code_info, name_aliases)
+        if isinstance(name, Mapping):
+            name = _find(name, ("name", "text", "value", "displayName"))
+        if code is None or name is None:
+            continue
+        code_text, name_text = str(code).strip(), str(name).strip()
+        if code_text and name_text:
+            result[code_text] = name_text
+    return result
+
+
 def _stock_rows(payload: Any) -> list[Mapping[str, Any]]:
     if isinstance(payload, list):
         return [item for item in payload if isinstance(item, Mapping)]
@@ -404,7 +446,7 @@ class NaverCollector:
                     "Referer": "https://m.stock.naver.com/",
                 }
             )
-            self.client = RateLimitedJsonClient(cache=self.cache, session=session)
+            self.client = RateLimitedJsonClient(cache=self.cache, session=session, min_interval=0.15)
         else:
             self.client = client
 
@@ -496,6 +538,23 @@ class NaverCollector:
                 )
         return rows
 
+    def get_industry_map(self, cache_date: date | None = None) -> dict[str, str]:
+        """Load the Naver industry code/name table once per ISO week."""
+        weekly_date = iso_week_cache_date(cache_date)
+        for endpoint in ("stocks/upjong", "stocks/industry"):
+            try:
+                payload = self.client.get_json(
+                    f"{self.base_url}/{endpoint}",
+                    namespace="naver-upjong",
+                    cache_date=weekly_date,
+                )
+            except Exception:
+                continue
+            mapped = _industry_map(payload)
+            if mapped:
+                return mapped
+        return {}
+
     def get_daily_market_data(
         self,
         ticker: str,
@@ -552,13 +611,6 @@ class NaverCollector:
                 }
             )
         rows.sort(key=lambda row: row["date"])
-        if rows and any(row["market_cap"] is None for row in rows):
-            profile = self.get_stock_profile(code, cache_date=end_day)
-            profile_cap = profile.get("market_cap")
-            if profile_cap is not None:
-                for row in rows:
-                    if row["market_cap"] is None:
-                        row["market_cap"] = profile_cap
         return rows
 
     def get_investor_trading_value(
@@ -568,7 +620,7 @@ class NaverCollector:
         end_date: date | datetime | str,
         *,
         page_size: int = 60,
-        max_pages: int = 10,
+        max_pages: int = 1,
     ) -> list[dict[str, Any]]:
         """Fetch Naver investor trend and estimate net-buy value in won.
 
@@ -672,7 +724,7 @@ class NaverCollector:
             finance_payload = self.client.get_json(
                 f"{self.base_url}/stock/{code}/finance/annual",
                 namespace="naver-finance-annual",
-                cache_date=cache_date,
+                cache_date=iso_week_cache_date(cache_date),
             )
         except Exception:
             # The finance endpoint is an enrichment source; retain the
@@ -685,20 +737,11 @@ class NaverCollector:
             _find(payload, ("operatingProfitMargin", "opMargin", "영업이익률"))
         )
         sector = _sector_name(payload)
-        if not sector:
-            try:
-                basic_payload = self.client.get_json(
-                    f"{self.base_url}/stock/{code}/basic",
-                    namespace="naver-basic",
-                    cache_date=cache_date,
-                )
-            except Exception:
-                basic_payload = None
-            sector = _sector_name(basic_payload)
         return {
             "ticker": code,
             "name": _find(payload, ("stockName", "itemName", "name")),
             "sector": sector,
+            "industry_code": _industry_code(payload),
             "week52_high": _number(
                 _find(payload, ("highPriceOf52Weeks", "high52Week", "52주 최고가", "52주 최고"))
             ),
