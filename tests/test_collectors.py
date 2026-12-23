@@ -341,7 +341,10 @@ def test_naver_industry_map_uses_weekly_cached_upjong_endpoint() -> None:
     client = FakeClient()
     mapping = NaverCollector(client=client).get_industry_map(date(2026, 12, 24))
 
-    assert mapping == {"0017": "생명과학", "20": "반도체"}
+    assert mapping["0017"] == "생명과학"
+    assert mapping["20"] == "반도체"
+    assert mapping["0261"] == "제약"
+    assert mapping["0278"] == "반도체와반도체장비"
     assert client.calls[0][0].endswith("/stocks/upjong")
     assert client.calls[0][1]["cache_date"] == date(2026, 12, 21)
 
@@ -360,7 +363,8 @@ def test_naver_industry_map_tries_industry_endpoint_after_upjong_failure() -> No
     client = FakeClient()
     mapping = NaverCollector(client=client).get_industry_map(date(2026, 12, 24))
 
-    assert mapping == {"009": "2차전지"}
+    assert mapping["009"] == "2차전지"
+    assert mapping["0262"] == "생물공학"
     assert client.urls[1].endswith("/stocks/industry")
 
 
