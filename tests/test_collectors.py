@@ -9,7 +9,11 @@ import requests
 
 from k_bottom_radar.collectors.cache import JsonCache, RateLimitedJsonClient, iso_week_cache_date
 from k_bottom_radar.collectors.krx import KRXCollector
-from k_bottom_radar.collectors.naver import DEFAULT_USER_AGENT, NaverCollector
+from k_bottom_radar.collectors.naver import (
+    DEFAULT_USER_AGENT,
+    NaverCollector,
+    _industry_map_with_wics_fallback,
+)
 
 
 class FakeResponse:
@@ -36,6 +40,25 @@ class FakeSession:
         if isinstance(result, Exception):
             raise result
         return result
+
+
+def test_wics_fallback_maps_additional_all_stocks_codes() -> None:
+    expected = {
+        "269": "디스플레이장비와부품",
+        "272": "화학",
+        "274": "섬유,의류,신발,호화품",
+        "279": "건설",
+        "281": "건강관리장비와용품",
+        "292": "핸드셋",
+        "294": "통신장비",
+        "313": "석유와가스",
+        "329": "상업서비스와공급품",
+        "334": "무역회사와판매업체",
+    }
+    mapping = _industry_map_with_wics_fallback({})
+    for code, name in expected.items():
+        assert mapping[code] == name
+        assert mapping[code.zfill(4)] == name
 
 
 class FakeStockApi:

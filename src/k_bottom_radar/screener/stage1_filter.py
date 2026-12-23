@@ -50,6 +50,7 @@ def evaluate_stage1(
     """
     market_cap = number(stock.get("market_cap_eok"), -1)
     avg_value = number(stock.get("avg_value_20d_eok"), -1)
+    current_price = number(stock.get("current_price"), 0)
     consecutive_losses = int(number(stock.get("consecutive_operating_loss_years"), 0))
     capital_impaired = _bool(stock, "capital_impaired", "capital_impairment", default=False)
     financial_safe = consecutive_losses < config.max_consecutive_loss_years and not capital_impaired
@@ -64,6 +65,7 @@ def evaluate_stage1(
         "normal_listing": _normal_listing(stock),
         "common_stock": _common_stock(stock),
         "market_cap_ok": market_cap >= config.min_market_cap_eok,
+        "price_ok": config.min_price_won <= 0 or current_price >= config.min_price_won,
         "liquidity_ok": avg_value >= config.min_avg_value_20d_eok,
         "financial_safe": financial_safe,
         "debt_ok": debt_ok,
@@ -73,6 +75,7 @@ def evaluate_stage1(
         "normal_listing": "정상 거래 상태가 아니거나 거래정지 종목입니다.",
         "common_stock": "보통주가 아닌 SPAC·ETF·ETN·리츠·우선주입니다.",
         "market_cap_ok": f"시가총액이 최소 기준 {config.min_market_cap_eok:g}억 원보다 작습니다.",
+        "price_ok": f"현재 주가가 최소 기준 {config.min_price_won:,}원보다 낮습니다.",
         "liquidity_ok": f"20일 평균 거래대금이 최소 기준 {config.min_avg_value_20d_eok:g}억 원보다 작습니다.",
         "financial_safe": "3년 연속 영업적자 또는 자본잠식 위험이 확인됐습니다.",
         "debt_ok": f"부채비율이 기준 {config.max_debt_ratio_pct:g}%를 초과하거나 자료가 없습니다.",
@@ -88,7 +91,7 @@ def filter_stage1(
     """Return passing stocks and per-gate exclusion counts."""
     survivors: list[Mapping[str, Any]] = []
     exclusions: dict[str, int] = {key: 0 for key in (
-        "normal_listing", "common_stock", "market_cap_ok", "liquidity_ok",
+        "normal_listing", "common_stock", "market_cap_ok", "price_ok", "liquidity_ok",
         "financial_safe", "debt_ok", "overhang_safe",
     )}
     for stock in stocks:

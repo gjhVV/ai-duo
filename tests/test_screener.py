@@ -4,12 +4,15 @@ import pytest
 
 from k_bottom_radar.screener import (
     evaluate_stage1,
+    filter_stage1,
     grade_for_score,
     score_candidate,
     score_stage2,
     score_stage3,
     score_stage4,
 )
+from k_bottom_radar.config import RadarConfig
+from k_bottom_radar.models import Stage1Checks
 
 
 @pytest.fixture
@@ -71,7 +74,7 @@ def test_stage1_exempts_financial_sector_from_debt_ratio(safe_stock: dict) -> No
 def test_stage1_passes_inclusive_numeric_thresholds(safe_stock: dict) -> None:
     safe_stock.update(
         {
-            "market_cap_eok": 500,
+            "market_cap_eok": 800,
             "avg_value_20d_eok": 5,
             "debt_ratio_pct": 300,
             "consecutive_operating_loss_years": 2,
@@ -79,6 +82,25 @@ def test_stage1_passes_inclusive_numeric_thresholds(safe_stock: dict) -> None:
     )
 
     assert evaluate_stage1(safe_stock).passed
+
+
+def test_stage1_optional_minimum_price_and_private_exclusion_count(safe_stock: dict) -> None:
+    safe_stock["current_price"] = 946
+    default_result = evaluate_stage1(safe_stock, RadarConfig(min_market_cap_eok=800))
+    assert default_result.passed
+    assert default_result.checks["price_ok"] is True
+
+    configured = RadarConfig(min_market_cap_eok=800, min_price_won=1000)
+    blocked = evaluate_stage1(safe_stock, configured)
+    survivors, exclusions = filter_stage1([safe_stock], configured)
+
+    assert blocked.checks["price_ok"] is False
+    assert not blocked.passed
+    assert survivors == []
+    assert exclusions["price_ok"] == 1
+    assert set(Stage1Checks.model_fields) == {
+        "normal_listing", "liquidity_ok", "financial_safe", "debt_ok", "overhang_safe"
+    }
 
 
 def test_stage2_scores_optimal_bottom_breakout_and_trend(safe_stock: dict) -> None:

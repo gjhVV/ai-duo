@@ -241,6 +241,7 @@ def run_command(
     disable_dart: bool = False,
     allow_negative_flow: bool = False,
     max_per_sector: int | None = None,
+    min_price: int | None = None,
 ) -> RadarSnapshot:
     """Run a prepared bundle, validate a snapshot, or use the sample fixture.
 
@@ -252,6 +253,8 @@ def run_command(
         raise ValueError("min_score must be a finite number greater than or equal to zero")
     if workers < 1:
         raise ValueError("workers must be positive")
+    if min_price is not None and min_price < 0:
+        raise ValueError("min_price must be zero or a positive integer")
     active_config = RadarConfig.from_env()
     if max_per_sector is not None:
         if max_per_sector < 0:
@@ -259,6 +262,8 @@ def run_command(
         active_config = replace(active_config, max_candidates_per_sector=max_per_sector)
     if allow_negative_flow:
         active_config = replace(active_config, require_positive_smart_flow=False)
+    if min_price is not None:
+        active_config = replace(active_config, min_price_won=min_price)
     if live:
         if input_path is not None:
             raise ValueError("--input cannot be combined with --live")
@@ -411,6 +416,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run_parser.add_argument("--max-stocks", type=int, help="limit the live universe for quick runs")
     run_parser.add_argument(
+        "--min-price", type=int, default=None,
+        help="minimum share price in won; 0 disables the price filter",
+    )
+    run_parser.add_argument(
         "--max-per-sector", type=int,
         default=RadarConfig.from_env().max_candidates_per_sector,
         help="maximum final picks per sector; 0 disables the cap (default: 3)",
@@ -536,6 +545,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 disable_dart=args.disable_dart,
                 allow_negative_flow=args.allow_negative_flow,
                 max_per_sector=args.max_per_sector,
+                min_price=args.min_price,
             )
             print(
                 f"snapshot written: {args.output} "
