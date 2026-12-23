@@ -1030,7 +1030,7 @@ def build_live_bundle(
 
     start_day = end_day - timedelta(days=HISTORY_CALENDAR_DAYS)
     exclusion_keys = (
-        "normal_listing", "common_stock", "market_cap_ok", "liquidity_ok",
+        "normal_listing", "common_stock", "market_cap_ok", "price_ok", "liquidity_ok",
         "financial_safe", "debt_ok", "overhang_safe",
     )
     exclusions = {key: 0 for key in exclusion_keys}

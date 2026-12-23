@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import date, timedelta
+import json
 import logging
 import threading
 import time
@@ -222,7 +223,7 @@ def test_live_cli_passes_options_and_writes_valid_snapshot(tmp_path, monkeypatch
             "run", "--live", "--date", MARKET_DATE.isoformat(), "--markets", "KOSPI,KOSDAQ",
             "--max-stocks", "3", "--cache-dir", str(tmp_path / "cache"), "--disable-dart",
             "--source", "naver", "--workers", "2", "--full-history",
-            "--min-score", "0",
+            "--min-score", "0", "--min-price", "0",
             "--output", str(output),
         ]
     )
@@ -234,6 +235,7 @@ def test_live_cli_passes_options_and_writes_valid_snapshot(tmp_path, monkeypatch
     assert observed["workers"] == 2
     assert observed["full_history"] is True
     assert observed["min_score"] == 0
+    assert observed["config"].min_price_won == 0
     assert observed["cache_dir"] == str(tmp_path / "cache")
     assert observed["source"] == "naver"
     assert observed["disable_dart"] is True
@@ -245,6 +247,56 @@ def test_live_cli_passes_options_and_writes_valid_snapshot(tmp_path, monkeypatch
     assert snapshot.candidates[0].ticker == "000002"
     assert "Skipping 000003" in caplog.text
     assert "Stage 1 exclusions=" in capsys.readouterr().err
+
+
+def test_cli_rejects_negative_minimum_price(tmp_path, capsys) -> None:
+    output = tmp_path / "negative-min-price.json"
+    result = cli.main(["run", "--output", str(output), "--min-price", "-1"])
+    assert result == 2
+    assert not output.exists()
+    assert "min_price" in capsys.readouterr().err
+
+
+def test_cli_min_price_option_blocks_a_coin_stock_only_when_enabled(tmp_path) -> None:
+    source = json.loads(cli.SAMPLE_PATH.read_text(encoding="utf-8"))
+    stock = source["candidates"][0]
+    stock.update({
+        "current_price": 946,
+        "market_cap_eok": 1_000,
+        "avg_value_20d_eok": 10,
+        "dist_from_52w_high_pct": -10,
+        "normal_listing": True,
+        "is_common_stock": True,
+        "consecutive_operating_loss_years": 0,
+        "capital_impaired": False,
+        "debt_ratio_pct": 100,
+        "overhang_safe": True,
+    })
+    bundle = {
+        "market_date": "2026-12-22",
+        "data_mode": "live",
+        "data_sources": ["mock"],
+        "universe_count": 1,
+        "stocks": [stock],
+    }
+    input_path = tmp_path / "coin-stock.json"
+    input_path.write_text(json.dumps(bundle), encoding="utf-8")
+    unfiltered_path = tmp_path / "unfiltered.json"
+    filtered_path = tmp_path / "filtered.json"
+
+    assert cli.main([
+        "run", "--input", str(input_path), "--output", str(unfiltered_path),
+        "--min-score", "0", "--min-price", "0",
+    ]) == 0
+    assert cli.main([
+        "run", "--input", str(input_path), "--output", str(filtered_path),
+        "--min-score", "0", "--min-price", "1000",
+    ]) == 0
+
+    unfiltered = cli.validate_command(unfiltered_path)
+    filtered = cli.validate_command(filtered_path)
+    assert unfiltered.meta.passed_stage1_count == 1
+    assert filtered.meta.passed_stage1_count == 0
 
 
 def test_auto_live_pipeline_uses_naver_only_without_krx_credentials(tmp_path, monkeypatch) -> None:
@@ -389,7 +441,7 @@ def test_quarterly_financials_are_requested_only_for_scoring_survivors() -> None
 def test_naver_live_sampling_balances_max_stocks_across_markets() -> None:
     krx = MockKRXCollector()
     krx.specs["000004"] = {
-        "name": "추가코스닥", "market": "KOSDAQ", "low": 60, "price": 90, "high": 120, "cap": 700
+        "name": "추가코스닥", "market": "KOSDAQ", "low": 60, "price": 90, "high": 120, "cap": 800
     }
     naver = MockNaverCollector()
     naver.fail_profile_ticker = None
@@ -570,7 +622,7 @@ def test_two_pass_collection_skips_enrichment_for_small_and_low_liquidity_stocks
         markets="KOSPI",
         source="naver",
         workers=4,
-        config=RadarConfig(min_market_cap_eok=500, min_avg_value_20d_eok=5),
+        config=RadarConfig(min_market_cap_eok=800, min_avg_value_20d_eok=5),
     )
 
     assert set(naver.daily_calls) == {"000001", "000003", "000004"}
@@ -580,6 +632,7 @@ def test_two_pass_collection_skips_enrichment_for_small_and_low_liquidity_stocks
     assert bundle["universe_count"] == 5
     assert bundle["collection_stats"]["exclusions"]["common_stock"] == 1
     assert bundle["collection_stats"]["exclusions"]["market_cap_ok"] == 1
+    assert bundle["collection_stats"]["exclusions"]["price_ok"] == 0
     assert bundle["collection_stats"]["exclusions"]["liquidity_ok"] == 1
     assert bundle["collection_stats"]["exclusions"]["normal_listing"] == 1
 

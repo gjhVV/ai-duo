@@ -37,7 +37,8 @@ class RadarConfig:
     variable. Environment variables are read when ``from_env`` is called.
     """
 
-    min_market_cap_eok: int = 500
+    min_market_cap_eok: int = 800
+    min_price_won: int = 0
     min_avg_value_20d_eok: float = 5.0
     max_debt_ratio_pct: float = 300.0
     max_consecutive_loss_years: int = 3
@@ -69,7 +70,8 @@ class RadarConfig:
     def from_env(cls) -> RadarConfig:
         """Build config from defaults, overridden by supported environment vars."""
         return cls(
-            min_market_cap_eok=_env_int("RADAR_MIN_MARKET_CAP_EOK", 500),
+            min_market_cap_eok=_env_int("RADAR_MIN_MARKET_CAP_EOK", 800),
+            min_price_won=_env_int("RADAR_MIN_PRICE_WON", 0),
             min_avg_value_20d_eok=_env_float("RADAR_MIN_AVG_VALUE_20D_EOK", 5.0),
             max_debt_ratio_pct=_env_float("RADAR_MAX_DEBT_RATIO_PCT", 300.0),
             max_consecutive_loss_years=_env_int("RADAR_MAX_CONSECUTIVE_LOSS_YEARS", 3),
