@@ -118,6 +118,26 @@ jobs:
           python -m k_bottom_radar run "${ARGS[@]}"
           python -m k_bottom_radar validate --input data/radar_snapshot.json
 
+      - name: Run Exit Monitor (when data/watchlist.json exists)
+        env:
+          OPENDART_API_KEY: ${{ secrets.OPENDART_API_KEY }}
+          INPUT_MARKET_DATE: ${{ inputs.market_date }}
+          INPUT_DISABLE_DART: ${{ inputs.disable_dart }}
+        run: |
+          if [ -f data/watchlist.json ]; then
+            EXIT_ARGS=("--live" "--watchlist" "data/watchlist.json" "--output" "data/exit_snapshot.json")
+            if [ -n "$INPUT_MARKET_DATE" ]; then
+              EXIT_ARGS+=("--date" "$INPUT_MARKET_DATE")
+            fi
+            if [ "$INPUT_DISABLE_DART" = "true" ]; then
+              EXIT_ARGS+=("--disable-dart")
+            fi
+            python -m k_bottom_radar exit "${EXIT_ARGS[@]}"
+            python -m k_bottom_radar validate-exit --input data/exit_snapshot.json
+          else
+            echo "data/watchlist.json not found; skipping live Exit Monitor (UI will show sample preview)."
+          fi
+
       - name: Build Markdown report & publish to Job Summary
         run: |
           python - <<'PY' > /tmp/radar_report.md
@@ -167,6 +187,34 @@ jobs:
                       f"| **{c['total_score']:.1f}** ({c['grade']}) "
                       f"| {reason} |"
                   )
+
+          exit_path = Path("data/exit_snapshot.json")
+          if exit_path.exists():
+              ex = json.loads(exit_path.read_text(encoding="utf-8"))
+              em = ex["meta"]
+              positions = ex.get("positions", [])
+              print()
+              print(f"### 📌 보유 종목 매도 시그널 (Exit Monitor · {em['market_date']})")
+              print(
+                  f"- **요약**: 전체 `{em['total_positions']}` · 🔴 경보 `{em['exit_alert_count']}` · 🟡 분할 익절 `{em['take_profit_count']}` · 🟢 보유 유지 `{em['hold_count']}`"
+              )
+              print()
+              if not positions:
+                  print("> `data/watchlist.json`에 등록된 보유 종목이 없습니다.")
+              else:
+                  print("| 상태 | 종목 (코드) | 매수가 → 현재가 | 수익률 | 5D / 20D 수급 | 방어 손절가 | 권고 액션 |")
+                  print("|---|---|---:|---:|---:|---:|---|")
+                  badge = {"EXIT_ALERT": "🔴 경보", "TAKE_PROFIT": "🟡 익절", "HOLD": "🟢 유지"}
+                  for p in positions:
+                      print(
+                          f"| {badge.get(p['status'], p['status'])} "
+                          f"| [{p['name']}]({p['naver_url']}) (`{p['ticker']}`) "
+                          f"| {p['avg_buy_price']:,} → {p['current_price']:,}원 "
+                          f"| **{p['return_pct']:+.2f}%** (고점 {p['drawdown_from_peak_pct']:.1f}%) "
+                          f"| {p['flow_5d_eok']:+.1f}억 / {p['flow_20d_eok']:+.1f}억 "
+                          f"| {p['suggested_stop_price']:,}원 (20선 {round(p['ma20']):,}) "
+                          f"| {p['action_label']} |"
+                      )
           PY
           cat /tmp/radar_report.md >> "$GITHUB_STEP_SUMMARY"
           cat /tmp/radar_report.md
@@ -189,7 +237,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: radar-snapshot
-          path: data/radar_snapshot.json
+          path: |
+            data/radar_snapshot.json
+            data/exit_snapshot.json
           retention-days: 30
 
       - name: Prepare static Pages bundle
@@ -200,6 +250,10 @@ jobs:
           cp -r web/* _site/
           cp data/radar_snapshot.json _site/data/radar_snapshot.json
           cp data/radar_snapshot.sample.json _site/data/radar_snapshot.sample.json
+          cp data/exit_snapshot.sample.json _site/data/exit_snapshot.sample.json
+          if [ -f data/exit_snapshot.json ]; then
+            cp data/exit_snapshot.json _site/data/exit_snapshot.json
+          fi
 
       - name: Upload Pages artifact
         if: vars.ENABLE_PAGES == 'true'
