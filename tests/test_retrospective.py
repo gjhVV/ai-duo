@@ -17,7 +17,7 @@ from k_bottom_radar.analysis.retrospective import (
     signal_hits,
 )
 from k_bottom_radar.models import RadarSnapshot, StageScores
-from k_bottom_radar.cli import _build_snapshot
+from k_bottom_radar.cli import _build_snapshot, build_parser, run_command
 from k_bottom_radar.config import RadarConfig
 from k_bottom_radar.pipeline import _assign_sector_context
 from k_bottom_radar.screener import score_candidate
@@ -272,7 +272,9 @@ def test_cli_runs_scoring_retrospective_and_backtest_bundle(tmp_path) -> None:
     assert generated.candidates[0].grade in {"S", "A", "B"}
 
 
-def test_candidate_cutoffs_exclude_low_scores_and_far_from_low_but_keep_full_sector_context() -> None:
+def test_candidate_cutoffs_exclude_low_scores_and_far_from_low_but_keep_full_sector_context(
+    tmp_path: Path, monkeypatch
+) -> None:
     payload = json.loads(SAMPLE.read_text(encoding="utf-8"))
     strong = payload["candidates"][0]
     strong.update(
@@ -320,6 +322,7 @@ def test_candidate_cutoffs_exclude_low_scores_and_far_from_low_but_keep_full_sec
             "shareholder_event": False,
             "pbr": 1.8,
             "roe_pct": 0,
+            "smart_money_5d_eok": 1.0,
         }
     )
     far_from_low_leader = json.loads(json.dumps(strong))
@@ -332,7 +335,31 @@ def test_candidate_cutoffs_exclude_low_scores_and_far_from_low_but_keep_full_sec
             "dist_from_52w_high_pct": -1.0,
         }
     )
-    stocks = [strong, weak, far_from_low_leader]
+    early_reversal = json.loads(json.dumps(strong))
+    early_reversal.update(
+        {
+            "ticker": "000004",
+            "name": "수급 반전 초입",
+            "flow_20d": {
+                "foreign_eok": -180,
+                "inst_eok": 20,
+                "retail_eok": 0,
+                "smart_money_mcap_pct": -0.2,
+                "twin_buy_days": 0,
+                "divergence_detected": False,
+            },
+            "smart_money_5d_eok": 8.0,
+        }
+    )
+    negative_flow = json.loads(json.dumps(early_reversal))
+    negative_flow.update(
+        {
+            "ticker": "000005",
+            "name": "수급 매도 지속",
+            "smart_money_5d_eok": -8.0,
+        }
+    )
+    stocks = [strong, weak, far_from_low_leader, early_reversal, negative_flow]
     _assign_sector_context([{"stock": stock} for stock in stocks])
     weak_score = sum(score_candidate(weak)["scores"].values())
     far_leader_score = sum(score_candidate(far_from_low_leader)["scores"].values())
@@ -360,14 +387,48 @@ def test_candidate_cutoffs_exclude_low_scores_and_far_from_low_but_keep_full_sec
 
     default_snapshot = _build_snapshot(bundle, config=RadarConfig())
     no_score_cutoff = _build_snapshot(bundle, min_score=0, config=RadarConfig())
+    negative_flow_allowed = _build_snapshot(
+        bundle, min_score=0, config=RadarConfig(require_positive_smart_flow=False)
+    )
 
     assert weak_score < 50
     assert far_leader_score >= 50
-    assert default_snapshot.meta.passed_stage1_count == 3
+    assert default_snapshot.meta.passed_stage1_count == 5
     assert default_snapshot.retrospective.winner_count == 1
     assert default_snapshot.retrospective.control_count == 1
-    assert {candidate.ticker for candidate in default_snapshot.candidates} == {"000001"}
-    assert {candidate.ticker for candidate in no_score_cutoff.candidates} == {"000001", "000002"}
+    assert {candidate.ticker for candidate in default_snapshot.candidates} == {"000001", "000004"}
+    assert {candidate.ticker for candidate in no_score_cutoff.candidates} == {
+        "000001", "000002", "000004"
+    }
+    assert {candidate.ticker for candidate in negative_flow_allowed.candidates} == {
+        "000001", "000002", "000004", "000005"
+    }
     strong_candidate = default_snapshot.candidates[0]
     assert strong_candidate.sector_context.leader_ticker == "000003"
     assert strong_candidate.sector_context.catchup_gap_pct > 0
+    reversal_candidate = next(
+        candidate for candidate in default_snapshot.candidates if candidate.ticker == "000004"
+    )
+    assert "20일 누적 수급은 음수이나 최근 5거래일 외인·기관 순매수로 반전 초입" in reversal_candidate.risk_notes
+    assert "smart_money_5d_eok" not in reversal_candidate.model_dump()
+
+    monkeypatch.delenv("RADAR_REQUIRE_POSITIVE_SMART_FLOW", raising=False)
+    input_path = tmp_path / "bundle.json"
+    output_path = tmp_path / "snapshot.json"
+    input_path.write_text(json.dumps(bundle, ensure_ascii=False), encoding="utf-8")
+    cli_snapshot = run_command(
+        input_path,
+        output_path,
+        min_score=0,
+        allow_negative_flow=True,
+    )
+    assert "000005" in {candidate.ticker for candidate in cli_snapshot.candidates}
+    assert output_path.exists()
+
+
+def test_cli_parses_allow_negative_flow_option() -> None:
+    args = build_parser().parse_args([
+        "run", "--output", "radar.json", "--allow-negative-flow"
+    ])
+
+    assert args.allow_negative_flow is True

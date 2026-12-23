@@ -17,6 +17,18 @@ def _env_int(name: str, default: int) -> int:
     return default if value is None else int(value)
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    normalized = value.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(f"{name} must be a boolean value")
+
+
 @dataclass(frozen=True, slots=True)
 class RadarConfig:
     """Thresholds and weights used by the four-stage radar pipeline.
@@ -44,6 +56,7 @@ class RadarConfig:
     min_candidate_score: float = 50.0
     max_candidate_low_distance_pct: float = 35.0
     max_candidate_high_distance_pct: float = -15.0
+    require_positive_smart_flow: bool = True
     cache_dir: Path = Path("data/cache")
     opendart_api_key: str | None = None
     overhang_lookback_days: int = 365
@@ -81,6 +94,7 @@ class RadarConfig:
             max_candidate_high_distance_pct=_env_float(
                 "RADAR_MAX_CANDIDATE_HIGH_DISTANCE_PCT", -15.0
             ),
+            require_positive_smart_flow=_env_bool("RADAR_REQUIRE_POSITIVE_SMART_FLOW", True),
             cache_dir=Path(os.getenv("RADAR_CACHE_DIR", "data/cache")),
             opendart_api_key=os.getenv("OPENDART_API_KEY") or None,
             overhang_lookback_days=_env_int("RADAR_OVERHANG_LOOKBACK_DAYS", 365),

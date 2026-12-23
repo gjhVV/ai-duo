@@ -14,6 +14,7 @@ from k_bottom_radar.pipeline import (
     _make_backtest_periods,
     _daily_rows,
     build_live_bundle,
+    passes_smart_flow_cutoff,
 )
 import k_bottom_radar.pipeline as pipeline_module
 from k_bottom_radar.config import RadarConfig
@@ -163,6 +164,7 @@ def test_mock_live_pipeline_builds_contract_snapshot_and_backtest() -> None:
             min_candidate_score=0,
             max_candidate_low_distance_pct=100,
             max_candidate_high_distance_pct=0,
+            require_positive_smart_flow=False,
         ),
     )
     follower_stock = next(stock for stock in bundle["stocks"] if stock["ticker"] == "000002")
@@ -172,7 +174,9 @@ def test_mock_live_pipeline_builds_contract_snapshot_and_backtest() -> None:
     # a stale false flag while its price and cumulative-flow series diverge.
     follower_stock["flow_20d"]["divergence_detected"] = False
 
-    snapshot = cli._build_snapshot(bundle, min_score=0)
+    snapshot = cli._build_snapshot(
+        bundle, min_score=0, config=RadarConfig(require_positive_smart_flow=False)
+    )
 
     assert isinstance(snapshot, RadarSnapshot)
     assert snapshot.meta.data_mode == "live"
@@ -486,11 +490,11 @@ def test_industry_code_uses_shared_name_map_then_code_fallback() -> None:
 
         def get_industry_map(self, cache_date: date) -> dict[str, str]:
             self.industry_map_calls += 1
-            return {"001": "생명과학"}
+            return {"0278": "반도체와반도체장비"}
 
         def get_stock_profile(self, ticker: str, *, cache_date: date) -> dict:
             profile = super().get_stock_profile(ticker, cache_date=cache_date)
-            profile.update({"sector": None, "industry_code": "001" if ticker == "000001" else "999"})
+            profile.update({"sector": None, "industry_code": "278" if ticker == "000001" else "999"})
             return profile
 
     naver = CodeNaverCollector()
@@ -505,7 +509,10 @@ def test_industry_code_uses_shared_name_map_then_code_fallback() -> None:
 
     sectors = {stock["ticker"]: stock["sector"] for stock in bundle["stocks"]}
     assert naver.industry_map_calls == 1
-    assert sectors == {"000001": "생명과학", "000002": "업종#999"}
+    assert sectors == {
+        "000001": "반도체와반도체장비",
+        "000002": "업종#999",
+    }
 
 
 def test_naver_trend_is_one_page_by_default_and_expands_only_reference_samples() -> None:
@@ -600,18 +607,22 @@ def test_backtest_periods_apply_final_candidate_cutoffs(monkeypatch) -> None:
     from k_bottom_radar import pipeline as pipeline_module
 
     distances = {
-        "000001": (20.0, -20.0, 60.0),
-        "000002": (36.0, -20.0, 60.0),
-        "000003": (20.0, -14.0, 60.0),
-        "000004": (20.0, -20.0, 49.0),
+        "000001": (20.0, -20.0, 60.0, 1.0, -1.0),
+        "000002": (20.0, -20.0, 60.0, -1.0, 1.0),
+        "000003": (20.0, -20.0, 60.0, -1.0, -1.0),
+        "000004": (20.0, -20.0, 49.0, 1.0, 1.0),
+        "000005": (36.0, -20.0, 60.0, 1.0, 1.0),
+        "000006": (20.0, -14.0, 60.0, 1.0, 1.0),
     }
 
     def fake_features(master, daily, flow_by_day, profile, naver_row, *, end_index=None):
-        low_distance, high_distance, _ = distances[master["ticker"]]
+        low_distance, high_distance, _, flow20, flow5 = distances[master["ticker"]]
         return {
             "ticker": master["ticker"], "name": master["ticker"], "sector": "전자",
             "market_cap_eok": 1_000, "dist_from_52w_low_pct": low_distance,
             "dist_from_52w_high_pct": high_distance,
+            "flow_20d": {"foreign_eok": flow20, "inst_eok": 0.0},
+            "smart_money_5d_eok": flow5,
         }
 
     def fake_score(stock, config):
@@ -634,7 +645,63 @@ def test_backtest_periods_apply_final_candidate_cutoffs(monkeypatch) -> None:
     periods = _make_backtest_periods(entries, {}, config=RadarConfig())
 
     assert len(periods) == 3
-    assert all([pick["ticker"] for pick in period["picks"]] == ["000001"] for period in periods)
+    assert all(
+        [pick["ticker"] for pick in period["picks"]] == ["000001", "000002"]
+        for period in periods
+    )
+
+
+def test_smart_flow_cutoff_accepts_recent_reversal_and_can_be_disabled() -> None:
+    assert passes_smart_flow_cutoff({
+        "flow_20d": {"foreign_eok": -2.0, "inst_eok": 1.0},
+        "smart_money_5d_eok": 0.1,
+    })
+    assert not passes_smart_flow_cutoff({
+        "flow_20d": {"foreign_eok": -2.0, "inst_eok": 1.0},
+        "smart_money_5d_eok": -0.1,
+    })
+    assert passes_smart_flow_cutoff({
+        "flow_20d": {"foreign_eok": -2.0, "inst_eok": 1.0},
+        "price_series": [
+            {"cum_smart_flow_eok": float(index)} for index in range(10)
+        ],
+    })
+    assert passes_smart_flow_cutoff(
+        {"flow_20d": {"foreign_eok": -2.0, "inst_eok": 1.0}},
+        RadarConfig(require_positive_smart_flow=False),
+    )
+
+
+def test_build_stock_features_calculates_five_day_smart_flow() -> None:
+    days = _trading_days(MARKET_DATE, 12)
+    daily = _daily_rows([
+        {
+            "date": day.isoformat(),
+            "open": 100,
+            "high": 101,
+            "low": 99,
+            "close": 100,
+            "volume": 1_000,
+            "trading_value": 10 * WON_PER_EOK,
+            "market_cap": 1_000 * WON_PER_EOK,
+        }
+        for day in days
+    ])
+    flows = {
+        day: {"foreign": 2.0, "institutional": -0.5, "individual": 0.0}
+        for day in days[-5:]
+    }
+
+    stock = _build_stock_features(
+        {"ticker": "000010", "name": "수급테스트", "market": "KOSPI"},
+        daily,
+        flows,
+        {},
+        {},
+    )
+
+    assert stock is not None
+    assert stock["smart_money_5d_eok"] == 7.5
 
 
 def test_historical_cutoff_uses_cutoff_daily_change_not_current_naver_quote() -> None:

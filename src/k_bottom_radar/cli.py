@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import json
 import math
 import sys
@@ -16,7 +17,12 @@ from .analysis.backtest import run_backtest
 from .analysis.retrospective import analyze_retrospective, classify_reference_groups
 from .config import RadarConfig
 from .models import CandidateStock, RadarSnapshot
-from .pipeline import _passes_candidate_cutoffs, build_live_bundle
+from .pipeline import (
+    _passes_candidate_cutoffs,
+    _smart_money_flow_totals,
+    build_live_bundle,
+    passes_smart_flow_cutoff,
+)
 from .screener import grade_for_score, score_candidate
 from .screener.stage3_flow import flow_price_divergence_detected
 
@@ -87,6 +93,8 @@ def _build_snapshot(
             stock, total, active_config, min_score=effective_min_score
         ):
             continue
+        if not passes_smart_flow_cutoff(stock, active_config):
+            continue
         candidate = {key: value for key, value in stock.items() if key in fields}
         if isinstance(candidate.get("flow_20d"), dict):
             flow = dict(candidate["flow_20d"])
@@ -109,6 +117,12 @@ def _build_snapshot(
                 evidence_reasons.append(dart_reason)
             elif evidence_reasons:
                 evidence_reasons[-1] = dart_reason
+        risk_notes = list(analysis["risk_notes"])
+        twenty_day_flow, five_day_flow = _smart_money_flow_totals(stock)
+        if twenty_day_flow <= 0 < five_day_flow:
+            guidance = "20일 누적 수급은 음수이나 최근 5거래일 외인·기관 순매수로 반전 초입"
+            if guidance not in risk_notes:
+                risk_notes.append(guidance)
         candidate.update(
             {
                 "scores": scores,
@@ -116,7 +130,7 @@ def _build_snapshot(
                 "grade": grade_for_score(total),
                 "stage1_checks": analysis["stage1_checks"],
                 "evidence_reasons": evidence_reasons,
-                "risk_notes": analysis["risk_notes"],
+                "risk_notes": risk_notes,
             }
         )
         prepared.append(candidate)
@@ -170,6 +184,7 @@ def run_command(
     source: str = "auto",
     min_score: float | None = None,
     disable_dart: bool = False,
+    allow_negative_flow: bool = False,
 ) -> RadarSnapshot:
     """Run a prepared bundle, validate a snapshot, or use the sample fixture.
 
@@ -181,6 +196,9 @@ def run_command(
         raise ValueError("min_score must be a finite number greater than or equal to zero")
     if workers < 1:
         raise ValueError("workers must be positive")
+    active_config = RadarConfig.from_env()
+    if allow_negative_flow:
+        active_config = replace(active_config, require_positive_smart_flow=False)
     if live:
         if input_path is not None:
             raise ValueError("--input cannot be combined with --live")
@@ -194,11 +212,12 @@ def run_command(
             cache_dir=str(cache_dir) if cache_dir is not None else None,
             source=source,
             disable_dart=disable_dart,
+            config=active_config,
         )
         stats = bundle.get("collection_stats")
         if isinstance(stats, dict) and isinstance(stats.get("exclusions"), dict):
             print(f"Stage 1 exclusions={stats['exclusions']}", file=sys.stderr)
-        snapshot = _build_snapshot(bundle, min_score=min_score)
+        snapshot = _build_snapshot(bundle, min_score=min_score, config=active_config)
     elif input_path is None:
         snapshot = RadarSnapshot.model_validate_json(SAMPLE_PATH.read_text(encoding="utf-8"))
     else:
@@ -206,7 +225,7 @@ def run_command(
         if not isinstance(payload, dict):
             raise ValueError("run input JSON must be an object")
         if isinstance(payload, dict) and "stocks" in payload:
-            snapshot = _build_snapshot(payload, min_score=min_score)
+            snapshot = _build_snapshot(payload, min_score=min_score, config=active_config)
         else:
             snapshot = RadarSnapshot.model_validate(payload)
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -240,6 +259,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run_parser.add_argument(
         "--full-history", action="store_true", help="fetch full investor trend history for every selected stock"
+    )
+    run_parser.add_argument(
+        "--allow-negative-flow", action="store_true",
+        help="disable the positive 20D-or-5D foreign/institutional flow cutoff",
     )
     run_parser.add_argument(
         "--min-score",
@@ -281,6 +304,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 source=args.source,
                 min_score=args.min_score,
                 disable_dart=args.disable_dart,
+                allow_negative_flow=args.allow_negative_flow,
             )
             print(
                 f"snapshot written: {args.output} "
