@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       max_stocks:
-        description: "수집할 최대 종목 수 (비워두면 전 종목, 빠른 테스트는 50~100 권장)"
+        description: "수집할 최대 종목 수 (비워두면 전 종목, 빠른 테스트는 50~200 권장)"
         required: false
         default: "100"
         type: string
@@ -29,6 +29,7 @@ on:
 
 permissions:
   contents: read
+  issues: write
   pages: write
   id-token: write
 
@@ -87,25 +88,30 @@ jobs:
           python -m k_bottom_radar run "${ARGS[@]}"
           python -m k_bottom_radar validate --input data/radar_snapshot.json
 
-      - name: Publish Markdown report to Job Summary
+      - name: Build Markdown report & publish to Job Summary
         run: |
-          python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          python - <<'PY' > /tmp/radar_report.md
           import json
           from pathlib import Path
 
           data = json.loads(Path("data/radar_snapshot.json").read_text(encoding="utf-8"))
           meta = data["meta"]
           bt = data["backtest"]
+          funnel = data.get("funnel_stats", [])
           candidates = data["candidates"]
 
-          print(f"# K-Bottom Radar 일일 리포트 ({meta['market_date']})")
+          print(f"## K-Bottom Radar 일일 리포트 ({meta['market_date']})")
           print()
           print(
               f"- **모드**: `{meta['data_mode']}` | **데이터 소스**: `{', '.join(meta['data_sources'])}`"
           )
-          print(
-              f"- **깔때기 요약**: 전체 `{meta['universe_count']}` → 1단계 지뢰 통과 `{meta['passed_stage1_count']}` → 최종 후보 `Top {meta['final_candidate_count']}`"
-          )
+          funnel_line = " → ".join(f"{item['label']} `{item['count']}`" for item in funnel)
+          if funnel_line:
+              print(f"- **깔때기 요약**: {funnel_line}")
+          else:
+              print(
+                  f"- **깔때기 요약**: 전체 `{meta['universe_count']}` → 1단계 지뢰 통과 `{meta['passed_stage1_count']}` → 최종 후보 `Top {meta['final_candidate_count']}`"
+              )
           print(
               f"- **워크포워드 백테스트**: 20일 승률 `{bt['hit_rate_20d_pct']}%` · 60일 승률 `{bt['hit_rate_60d_pct']}%` · 60일 평균 `{bt['avg_return_60d_pct']:+.1f}%` (KOSPI `{bt['kospi_benchmark_60d_pct']:+.1f}%`, MDD `{bt['max_drawdown_pct']:.1f}%`)"
           )
@@ -132,6 +138,22 @@ jobs:
                       f"| {reason} |"
                   )
           PY
+          cat /tmp/radar_report.md >> "$GITHUB_STEP_SUMMARY"
+          cat /tmp/radar_report.md
+
+      - name: Post report to mobile-friendly GitHub Issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ISSUE_NUM=$(gh issue list --label "daily-report" --state open --limit 1 --json number --jq '.[0].number // empty')
+          if [ -z "$ISSUE_NUM" ]; then
+            ISSUE_URL=$(gh issue create \
+              --title "📊 K-Bottom Radar 일일 발굴 리포트" \
+              --label "daily-report" \
+              --body "매일 장 마감 후 자동 실행되는 K-Bottom Radar 결과가 댓글로 누적 기록됩니다. (GitHub 모바일 앱에서 바로 표와 네이버 증권 링크를 확인하실 수 있습니다.)")
+            ISSUE_NUM="${ISSUE_URL##*/}"
+          fi
+          gh issue comment "$ISSUE_NUM" --body-file /tmp/radar_report.md
 
       - name: Upload radar snapshot artifact
         uses: actions/upload-artifact@v4
@@ -141,6 +163,7 @@ jobs:
           retention-days: 30
 
       - name: Prepare static Pages bundle
+        if: vars.ENABLE_PAGES == 'true'
         run: |
           rm -rf _site
           mkdir -p _site/data
@@ -149,7 +172,7 @@ jobs:
           cp data/radar_snapshot.sample.json _site/data/radar_snapshot.sample.json
 
       - name: Upload Pages artifact
-        continue-on-error: true
+        if: vars.ENABLE_PAGES == 'true'
         uses: actions/upload-pages-artifact@v3
         with:
           path: _site
@@ -157,8 +180,8 @@ jobs:
   deploy-pages:
     name: Deploy Dashboard to GitHub Pages
     needs: collect
+    if: vars.ENABLE_PAGES == 'true'
     runs-on: ubuntu-latest
-    continue-on-error: true
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
