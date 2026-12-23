@@ -36,7 +36,7 @@ from ..pipeline import (
     passes_smart_flow_cutoff,
 )
 from ..screener import grade_for_score, score_candidate
-from .ledger import score_future_bars, upsert_ledger_entries
+from .ledger import _atomic_write, score_future_bars, upsert_ledger_entries
 
 
 DEFAULT_OFFSETS = (70, 90, 110, 130, 150, 170, 190, 210)
@@ -415,6 +415,7 @@ def run_ml_bootstrap(
     krx_collector: Any | None = None,
     naver_collector: Any | None = None,
     config: RadarConfig | None = None,
+    reset: bool = False,
 ) -> int:
     """Generate matured historical picks and idempotently persist the ledger."""
     parsed_offsets = parse_offsets(offsets)
@@ -437,4 +438,7 @@ def run_ml_bootstrap(
         if source != "auto" or _resolve_source(source, krx_collector) != "krx":
             raise
         entries = _collect_bootstrap_entries(source="naver", **options)
+    if reset:
+        _atomic_write(Path(output_path), entries)
+        return len(entries)
     return upsert_ledger_entries(output_path, entries)

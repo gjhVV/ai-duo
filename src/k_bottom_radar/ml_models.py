@@ -165,6 +165,7 @@ class MLModelArtifact(MLContractModel):
     oos_hit_rate_60d_pct: float = Field(ge=0, le=100)
     oos_avg_return_60d_pct: float
     brier_score: float = Field(ge=0, le=1)
+    decision_threshold: float = Field(default=0.5, ge=0.05, le=0.95)
 
     @model_validator(mode="after")
     def vector_lengths_match(self) -> MLModelArtifact:
