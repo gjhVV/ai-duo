@@ -4,6 +4,8 @@
   const state = {
     snapshot: null,
     selectedTicker: null,
+    exitSnapshot: null,
+    selectedExitTicker: null,
     search: "",
     market: "ALL",
     grade: "ALL",
@@ -29,6 +31,11 @@
     resultCounter: document.getElementById("result-counter"),
     candidatesTbody: document.getElementById("candidates-tbody"),
     inspectorPanel: document.getElementById("inspector-panel"),
+    exitTabBadge: document.getElementById("exit-tab-badge"),
+    exitModeBar: document.getElementById("exit-mode-bar"),
+    exitKpis: document.getElementById("exit-kpis"),
+    exitTbody: document.getElementById("exit-tbody"),
+    exitInspector: document.getElementById("exit-inspector"),
     backtestKpis: document.getElementById("backtest-kpis"),
     retroSubtitle: document.getElementById("retro-subtitle"),
     calibratedWeightsPill: document.getElementById("calibrated-weights-pill"),
@@ -86,6 +93,29 @@
       }
     }
     throw new Error("스냅샷 JSON 파일을 불러올 수 없습니다.");
+  }
+
+  async function loadExitSnapshot() {
+    const urls = [
+      "./data/exit_snapshot.json",
+      "../data/exit_snapshot.json",
+      "./data/exit_snapshot.sample.json",
+      "../data/exit_snapshot.sample.json",
+    ];
+    for (const url of urls) {
+      try {
+        const res = await fetch(url, { cache: "no-store" });
+        if (res.ok) {
+          const data = await res.json();
+          if (data && Array.isArray(data.positions)) {
+            return { data, loadedFrom: url };
+          }
+        }
+      } catch (_) {
+        // Fallback to next URL
+      }
+    }
+    return null;
   }
 
   function renderHeaderAndBanner(snapshot) {
@@ -520,6 +550,250 @@
       .join("");
   }
 
+  function buildExitChartSvg(position) {
+    const series = position.price_series || [];
+    if (series.length < 2) {
+      return `<div class="empty-state">시계열 데이터가 부족합니다.</div>`;
+    }
+    const w = 420;
+    const h = 158;
+    const padL = 12;
+    const padR = 12;
+    const padT = 14;
+    const padB = 24;
+    const plotW = w - padL - padR;
+    const plotH = h - padT - padB;
+
+    const allPrices = [
+      ...series.map((p) => Number(p.close)),
+      ...series.map((p) => Number(p.ma20)).filter((v) => v > 0),
+      Number(position.avg_buy_price),
+      Number(position.suggested_stop_price),
+    ].filter((v) => Number.isFinite(v) && v > 0);
+
+    const minP = Math.min(...allPrices) * 0.985;
+    const maxP = Math.max(...allPrices) * 1.015;
+    const xOf = (i) => padL + (i / (series.length - 1)) * plotW;
+    const yOf = (v) => padT + plotH - ((v - minP) / Math.max(maxP - minP, 1)) * plotH;
+
+    const closePath = series
+      .map((pt, i) => `${i === 0 ? "M" : "L"}${xOf(i).toFixed(1)},${yOf(pt.close).toFixed(1)}`)
+      .join(" ");
+    const maPoints = series
+      .map((pt, i) => (pt.ma20 > 0 ? `${i === 0 ? "M" : "L"}${xOf(i).toFixed(1)},${yOf(pt.ma20).toFixed(1)}` : ""))
+      .filter(Boolean)
+      .join(" ");
+
+    const buyY = yOf(position.avg_buy_price).toFixed(1);
+    const stopY = yOf(position.suggested_stop_price).toFixed(1);
+    const lastPt = series[series.length - 1];
+    const firstDate = series[0].date;
+    const midDate = series[Math.floor(series.length / 2)].date;
+    const lastDate = lastPt.date;
+
+    return `
+      <svg class="chart-svg" viewBox="0 0 ${w} ${h}" role="img" aria-label="보유 종목 20거래일 종가, 20일선, 매수가, 방어 손절가 차트">
+        <line x1="${padL}" y1="${buyY}" x2="${w - padR}" y2="${buyY}" stroke="#117456" stroke-dasharray="4 3" stroke-width="1.3" />
+        <line x1="${padL}" y1="${stopY}" x2="${w - padR}" y2="${stopY}" stroke="#c63428" stroke-dasharray="3 3" stroke-width="1.3" />
+        ${maPoints ? `<path d="${maPoints}" fill="none" stroke="#1b5ca8" stroke-width="1.6" stroke-dasharray="4 2" />` : ""}
+        <path d="${closePath}" fill="none" stroke="#141923" stroke-width="2.2" stroke-linejoin="round" />
+        <circle cx="${xOf(series.length - 1).toFixed(1)}" cy="${yOf(lastPt.close).toFixed(1)}" r="3.5" fill="#141923" />
+        <text x="${padL}" y="${h - 6}" font-size="10.5" fill="#626c7a" font-family="IBM Plex Mono, monospace">${escapeHtml(firstDate)}</text>
+        <text x="${(w / 2).toFixed(0)}" y="${h - 6}" text-anchor="middle" font-size="10.5" fill="#626c7a" font-family="IBM Plex Mono, monospace">${escapeHtml(midDate)}</text>
+        <text x="${w - padR}" y="${h - 6}" text-anchor="end" font-size="10.5" fill="#626c7a" font-family="IBM Plex Mono, monospace">${escapeHtml(lastDate)}</text>
+      </svg>
+    `;
+  }
+
+  function renderExitInspector(p) {
+    if (!p) {
+      els.exitInspector.innerHTML = `<div class="empty-state">왼쪽 목록에서 보유 종목을 선택해 주세요.</div>`;
+      return;
+    }
+    const retClass = p.return_pct > 0 ? "is-up" : p.return_pct < 0 ? "is-down" : "";
+    const statusText = {
+      EXIT_ALERT: "🔴 청산·방어 경보",
+      TAKE_PROFIT: "🟡 분할 익절 구간",
+      HOLD: "🟢 보유 유지",
+    }[p.status] || p.status;
+
+    const signalDefs = [
+      ["stop_loss_hit", "절대 손절 이탈", "alert"],
+      ["trailing_stop_hit", "트레일링 스탑 이탈", "alert"],
+      ["below_ma20", "20일선 이탈", "alert"],
+      ["flow_reversal", "외인·기관 수급 반전", "alert"],
+      ["climax_volume", "고점 거래량 폭증 음봉", "alert"],
+      ["overhang_alert", "유증·CB 오버행 공시", "alert"],
+      ["time_stop_hit", "시간 손절 도달", "alert"],
+      ["take_profit_1_hit", "1차 분할 익절 (+18%↑)", "profit"],
+      ["take_profit_2_hit", "2차 분할 익절 (+40%↑)", "profit"],
+    ];
+
+    const signalHtml = signalDefs
+      .map(([key, label, kind]) => {
+        const active = Boolean(p.signals?.[key]);
+        const cls = active ? (kind === "alert" ? "is-alert" : "is-profit") : "is-ok";
+        const prefix = active ? (kind === "alert" ? "!" : "★") : "✓";
+        return `<span class="signal-pill ${cls}">${prefix} ${label}</span>`;
+      })
+      .join("");
+
+    const reasonsHtml = (p.reasons || []).map((r) => `<li>${escapeHtml(r)}</li>`).join("");
+
+    els.exitInspector.innerHTML = `
+      <div class="inspector-head">
+        <div>
+          <div class="inspector-title-row">
+            <h2 class="inspector-name">${escapeHtml(p.name)}</h2>
+            <span class="status-chip status-${escapeHtml(p.status)}">${statusText}</span>
+          </div>
+          <div class="inspector-meta">
+            <span class="mono">${escapeHtml(p.ticker)}</span>
+            <span>${escapeHtml(p.market)} · ${escapeHtml(p.sector)}</span>
+            <span>보유 ${p.holding_trading_days}거래일 (${escapeHtml(p.buy_date)})</span>
+          </div>
+        </div>
+        <a class="naver-link" href="${escapeHtml(p.naver_url)}" target="_blank" rel="noopener noreferrer">
+          네이버 증권 ↗
+        </a>
+      </div>
+
+      <div class="section-block no-border" style="margin-top: 14px;">
+        <div class="section-kicker">
+          <span>권고 액션</span>
+          <span class="mono ${retClass}" style="font-size:14px; font-weight:700;">${formatSignedPct(p.return_pct, 2)}</span>
+        </div>
+        <div style="font-weight:700; font-size:14.5px; color: var(--ink);">${escapeHtml(p.action_label)}</div>
+        <div class="kv-grid" style="margin-top: 10px;">
+          <div class="kv-cell"><span class="kv-label">평균 매수가</span><span class="kv-val">${formatInt(p.avg_buy_price)}원</span></div>
+          <div class="kv-cell"><span class="kv-label">현재가 (20일선)</span><span class="kv-val">${formatInt(p.current_price)} (${formatInt(Math.round(p.ma20))})</span></div>
+          <div class="kv-cell"><span class="kv-label">자동 방어 손절가</span><span class="kv-val is-up">${formatInt(p.suggested_stop_price)}원</span></div>
+        </div>
+      </div>
+
+      <div class="section-block">
+        <div class="section-kicker">
+          <span>종가 · 20일선 · 매수가 · 방어 손절가</span>
+          <span class="mono">고점 대비 ${formatSignedPct(p.drawdown_from_peak_pct, 1)}</span>
+        </div>
+        <div class="chart-box">
+          <div class="chart-legend">
+            <div class="legend-items">
+              <span class="legend-item"><span class="legend-swatch swatch-price"></span>종가</span>
+              <span class="legend-item"><span class="legend-swatch swatch-ma20"></span>20일선</span>
+              <span class="legend-item"><span class="legend-swatch swatch-buy"></span>매수가</span>
+              <span class="legend-item"><span class="legend-swatch swatch-stop"></span>손절가</span>
+            </div>
+            <span class="mono">5D ${formatEok(p.flow_5d_eok)}</span>
+          </div>
+          ${buildExitChartSvg(p)}
+        </div>
+      </div>
+
+      <div class="section-block">
+        <div class="section-kicker"><span>매도 시그널 점검 (9개 항목)</span></div>
+        <div class="signal-grid">${signalHtml}</div>
+      </div>
+
+      <div class="section-block">
+        <div class="section-kicker"><span>판정 근거</span></div>
+        <ul class="evidence-list">${reasonsHtml}</ul>
+        ${p.notes ? `<div class="risk-box" style="background: var(--surface-subtle); color: var(--ink-secondary); border: 1px solid var(--border);"><strong>내 매수 메모</strong><div>${escapeHtml(p.notes)}</div></div>` : ""}
+      </div>
+    `;
+  }
+
+  function renderExitMonitor(exitSnap) {
+    if (!exitSnap) {
+      els.exitModeBar.innerHTML = `<span>매도 시그널 스냅샷이 아직 없습니다. <code>data/watchlist.json</code>에 보유 종목을 등록해 주세요.</span>`;
+      els.exitTbody.innerHTML = `<tr><td colspan="6" class="empty-state">등록된 보유 종목이 없습니다.</td></tr>`;
+      els.exitInspector.innerHTML = `<div class="empty-state">data/watchlist.json에 종목코드와 매수가를 등록하면 매일 자동 점검됩니다.</div>`;
+      return;
+    }
+
+    const { meta, positions } = exitSnap;
+    const isLive = meta.data_mode === "live";
+    if (meta.exit_alert_count > 0) {
+      els.exitTabBadge.textContent = String(meta.exit_alert_count);
+      els.exitTabBadge.hidden = false;
+    } else {
+      els.exitTabBadge.hidden = true;
+    }
+
+    els.exitModeBar.innerHTML = isLive
+      ? `<span><strong>LIVE 매도 레이더</strong> (${escapeHtml(meta.market_date)} 기준) — <code>data/watchlist.json</code> 보유 종목 자동 점검 결과입니다.</span><span class="mono">Sources: ${(meta.data_sources || []).join(" · ")}</span>`
+      : `<span><strong>SAMPLE 미리보기</strong> — 실제 보유 종목을 감시하려면 GitHub 저장소의 <code>data/watchlist.json</code>에 종목코드·매수가를 등록하세요.</span><span class="mono">exit schema v${escapeHtml(exitSnap.schema_version)}</span>`;
+
+    const kpis = [
+      { label: "전체 보유 종목", value: `${meta.total_positions}개`, sub: `${meta.market_date} 종가 기준`, cls: "" },
+      { label: "🔴 청산·방어 경보", value: `${meta.exit_alert_count}개`, sub: "20일선·손절·수급·오버행", cls: "is-up" },
+      { label: "🟡 분할 익절 구간", value: `${meta.take_profit_count}개`, sub: "1차(+18%↑) · 2차(+40%↑)", cls: "" },
+      { label: "🟢 보유 유지", value: `${meta.hold_count}개`, sub: "추세·수급 정상 유지", cls: "is-pass" },
+    ];
+    els.exitKpis.innerHTML = kpis
+      .map(
+        (k) => `
+          <div class="kpi-card">
+            <div class="kpi-label">${escapeHtml(k.label)}</div>
+            <div class="kpi-value ${k.cls}">${escapeHtml(k.value)}</div>
+            <div class="kpi-sub">${escapeHtml(k.sub)}</div>
+          </div>
+        `
+      )
+      .join("");
+
+    if (!positions.length) {
+      els.exitTbody.innerHTML = `<tr><td colspan="6" class="empty-state">data/watchlist.json에 등록된 보유 종목이 없습니다.</td></tr>`;
+      renderExitInspector(null);
+      return;
+    }
+
+    if (!positions.some((p) => p.ticker === state.selectedExitTicker)) {
+      state.selectedExitTicker = positions[0].ticker;
+    }
+
+    const shortStatus = { EXIT_ALERT: "🔴 경보", TAKE_PROFIT: "🟡 익절", HOLD: "🟢 유지" };
+    els.exitTbody.innerHTML = positions
+      .map((p) => {
+        const isSelected = p.ticker === state.selectedExitTicker;
+        const retClass = p.return_pct > 0 ? "is-up" : p.return_pct < 0 ? "is-down" : "";
+        const flow5Class = p.flow_5d_eok > 0 ? "is-up" : p.flow_5d_eok < 0 ? "is-down" : "";
+        return `
+          <tr class="${isSelected ? "is-selected" : ""}" data-exit-ticker="${escapeHtml(p.ticker)}">
+            <td><span class="status-chip status-${escapeHtml(p.status)}">${shortStatus[p.status] || p.status}</span></td>
+            <td>
+              <div class="stock-title"><span>${escapeHtml(p.name)}</span></div>
+              <div class="stock-sub">
+                <span class="market-badge">${escapeHtml(p.market)}</span>
+                <span class="mono">${escapeHtml(p.ticker)}</span>
+                <span>· ${escapeHtml(p.sector)}</span>
+              </div>
+            </td>
+            <td class="align-right">
+              <div class="price-main">${formatInt(p.current_price)}원</div>
+              <div class="flow-sub">매수 ${formatInt(p.avg_buy_price)}원</div>
+            </td>
+            <td class="align-right">
+              <div class="price-main ${retClass}">${formatSignedPct(p.return_pct, 2)}</div>
+              <div class="flow-sub">고점 ${formatSignedPct(p.drawdown_from_peak_pct, 1)}</div>
+            </td>
+            <td class="align-right">
+              <div class="price-main ${flow5Class}">${formatEok(p.flow_5d_eok)}</div>
+              <div class="flow-sub">20D ${formatEok(p.flow_20d_eok)}</div>
+            </td>
+            <td class="align-right">
+              <div class="price-main">${formatInt(p.suggested_stop_price)}원</div>
+              <div class="flow-sub">20일선 ${formatInt(Math.round(p.ma20))}</div>
+            </td>
+          </tr>
+        `;
+      })
+      .join("");
+
+    const selected = positions.find((p) => p.ticker === state.selectedExitTicker) || positions[0];
+    renderExitInspector(selected);
+  }
+
   function bindEvents() {
     document.querySelectorAll(".tab-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -535,6 +809,7 @@
         });
         const captions = {
           radar: "종목을 클릭하면 오른쪽에서 바닥 수급 차트와 선정 근거를 확인할 수 있습니다.",
+          exit: "보유 종목의 🟢 유지 / 🟡 분할 익절 / 🔴 20일선·수급·오버행 경보를 매일 장 마감 후 자동 점검합니다.",
           retro: "52주 신고가 성공군과 저가 정체 대조군의 바닥 구간 차이를 비교한 변별력 지표입니다.",
           strategy: "docs/SPEC.md에 정의된 4단계 필터 및 100점 배점 기준입니다.",
         };
@@ -547,6 +822,13 @@
       if (!row) return;
       state.selectedTicker = row.dataset.ticker;
       renderCandidatesTable();
+    });
+
+    els.exitTbody.addEventListener("click", (e) => {
+      const row = e.target.closest("tr[data-exit-ticker]");
+      if (!row) return;
+      state.selectedExitTicker = row.dataset.exitTicker;
+      renderExitMonitor(state.exitSnapshot);
     });
 
     els.searchInput.addEventListener("input", (e) => {
@@ -578,12 +860,14 @@
   async function init() {
     bindEvents();
     try {
-      const { data } = await loadSnapshot();
+      const [{ data }, exitLoaded] = await Promise.all([loadSnapshot(), loadExitSnapshot()]);
       state.snapshot = data;
+      state.exitSnapshot = exitLoaded?.data || null;
       renderHeaderAndBanner(data);
       renderFunnel(data);
       renderCandidatesTable();
       renderRetrospective(data);
+      renderExitMonitor(state.exitSnapshot);
     } catch (err) {
       els.modeTag.textContent = "LOAD ERROR";
       els.modeMessage.textContent = err.message;

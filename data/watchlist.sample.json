@@ -1,0 +1,41 @@
+{
+  "schema_version": "1.0.0",
+  "positions": [
+    {
+      "ticker": "102710",
+      "name": "이엔에프테크놀로지",
+      "avg_buy_price": 34200,
+      "buy_date": "2026-11-24",
+      "shares": 100,
+      "stop_loss_pct": -8.0,
+      "take_profit_1_pct": 18.0,
+      "take_profit_2_pct": 40.0,
+      "trailing_stop_pct": -11.0,
+      "notes": "샘플: 1차 분할 익절 구간 도달 예시"
+    },
+    {
+      "ticker": "139480",
+      "name": "이마트",
+      "avg_buy_price": 66500,
+      "buy_date": "2026-12-08",
+      "shares": 50,
+      "stop_loss_pct": -8.0,
+      "take_profit_1_pct": 18.0,
+      "take_profit_2_pct": 40.0,
+      "trailing_stop_pct": -11.0,
+      "notes": "샘플: 건강한 보유 유지 예시"
+    },
+    {
+      "ticker": "096530",
+      "name": "씨젠",
+      "avg_buy_price": 28600,
+      "buy_date": "2026-12-01",
+      "shares": 120,
+      "stop_loss_pct": -8.0,
+      "take_profit_1_pct": 18.0,
+      "take_profit_2_pct": 40.0,
+      "trailing_stop_pct": -11.0,
+      "notes": "샘플: 20일선 이탈 + 수급 반전 경보 예시"
+    }
+  ]
+}
