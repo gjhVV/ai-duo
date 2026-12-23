@@ -150,6 +150,7 @@ jobs:
           python -m k_bottom_radar ml-train \
             --snapshot data/radar_snapshot.json \
             --ledger data/history/picks_ledger.jsonl \
+            --bootstrap-ledger data/history/bootstrap_ledger.jsonl \
             --model data/ml/model_active.json \
             --output data/ml_snapshot.json
           python -m k_bottom_radar validate-ml --input data/ml_snapshot.json
@@ -277,9 +278,16 @@ jobs:
               )
               if val.get("oos_samples", 0) > 0:
                   print(
-                      f"- **Walk-Forward 검증 (OOS {val['oos_samples']}건)**: ML 60D 승률 `{val['ml_oos_hit_rate_60d_pct']:.1f}%` vs 규칙 `{val['rule_oos_hit_rate_60d_pct']:.1f}%` (Brier `{val['brier_score']:.3f}`)"
+                      f"- **Walk-Forward 검증 (학습 {val['train_samples']}건 / OOS {val['oos_samples']}건)**: ML 60D 승률 `{val['ml_oos_hit_rate_60d_pct']:.1f}%` (평균 `{val['ml_oos_avg_return_60d_pct']:+.2f}%`) vs 규칙 `{val['rule_oos_hit_rate_60d_pct']:.1f}%` (평균 `{val['rule_oos_avg_return_60d_pct']:+.2f}%`) · Brier `{val['brier_score']:.3f}`"
                   )
               print(f"- **판정 사유**: {mm['promotion_reason']}")
+              feats = [f for f in ml.get("feature_importances", []) if abs(float(f.get("weight", 0.0))) > 1e-6]
+              if feats:
+                  top_feats = ", ".join(
+                      f"{f['label']} `{float(f['weight']):+.2f}`"
+                      for f in feats[:3]
+                  )
+                  print(f"- **핵심 학습 팩터 Top 3**: {top_feats}")
               preds = ml.get("predictions", [])
               if preds:
                   top_preds = ", ".join(
