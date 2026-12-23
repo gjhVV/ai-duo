@@ -290,6 +290,32 @@ def test_naver_profile_keeps_integration_values_when_annual_finance_fails() -> N
     assert profile["op_margin_pct"] == 6.2
 
 
+def test_naver_profile_fetches_basic_for_missing_integration_industry() -> None:
+    class FakeClient:
+        def __init__(self) -> None:
+            self.urls: list[str] = []
+
+        def get_json(self, url: str, **kwargs: Any) -> Any:
+            self.urls.append(url)
+            if url.endswith("/integration"):
+                return {"stockInfo": {"stockName": "샘플바이오"}}
+            if url.endswith("/finance/annual"):
+                return {"financeInfo": {}}
+            if url.endswith("/basic"):
+                return {"basicInfo": {"wicsIndustryName": "생명과학"}}
+            raise AssertionError(f"unexpected URL: {url}")
+
+    client = FakeClient()
+    profile = NaverCollector(client=client).get_stock_profile("1234")
+
+    assert profile["sector"] == "생명과학"
+    assert client.urls == [
+        "https://m.stock.naver.com/api/stock/001234/integration",
+        "https://m.stock.naver.com/api/stock/001234/finance/annual",
+        "https://m.stock.naver.com/api/stock/001234/basic",
+    ]
+
+
 def test_naver_finance_annual_parses_columns_keys_and_consensus_forecasts() -> None:
     class FakeClient:
         def get_json(self, url: str, **kwargs: Any) -> Any:

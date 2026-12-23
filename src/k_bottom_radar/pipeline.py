@@ -325,8 +325,22 @@ def _build_stock_features(
 
 def _assign_sector_context(entries: Sequence[dict[str, Any]]) -> None:
     sectors: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    unclassified: list[dict[str, Any]] = []
     for entry in entries:
-        sectors[str(entry["stock"].get("sector") or "업종 미분류")].append(entry)
+        sector = str(entry["stock"].get("sector") or "업종 미분류").strip()
+        if not sector or sector == "업종 미분류":
+            unclassified.append(entry)
+        else:
+            sectors[sector].append(entry)
+    for entry in unclassified:
+        stock = entry["stock"]
+        stock["sector_context"] = {
+            "leader_name": "업종 미분류",
+            "leader_ticker": str(stock["ticker"]).zfill(6),
+            "leader_dist_52w_high_pct": -100.0,
+            "catchup_gap_pct": 0.0,
+            "sector_high_count": 0,
+        }
     for sector_entries in sectors.values():
         leader = max(
             sector_entries,
@@ -514,6 +528,36 @@ def _selected_markets(markets: str | Iterable[str]) -> tuple[str, ...]:
     return selected
 
 
+def _market_allocations(
+    markets: Sequence[str], max_stocks: int | None
+) -> dict[str, int] | None:
+    if max_stocks is None:
+        return None
+    if len(markets) <= 1:
+        return {market: max_stocks for market in markets}
+    base, remainder = divmod(max_stocks, len(markets))
+    return {
+        market: base + (1 if index < remainder else 0)
+        for index, market in enumerate(markets)
+    }
+
+
+def _sample_market_master(
+    master: Sequence[dict[str, Any]], markets: Sequence[str], max_stocks: int | None
+) -> list[dict[str, Any]]:
+    allocations = _market_allocations(markets, max_stocks)
+    if allocations is None:
+        return list(master)
+    sampled: list[dict[str, Any]] = []
+    for market in markets:
+        limit = allocations[market]
+        if limit <= 0:
+            continue
+        rows = [row for row in master if str(row.get("market", "")).upper() == market]
+        sampled.extend(rows[:limit])
+    return sampled
+
+
 def _latest_market_master(krx: KRXCollector, requested: date | None) -> tuple[date, list[dict[str, Any]]]:
     if requested is not None:
         master = krx.get_market_master(requested)
@@ -611,23 +655,38 @@ def build_live_bundle(
     if source == "krx":
         assert krx is not None
         end_day, all_master = _latest_market_master(krx, requested_day)
-        master = [
+        selected_master = [
             dict(row)
             for row in all_master
             if str(row.get("market", "")).upper() in selected_markets
         ]
+        master = _sample_market_master(selected_master, selected_markets, max_stocks)
     else:
         end_day = requested_day or date.today()
-        listing_options: dict[str, Any] = {}
-        if max_stocks is not None:
-            listing_options["max_pages"] = max(1, math.ceil(max_stocks / 100))
-        master = [
-            dict(row)
-            for row in naver.get_market_master(end_day, selected_markets, **listing_options)
-            if str(row.get("market", "")).upper() in selected_markets
-        ]
-    if max_stocks is not None:
-        master = master[:max_stocks]
+        allocations = _market_allocations(selected_markets, max_stocks)
+        if allocations is not None and len(selected_markets) > 1:
+            master = []
+            for market in selected_markets:
+                per_market_limit = allocations[market]
+                if per_market_limit <= 0:
+                    continue
+                listing_options = {"max_pages": max(1, math.ceil(per_market_limit / 100))}
+                rows = naver.get_market_master(end_day, (market,), **listing_options)
+                market_rows = [
+                    dict(row) for row in rows
+                    if str(row.get("market", "")).upper() == market
+                ]
+                master.extend(market_rows[:per_market_limit])
+        else:
+            listing_options: dict[str, Any] = {}
+            if max_stocks is not None:
+                listing_options["max_pages"] = max(1, math.ceil(max_stocks / 100))
+            all_master = [
+                dict(row)
+                for row in naver.get_market_master(end_day, selected_markets, **listing_options)
+                if str(row.get("market", "")).upper() in selected_markets
+            ]
+            master = _sample_market_master(all_master, selected_markets, max_stocks)
     if not master:
         raise ValueError(f"the selected markets contain no {source.upper()} listings")
 
@@ -635,11 +694,15 @@ def build_live_bundle(
         naver_by_ticker = {str(row["ticker"]).zfill(6): row for row in master}
     else:
         naver_by_ticker: dict[str, dict[str, Any]] = {}
+        allocations = _market_allocations(selected_markets, max_stocks)
         for market in selected_markets:
+            per_market_limit = allocations[market] if allocations is not None else None
+            if per_market_limit is not None and per_market_limit <= 0:
+                continue
             try:
                 listing_options: dict[str, Any] = {"cache_date": end_day}
-                if max_stocks is not None:
-                    listing_options["max_pages"] = max(1, math.ceil(max_stocks / 100))
+                if per_market_limit is not None:
+                    listing_options["max_pages"] = max(1, math.ceil(per_market_limit / 100))
                 for row in naver.get_market_stocks(market, **listing_options):
                     if isinstance(row, Mapping) and row.get("ticker"):
                         naver_by_ticker[str(row["ticker"]).zfill(6)] = dict(row)

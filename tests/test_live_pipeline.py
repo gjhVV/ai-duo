@@ -8,6 +8,7 @@ from k_bottom_radar.models import RadarSnapshot
 from k_bottom_radar.pipeline import (
     WON_PER_EOK,
     _build_stock_features,
+    _assign_sector_context,
     _daily_rows,
     build_live_bundle,
 )
@@ -92,11 +93,13 @@ class MockKRXCollector:
 class MockNaverCollector:
     def __init__(self) -> None:
         self.market_master_calls: list[dict[str, object]] = []
+        self.fail_profile_ticker: str | None = "000003"
+        self.data_collector = MockKRXCollector()
 
     def get_market_stocks(self, market: str, *, cache_date: date, max_pages: int = 1000) -> list[dict]:
         return [
             {"ticker": ticker, "name": spec["name"], "market": spec["market"], "sector": "반도체", "change_1d_pct": 2.1}
-            for ticker, spec in MockKRXCollector().specs.items()
+            for ticker, spec in self.data_collector.specs.items()
             if spec["market"] == market
         ]
 
@@ -105,24 +108,24 @@ class MockNaverCollector:
     ) -> list[dict]:
         self.market_master_calls.append({"market_date": market_date, "markets": markets, "max_pages": max_pages})
         return [
-            {**row, "market_cap": MockKRXCollector().specs[row["ticker"]]["cap"] * WON_PER_EOK}
+            {**row, "market_cap": self.data_collector.specs[row["ticker"]]["cap"] * WON_PER_EOK}
             for market in markets
             for row in self.get_market_stocks(market, cache_date=market_date)
         ]
 
     def get_daily_market_data(self, ticker: str, start_date: date, end_date: date) -> list[dict]:
-        return MockKRXCollector().get_daily_market_data(ticker, start_date, end_date)
+        return self.data_collector.get_daily_market_data(ticker, start_date, end_date)
 
     def get_investor_trading_value(self, ticker: str, start_date: date, end_date: date) -> list[dict]:
-        return MockKRXCollector().get_investor_trading_value(ticker, start_date, end_date)
+        return self.data_collector.get_investor_trading_value(ticker, start_date, end_date)
 
     def get_index_daily_market_data(self, market: str, start_date: date, end_date: date) -> list[dict]:
-        return MockKRXCollector().get_index_daily_market_data(market, start_date, end_date)
+        return self.data_collector.get_index_daily_market_data(market, start_date, end_date)
 
     def get_stock_profile(self, ticker: str, *, cache_date: date) -> dict:
-        if ticker == "000003":
+        if ticker == self.fail_profile_ticker:
             raise RuntimeError("mock profile parse failure")
-        spec = MockKRXCollector().specs[ticker]
+        spec = self.data_collector.specs[ticker]
         return {
             "ticker": ticker,
             "name": spec["name"],
@@ -153,7 +156,7 @@ def test_mock_live_pipeline_builds_contract_snapshot_and_backtest() -> None:
     # a stale false flag while its price and cumulative-flow series diverge.
     follower_stock["flow_20d"]["divergence_detected"] = False
 
-    snapshot = cli._build_snapshot(bundle)
+    snapshot = cli._build_snapshot(bundle, min_score=0)
 
     assert isinstance(snapshot, RadarSnapshot)
     assert snapshot.meta.data_mode == "live"
@@ -163,7 +166,7 @@ def test_mock_live_pipeline_builds_contract_snapshot_and_backtest() -> None:
     assert bundle["reference_observations"]
     assert bundle["backtest_periods"]
     assert snapshot.backtest.sample_picks > 0
-    assert {candidate.ticker for candidate in snapshot.candidates} == {"000001", "000002"}
+    assert {candidate.ticker for candidate in snapshot.candidates} == {"000002"}
 
     follower = next(candidate for candidate in snapshot.candidates if candidate.ticker == "000002")
     assert follower.market_cap_eok == 1_000  # KRX won -> 억 conversion.
@@ -194,6 +197,7 @@ def test_live_cli_passes_options_and_writes_valid_snapshot(tmp_path, monkeypatch
             "run", "--live", "--date", MARKET_DATE.isoformat(), "--markets", "KOSPI,KOSDAQ",
             "--max-stocks", "3", "--cache-dir", str(tmp_path / "cache"), "--disable-dart",
             "--source", "naver",
+            "--min-score", "0",
             "--output", str(output),
         ]
     )
@@ -209,7 +213,8 @@ def test_live_cli_passes_options_and_writes_valid_snapshot(tmp_path, monkeypatch
     assert snapshot.meta.data_mode == "live"
     assert snapshot.meta.data_sources == ["naver_stock_api"]
     assert naver.market_master_calls[0]["max_pages"] == 1
-    assert len(snapshot.candidates) == 2
+    assert len(snapshot.candidates) == 1
+    assert snapshot.candidates[0].ticker == "000002"
     assert "Skipping 000003" in caplog.text
     assert "Stage 1 exclusions=" in capsys.readouterr().err
 
@@ -229,13 +234,66 @@ def test_auto_live_pipeline_uses_naver_only_without_krx_credentials(tmp_path, mo
         config=RadarConfig(cache_dir=tmp_path / "cache", opendart_api_key=None),
     )
 
-    snapshot = cli._build_snapshot(bundle)
+    snapshot = cli._build_snapshot(bundle, min_score=0)
 
     assert bundle["collection_stats"]["source"] == "naver"
     assert snapshot.meta.data_sources == ["naver_stock_api"]
     assert snapshot.meta.data_mode == "live"
     assert snapshot.meta.universe_count == 3
-    assert len(snapshot.candidates) == 2
+    assert {candidate.ticker for candidate in snapshot.candidates} == {"000002"}
+
+
+def test_unclassified_stocks_do_not_get_a_fake_sector_gap() -> None:
+    entries = [
+        {"stock": {"ticker": ticker, "name": ticker, "sector": "업종 미분류",
+                   "market_cap_eok": cap, "dist_from_52w_low_pct": low,
+                   "dist_from_52w_high_pct": high}}
+        for ticker, cap, low, high in (("000001", 10_000, 200, -2), ("000002", 500, 20, -30))
+    ]
+
+    _assign_sector_context(entries)
+
+    for entry in entries:
+        context = entry["stock"]["sector_context"]
+        assert context["leader_ticker"] == entry["stock"]["ticker"]
+        assert context["sector_high_count"] == 0
+        assert context["catchup_gap_pct"] == 0.0
+
+
+def test_naver_live_sampling_balances_max_stocks_across_markets() -> None:
+    krx = MockKRXCollector()
+    krx.specs["000004"] = {
+        "name": "추가코스닥", "market": "KOSDAQ", "low": 60, "price": 90, "high": 120, "cap": 700
+    }
+    naver = MockNaverCollector()
+    naver.fail_profile_ticker = None
+    naver.data_collector = krx
+
+    bundle = build_live_bundle(
+        naver_collector=naver,
+        market_date=MARKET_DATE,
+        markets="KOSPI,KOSDAQ",
+        max_stocks=4,
+        source="naver",
+        config=RadarConfig(opendart_api_key=None),
+    )
+
+    assert bundle["universe_count"] == 4
+    assert {market: sum(stock["market"] == market for stock in bundle["stocks"])
+            for market in ("KOSPI", "KOSDAQ")} == {"KOSPI": 2, "KOSDAQ": 2}
+    assert [call["markets"] for call in naver.market_master_calls] == [("KOSPI",), ("KOSDAQ",)]
+    assert [call["max_pages"] for call in naver.market_master_calls] == [1, 1]
+
+    build_live_bundle(
+        naver_collector=naver,
+        market_date=MARKET_DATE,
+        markets="KOSPI,KOSDAQ",
+        max_stocks=200,
+        source="naver",
+        config=RadarConfig(opendart_api_key=None),
+    )
+
+    assert [call["max_pages"] for call in naver.market_master_calls[2:]] == [1, 1]
 
 
 def test_auto_live_pipeline_falls_back_to_naver_after_krx_failure(tmp_path, monkeypatch, caplog) -> None:
