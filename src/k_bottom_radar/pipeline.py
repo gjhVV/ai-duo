@@ -351,11 +351,16 @@ def _assign_sector_context(entries: Sequence[dict[str, Any]]) -> None:
             "sector_high_count": 0,
         }
     for sector_entries in sectors.values():
+        strong_near_high = [
+            item for item in sector_entries
+            if float(item["stock"].get("dist_from_52w_high_pct", -100)) >= -15.0
+        ]
+        leader_pool = strong_near_high or sector_entries
         leader = max(
-            sector_entries,
+            leader_pool,
             key=lambda item: (
                 int(item["stock"].get("market_cap_eok", 0)),
-                float(item["stock"].get("dist_from_52w_low_pct", 0)),
+                float(item["stock"].get("dist_from_52w_high_pct", -100)),
             ),
         )
         leader_stock = leader["stock"]
@@ -363,18 +368,36 @@ def _assign_sector_context(entries: Sequence[dict[str, Any]]) -> None:
             float(item["stock"].get("dist_from_52w_high_pct", -100)) >= -5
             for item in sector_entries
         )
-        leader_low = float(leader_stock.get("dist_from_52w_low_pct", 0))
         leader_high = float(leader_stock.get("dist_from_52w_high_pct", -100))
+        leader_pos = _relative_52w_position(leader_stock)
         for entry in sector_entries:
             stock = entry["stock"]
-            own_low = float(stock.get("dist_from_52w_low_pct", 0))
+            own_pos = _relative_52w_position(stock)
             stock["sector_context"] = {
                 "leader_name": str(leader_stock["name"]),
                 "leader_ticker": str(leader_stock["ticker"]).zfill(6),
                 "leader_dist_52w_high_pct": round(leader_high, 4),
-                "catchup_gap_pct": round(max(0.0, leader_low - own_low), 4),
+                "catchup_gap_pct": round(min(100.0, max(0.0, leader_pos - own_pos)), 2),
                 "sector_high_count": high_count,
             }
+
+
+def _relative_52w_position(stock: Mapping[str, Any]) -> float:
+    """Return the current price's clamped position within its 52-week range."""
+    price = _finite(stock.get("current_price"), 1.0) or 1.0
+    low = _finite(stock.get("week52_low"))
+    high = _finite(stock.get("week52_high"))
+    if low is None or low <= 0:
+        distance = _finite(stock.get("dist_from_52w_low_pct"))
+        ratio = 1.0 + (distance or 0.0) / 100.0
+        low = price / ratio if ratio > 0 else None
+    if high is None or high <= 0:
+        distance = _finite(stock.get("dist_from_52w_high_pct"))
+        ratio = 1.0 + (distance or 0.0) / 100.0
+        high = price / ratio if ratio > 0 else None
+    if low is None or high is None or high <= low:
+        return 0.0
+    return min(100.0, max(0.0, (price - low) / (high - low) * 100.0))
 
 
 def _passes_candidate_cutoffs(
@@ -968,6 +991,45 @@ def build_live_bundle(
     for key, count in observed_exclusions.items():
         exclusions[key] += count
     _assign_sector_context(entries)
+
+    # Quarterly financials only help the Stage 4 score. Fetch them for stocks
+    # that already pass Stage 1 and can plausibly reach the configured final
+    # score after the maximum 12-point earnings uplift.
+    quarter_method = getattr(naver, "get_quarterly_financial_metrics", None)
+    if callable(quarter_method):
+        score_floor = active_config.min_candidate_score if min_score is None else min_score
+        pre_quarter_floor = max(0.0, score_floor - 15.0)
+        for entry in entries:
+            stock = entry["stock"]
+            analysis = score_candidate(stock, active_config)
+            if not analysis["passed"]:
+                continue
+            if not _passes_candidate_cutoffs(
+                stock, float(analysis["total_score"]), active_config, min_score=pre_quarter_floor
+            ):
+                continue
+            if not passes_smart_flow_cutoff(stock, active_config):
+                continue
+            try:
+                quarterly = quarter_method(stock["ticker"], cache_date=end_day)
+            except Exception:
+                # The quarterly endpoint is enrichment only; annual profile
+                # values and the existing candidate remain usable on failure.
+                continue
+            if not isinstance(quarterly, Mapping):
+                continue
+            margin_change = _finite(quarterly.get("op_margin_change_qoq_pct"))
+            if margin_change is not None:
+                stock["op_margin_change_qoq_pct"] = margin_change
+                entry["profile"]["op_margin_change_qoq_pct"] = margin_change
+            quarterly_turnaround = bool(quarterly.get("quarterly_turnaround"))
+            stock["quarterly_turnaround"] = quarterly_turnaround
+            stock["earnings_turnaround"] = bool(
+                stock.get("earnings_turnaround") or quarterly_turnaround
+            )
+            entry["profile"]["quarterly_turnaround"] = quarterly_turnaround
+            entry["profile"]["earnings_turnaround"] = stock["earnings_turnaround"]
+
     reference_observations = [
         observation for entry in entries
         if (observation := _reference_observation(entry)) is not None

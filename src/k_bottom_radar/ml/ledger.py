@@ -17,6 +17,37 @@ class DailyMarketCollector(Protocol):
     ) -> list[dict[str, Any]]: ...
 
 
+def score_future_bars(entry_price: float, rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Score normalized bars strictly after entry with the shared TP/stop rule."""
+    if entry_price <= 0 or len(rows) < 60:
+        raise ValueError("60 future bars and a positive entry price are required")
+    first20 = rows[19]
+    rows60 = rows[:60]
+    close20 = float(first20["close"])
+    close60 = float(rows60[59]["close"])
+    max_price = max(float(row.get("high", row["close"])) for row in rows60)
+    min_price = min(float(row.get("low", row["close"])) for row in rows60)
+    stop = entry_price * 0.92
+    target = entry_price * 1.18
+    hit_target_before_stop = False
+    for row in rows60:
+        low = float(row.get("low", row["close"]))
+        high = float(row.get("high", row["close"]))
+        if low <= stop:
+            break
+        if high >= target:
+            hit_target_before_stop = True
+            break
+    return60 = (close60 / entry_price - 1) * 100
+    return {
+        "return_20d_pct": round((close20 / entry_price - 1) * 100, 4),
+        "return_60d_pct": round(return60, 4),
+        "max_return_60d_pct": round((max_price / entry_price - 1) * 100, 4),
+        "min_return_60d_pct": round((min_price / entry_price - 1) * 100, 4),
+        "hit_tp1_60d": bool(hit_target_before_stop or return60 >= 10.0),
+    }
+
+
 def _candidate_features(candidate: Any) -> MLFeatureVector:
     flow = candidate.flow_20d
     sector = candidate.sector_context
@@ -150,28 +181,15 @@ def evaluate_ledger_outcomes(
             entry = entries[index]
             changed = True
         if entry.return_60d_pct is None and len(future_rows) >= 60:
-            rows60 = [row for _, row in future_rows[:60]]
-            close60 = float(rows60[59]["close"])
-            max_price = max(float(row.get("high", row["close"])) for row in rows60)
-            min_price = min(float(row.get("low", row["close"])) for row in rows60)
-            stop = entry.entry_price * 0.92
-            target = entry.entry_price * 1.18
-            hit_target_before_stop = False
-            for row in rows60:
-                low = float(row.get("low", row["close"]))
-                high = float(row.get("high", row["close"]))
-                if low <= stop:
-                    break
-                if high >= target:
-                    hit_target_before_stop = True
-                    break
-            return60 = (close60 / entry.entry_price - 1) * 100
+            outcome = score_future_bars(
+                entry.entry_price, [row for _, row in future_rows[:60]]
+            )
             entries[index] = entry.model_copy(
                 update={
-                    "return_60d_pct": round(return60, 4),
-                    "max_return_60d_pct": round((max_price / entry.entry_price - 1) * 100, 4),
-                    "min_return_60d_pct": round((min_price / entry.entry_price - 1) * 100, 4),
-                    "hit_tp1_60d": bool(hit_target_before_stop or return60 >= 10.0),
+                    "return_60d_pct": outcome["return_60d_pct"],
+                    "max_return_60d_pct": outcome["max_return_60d_pct"],
+                    "min_return_60d_pct": outcome["min_return_60d_pct"],
+                    "hit_tp1_60d": outcome["hit_tp1_60d"],
                     "evaluated_60d_at": future_rows[59][0],
                 }
             )

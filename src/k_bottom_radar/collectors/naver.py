@@ -358,6 +358,57 @@ def _finance_metrics(payload: Any) -> dict[str, Any]:
     return values
 
 
+def _quarter_finance_metrics(payload: Any) -> dict[str, Any]:
+    """Extract recent confirmed-quarter operating margin and profit turn."""
+    finance_info = _find(payload, ("financeInfo",))
+    if not isinstance(finance_info, Mapping):
+        return {}
+    titles, column_keys, actual_indices = _finance_columns(finance_info)
+    row_list = _direct_value(finance_info, ("rowList", "rows", "financeRows"))
+    if not isinstance(row_list, list) or len(actual_indices) < 2:
+        return {}
+    margin_row: Mapping[str, Any] | None = None
+    profit_row: Mapping[str, Any] | None = None
+    for row in row_list:
+        if not isinstance(row, Mapping):
+            continue
+        label = _key(_finance_label(_direct_value(row, ("title", "label", "name", "itemName", "code"))))
+        if "영업이익률" in label or "operatingprofitmargin" in label:
+            margin_row = row
+        elif (
+            ("영업이익" in label or "operatingprofit" in label)
+            and "률" not in label and "margin" not in label
+        ):
+            profit_row = row
+    prior_index, latest_index = actual_indices[-2:]
+    prior_margin = (
+        _number(_finance_row_value(margin_row, titles, prior_index, column_keys))
+        if margin_row else None
+    )
+    latest_margin = (
+        _number(_finance_row_value(margin_row, titles, latest_index, column_keys))
+        if margin_row else None
+    )
+    prior_profit = (
+        _number(_finance_row_value(profit_row, titles, prior_index, column_keys))
+        if profit_row else None
+    )
+    latest_profit = (
+        _number(_finance_row_value(profit_row, titles, latest_index, column_keys))
+        if profit_row else None
+    )
+    return {
+        "op_margin_change_qoq_pct": (
+            round(latest_margin - prior_margin, 4)
+            if latest_margin is not None and prior_margin is not None else None
+        ),
+        "quarterly_turnaround": bool(
+            latest_profit is not None and prior_profit is not None
+            and latest_profit > 0 and prior_profit < 0
+        ),
+    }
+
+
 def _sector_name(payload: Any) -> Any | None:
     stock_info = _find(payload, ("stockInfo",))
     compare_info = _find(payload, ("industryCompareInfo", "industryInfo"))
@@ -855,3 +906,15 @@ class NaverCollector:
                 _find(payload, ("marketValue", "marketCap", "시가총액"))
             ),
         }
+
+    def get_quarterly_financial_metrics(
+        self, ticker: str, *, cache_date: date | None = None
+    ) -> dict[str, Any]:
+        """Fetch weekly-cached quarterly operating margin and turnaround data."""
+        code = str(ticker).zfill(6)
+        payload = self.client.get_json(
+            f"{self.base_url}/stock/{code}/finance/quarter",
+            namespace="naver-finance-quarter",
+            cache_date=iso_week_cache_date(cache_date),
+        )
+        return _quarter_finance_metrics(payload)

@@ -290,6 +290,8 @@ def train_and_predict(
     bootstrap_entries: Sequence[LedgerEntry] = (),
     min_train_samples: int = 30,
     min_oos_samples: int = 10,
+    min_live_only_samples: int = 60,
+    min_oos_selected: int = 3,
     l2_reg: float = 1.0,
 ) -> MLSnapshot:
     """Train a challenger, evaluate its chronological holdout, and promote safely."""
@@ -303,7 +305,11 @@ def train_and_predict(
     ]
     bootstrap = [entry for entry in bootstrap_entries if entry.return_60d_pct is not None]
     actual_keys = {(entry.market_date, entry.ticker) for entry in actual}
-    resolved = sorted([*actual, *bootstrap], key=lambda entry: (entry.market_date, entry.ticker))
+    live_only_mode = len(actual) >= min_live_only_samples
+    resolved = sorted(
+        actual if live_only_mode else [*actual, *bootstrap],
+        key=lambda entry: (entry.market_date, entry.ticker),
+    )
     train_rows, oos_rows = split_walk_forward(resolved)
     stats = compute_ledger_stats(list(entries))
 
@@ -344,12 +350,13 @@ def train_and_predict(
     challenger_probabilities = fit.predict_proba(oos_values)
     ml_hit, rule_hit, ml_return, rule_return, brier = _metric_summary(oos_rows, challenger_probabilities)
     meets_rule = ml_hit >= rule_hit and ml_return >= rule_return
+    ml_selected_count = int(np.count_nonzero(challenger_probabilities >= 0.5))
 
     champion_metrics_ok = True
-    champion_hit = champion_return = champion_brier = 0.0
+    champion_return = champion_brier = 0.0
     if champion:
         champ_probabilities = _fit_from_artifact(champion).predict_proba(oos_values)
-        champion_hit, _, champion_return, _, champion_brier = _metric_summary(oos_rows, champ_probabilities)
+        _, _, champion_return, _, champion_brier = _metric_summary(oos_rows, champ_probabilities)
         champion_metrics_ok = ml_return >= champion_return and brier <= champion_brier
 
     validation = MLValidationSummary(
@@ -361,7 +368,21 @@ def train_and_predict(
         rule_oos_avg_return_60d_pct=round(rule_return, 2),
         brier_score=round(min(1.0, max(0.0, brier)), 4),
     )
-    promoted = meets_rule and champion_metrics_ok
+    guardrail_failures: list[str] = []
+    if not meets_rule:
+        guardrail_failures.append("ML OOS 승률 또는 평균 수익률이 규칙 엔진 기준에 미달")
+    if ml_selected_count < min_oos_selected:
+        guardrail_failures.append(
+            f"ML OOS 선택 표본 {ml_selected_count}건이 최소 {min_oos_selected}건 미만"
+        )
+    if brier > 0.25:
+        guardrail_failures.append(f"Brier 점수 {brier:.4f}가 상한 0.25 초과")
+    if not champion_metrics_ok:
+        guardrail_failures.append(
+            f"기존 Champion 대비 평균 수익률/Brier 기준 미달 "
+            f"(Champion {champion_return:.2f}% / {champion_brier:.4f})"
+        )
+    promoted = not guardrail_failures
     if promoted:
         verdict = "PROMOTED"
         status = "ACTIVE"
@@ -369,14 +390,11 @@ def train_and_predict(
     else:
         status = "ACTIVE" if champion else "SHADOW"
         verdict = "KEPT_CHAMPION" if champion else "REJECTED_GUARDRAIL"
-        if not meets_rule:
-            reason = "ML OOS 승률 또는 평균 수익률이 규칙 엔진 기준에 미달해 Challenger 승격을 거부했습니다."
-        else:
-            reason = (
-                f"기존 Champion 대비 수익률/Brier 가드레일 미달 "
-                f"(Champion hit {champion_hit:.1f}%, return {champion_return:.2f}%, Brier {champion_brier:.4f}); "
-                "기존 모델을 유지합니다."
-            )
+        reason = "; ".join(guardrail_failures) + (
+            "; 기존 모델을 유지합니다." if champion else "; Challenger 승격을 거부했습니다."
+        )
+    if live_only_mode:
+        reason += " 실전 60D 표본 60건 이상으로 부트스트랩을 제외하고 실전 표본만 사용했습니다."
 
     final_artifact = champion
     if promoted or champion is None:

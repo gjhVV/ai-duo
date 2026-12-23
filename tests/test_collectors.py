@@ -300,6 +300,56 @@ def test_naver_profile_keeps_integration_values_when_annual_finance_fails() -> N
     assert profile["op_margin_pct"] == 6.2
 
 
+def test_naver_quarter_finance_parses_confirmed_margin_change_and_turnaround() -> None:
+    class FakeClient:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, dict[str, Any]]] = []
+
+        def get_json(self, url: str, **kwargs: Any) -> Any:
+            self.calls.append((url, kwargs))
+            assert url.endswith("/stock/005930/finance/quarter")
+            return {
+                "financeInfo": {
+                    "trTitleList": [
+                        {"title": "2025 Q3", "key": "2025Q3"},
+                        {"title": "2025 Q4", "key": "2025Q4"},
+                        {"title": "2026 Q1", "key": "2026Q1", "isConsensus": "Y"},
+                    ],
+                    "rowList": [
+                        {
+                            "title": "영업이익률",
+                            "columns": {
+                                "2025Q3": {"value": "2.0"},
+                                "2025Q4": {"value": "6.0"},
+                                "2026Q1": {"value": "20.0"},
+                            },
+                        },
+                        {
+                            "title": "영업이익",
+                            "columns": {
+                                "2025Q3": {"value": "-100"},
+                                "2025Q4": {"value": "50"},
+                                "2026Q1": {"value": "999"},
+                            },
+                        },
+                    ],
+                }
+            }
+
+    client = FakeClient()
+    collector = NaverCollector(client=client)
+    metrics = collector.get_quarterly_financial_metrics(
+        "5930", cache_date=date(2026, 12, 24)
+    )
+
+    assert metrics == {
+        "op_margin_change_qoq_pct": 4.0,
+        "quarterly_turnaround": True,
+    }
+    assert client.calls[0][1]["namespace"] == "naver-finance-quarter"
+    assert client.calls[0][1]["cache_date"] == iso_week_cache_date(date(2026, 12, 24))
+
+
 def test_naver_profile_keeps_industry_code_without_per_stock_basic_request() -> None:
     class FakeClient:
         def __init__(self) -> None:

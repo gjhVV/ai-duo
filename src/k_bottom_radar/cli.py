@@ -23,6 +23,7 @@ from .ml.ledger import (
     evaluate_ledger_outcomes,
     load_ledger,
 )
+from .ml.bootstrap import run_ml_bootstrap
 from .ml.trainer import train_and_predict
 from .ml_models import MLSnapshot
 from .models import CandidateStock, RadarSnapshot
@@ -420,10 +421,31 @@ def build_parser() -> argparse.ArgumentParser:
     train_parser.add_argument("--model", type=Path, default=Path("data/ml/model_active.json"))
     train_parser.add_argument("--output", type=Path, default=Path("data/ml_snapshot.json"))
     train_parser.add_argument(
-        "--bootstrap-ledger", type=Path, help="optional historical bundle encoded as ledger JSONL"
+        "--bootstrap-ledger", type=Path, default=Path("data/history/bootstrap_ledger.jsonl"),
+        help="historical bootstrap ledger (default: data/history/bootstrap_ledger.jsonl)",
     )
     validate_ml_parser = subparsers.add_parser("validate-ml", help="validate an ML snapshot")
     validate_ml_parser.add_argument("--input", type=Path, default=Path("data/ml_snapshot.json"))
+    bootstrap_parser = subparsers.add_parser(
+        "ml-bootstrap", help="replay historical screener cutoffs into the bootstrap ledger"
+    )
+    bootstrap_parser.add_argument(
+        "--output", type=Path, default=Path("data/history/bootstrap_ledger.jsonl")
+    )
+    bootstrap_parser.add_argument("--markets", default="KOSPI,KOSDAQ")
+    bootstrap_parser.add_argument("--max-stocks", type=int, default=200)
+    bootstrap_parser.add_argument("--workers", type=int, default=4)
+    bootstrap_parser.add_argument(
+        "--offsets", default="70,90,110,130,150,170,190,210",
+        help="comma-separated trading sessions before the latest date",
+    )
+    bootstrap_parser.add_argument("--min-score", type=float, default=45.0)
+    bootstrap_parser.add_argument("--top-per-offset", type=int, default=15)
+    bootstrap_parser.add_argument("--cache-dir", type=Path)
+    bootstrap_parser.add_argument(
+        "--source", choices=("auto", "naver", "krx"), default="auto"
+    )
+    bootstrap_parser.add_argument("--date", type=date.fromisoformat)
     return parser
 
 
@@ -501,6 +523,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"ML snapshot written: {args.output} "
                 f"(status={snapshot.meta.model_status}, verdict={snapshot.meta.promotion_verdict})"
             )
+        elif args.command == "ml-bootstrap":
+            count = run_ml_bootstrap(
+                output_path=args.output,
+                markets=args.markets,
+                max_stocks=args.max_stocks,
+                workers=args.workers,
+                offsets=args.offsets,
+                min_score=args.min_score,
+                top_per_offset=args.top_per_offset,
+                cache_dir=args.cache_dir,
+                source=args.source,
+                market_date=args.date,
+            )
+            print(f"ML bootstrap ledger updated: {args.output} (upserted={count})")
         else:
             snapshot = validate_ml_command(args.input)
             print(
