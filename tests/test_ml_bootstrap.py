@@ -126,6 +126,30 @@ class ReplayNaver:
         return self.market_data.get_investor_trading_value(ticker, start_date, end_date)
 
 
+class NaverBarsWithoutMarketCap(ReplayNaver):
+    def get_market_stocks(self, market: str, *, cache_date: date, max_pages: int = 1000) -> list[dict]:
+        return [
+            {
+                "ticker": code,
+                "name": name,
+                "market": market,
+                "sector": "전자",
+                "market_cap": 1_000 * WON_PER_EOK,
+            }
+            for code, name in (("000001", "대장전자"), ("000002", "후발전자"))
+        ]
+
+    def get_daily_market_data(self, ticker: str, start_date: date, end_date: date) -> list[dict]:
+        rows = self.market_data.get_daily_market_data(ticker, start_date, end_date)
+        for row in rows:
+            row["market_cap"] = None
+        if rows:
+            rows[-1]["close"] = 200
+            rows[-1]["open"] = 200
+            rows[-1]["high"] = 210
+        return rows
+
+
 def _entry(day: date, ticker: str, *, positive: bool, return60: float) -> LedgerEntry:
     return LedgerEntry(
         market_date=day,
@@ -280,6 +304,46 @@ def test_naver_bootstrap_requests_full_trend_history(tmp_path: Path, monkeypatch
     )
 
     assert naver.trend_pages == [10, 10]
+
+
+def test_naver_missing_daily_market_cap_is_backfilled_by_historical_close(
+    tmp_path: Path, monkeypatch
+) -> None:
+    observed_caps: list[float] = []
+
+    def score(stock, config):
+        observed_caps.append(stock["market_cap_eok"])
+        return {"passed": True, "total_score": 70.0}
+
+    monkeypatch.setattr(bootstrap_module, "score_candidate", score)
+    monkeypatch.setattr(bootstrap_module, "_passes_candidate_cutoffs", lambda *args, **kwargs: True)
+    monkeypatch.setattr(bootstrap_module, "passes_smart_flow_cutoff", lambda *args, **kwargs: True)
+    naver = NaverBarsWithoutMarketCap()
+    output = tmp_path / "naver-no-daily-cap.jsonl"
+
+    count = run_ml_bootstrap(
+        output_path=output,
+        markets="KOSPI",
+        max_stocks=2,
+        offsets="70",
+        min_score=0,
+        top_per_offset=2,
+        source="naver",
+        market_date=END_DAY,
+        naver_collector=naver,
+        config=RadarConfig(
+            min_candidate_score=0,
+            max_candidate_low_distance_pct=100,
+            max_candidate_high_distance_pct=0,
+            require_positive_smart_flow=False,
+            opendart_api_key=None,
+        ),
+    )
+
+    ledger = load_ledger(output)
+    assert count == len(ledger) == 2
+    assert observed_caps == [500.0, 500.0]
+    assert [entry.features.smart_money_mcap_pct for entry in ledger] == pytest.approx([6.0, 6.0])
 
 
 def test_oos_selection_count_guardrail_rejects_too_few_selected_rows(tmp_path: Path) -> None:

@@ -16,6 +16,7 @@ from ..config import RadarConfig
 from ..ml_models import LedgerEntry, MLFeatureVector
 from ..pipeline import (
     FULL_TREND_MAX_PAGES,
+    WON_PER_EOK,
     _assign_sector_context,
     _daily_rows,
     _flow_rows,
@@ -100,6 +101,47 @@ def _masked_profile(profile: Mapping[str, Any]) -> dict[str, Any]:
     for field in ("market_cap", "market_cap_eok"):
         result.pop(field, None)
     return result
+
+
+def _fill_missing_historical_market_caps(
+    daily: list[dict[str, Any]], naver_row: Mapping[str, Any]
+) -> None:
+    """Estimate missing historical market caps from current shares outstanding.
+
+    Naver's chart API sometimes omits daily ``market_cap``. The current list
+    capitalization and latest close provide an implied share count, which is
+    then applied to each historical close. Existing positive bar values stay
+    untouched, including KRX's historical capitalization series.
+    """
+    if not daily:
+        return
+    latest_close = float(daily[-1].get("close") or 0.0)
+    current_cap_won = None
+    market_cap_eok = _finite_number(naver_row.get("market_cap_eok"))
+    if market_cap_eok is not None and market_cap_eok > 0:
+        current_cap_won = market_cap_eok * WON_PER_EOK
+    else:
+        market_cap = _finite_number(naver_row.get("market_cap"))
+        if market_cap is not None and market_cap > 0:
+            current_cap_won = market_cap if market_cap >= WON_PER_EOK else market_cap * WON_PER_EOK
+    if current_cap_won is None or latest_close <= 0:
+        return
+    implied_shares = current_cap_won / latest_close
+    for bar in daily:
+        existing = _finite_number(bar.get("market_cap"))
+        if existing is not None and existing > 0:
+            continue
+        close = float(bar.get("close") or 0.0)
+        if close > 0:
+            bar["market_cap"] = implied_shares * close
+
+
+def _finite_number(value: Any) -> float | None:
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
 
 
 def _resolve_source(source: str, krx_collector: Any | None) -> str:
@@ -212,6 +254,7 @@ def _collect_bootstrap_entries(
         naver_row = naver_by_ticker.get(ticker, {})
         try:
             daily = _daily_rows(primary.get_daily_market_data(ticker, start_day, end_day))
+            _fill_missing_historical_market_caps(daily, naver_row)
             if len(daily) < min(offsets) + 61:
                 return None
             if active_source == "naver":
