@@ -6,6 +6,7 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta
 import logging
 import math
+import os
 import re
 from statistics import pstdev
 from typing import Any, Iterable, Mapping, Sequence
@@ -541,6 +542,7 @@ def build_live_bundle(
     markets: str | Iterable[str] = ("KOSPI", "KOSDAQ"),
     max_stocks: int | None = None,
     cache_dir: str | None = None,
+    source: str = "auto",
     disable_dart: bool = False,
     config: RadarConfig | None = None,
     logger: logging.Logger | None = None,
@@ -554,10 +556,48 @@ def build_live_bundle(
     log = logger or LOGGER
     if max_stocks is not None and max_stocks < 1:
         raise ValueError("max_stocks must be positive")
+    if source not in {"auto", "naver", "krx"}:
+        raise ValueError("source must be auto, naver, or krx")
     active_config = config or RadarConfig.from_env()
+    if source == "auto":
+        has_krx_credentials = bool(
+            (os.getenv("KRX_ID") or "").strip() and (os.getenv("KRX_PW") or "").strip()
+        )
+        if has_krx_credentials:
+            try:
+                return build_live_bundle(
+                    krx_collector=krx_collector,
+                    naver_collector=naver_collector,
+                    dart_collector=dart_collector,
+                    market_date=market_date,
+                    markets=markets,
+                    max_stocks=max_stocks,
+                    cache_dir=cache_dir,
+                    source="krx",
+                    disable_dart=disable_dart,
+                    config=active_config,
+                    logger=log,
+                )
+            except Exception as exc:
+                log.warning("KRX collection failed; falling back to Naver only: %s", exc)
+        return build_live_bundle(
+            krx_collector=krx_collector,
+            naver_collector=naver_collector,
+            dart_collector=dart_collector,
+            market_date=market_date,
+            markets=markets,
+            max_stocks=max_stocks,
+            cache_dir=cache_dir,
+            source="naver",
+            disable_dart=disable_dart,
+            config=active_config,
+            logger=log,
+        )
     cache = JsonCache(cache_dir or str(active_config.cache_dir))
-    krx = krx_collector or KRXCollector(cache=cache)
     naver = naver_collector or NaverCollector(cache=cache)
+    krx = None
+    if source == "krx":
+        krx = krx_collector or KRXCollector(cache=cache)
     dart = None
     if not disable_dart:
         if dart_collector is not None:
@@ -568,28 +608,41 @@ def build_live_bundle(
             dart = DartCollector(active_config.opendart_api_key, cache=cache)
     selected_markets = _selected_markets(markets)
     requested_day = _as_date(market_date) if market_date is not None else None
-    end_day, all_master = _latest_market_master(krx, requested_day)
-    master = [
-        dict(row)
-        for row in all_master
-        if str(row.get("market", "")).upper() in selected_markets
-    ]
+    if source == "krx":
+        assert krx is not None
+        end_day, all_master = _latest_market_master(krx, requested_day)
+        master = [
+            dict(row)
+            for row in all_master
+            if str(row.get("market", "")).upper() in selected_markets
+        ]
+    else:
+        end_day = requested_day or date.today()
+        master = [
+            dict(row)
+            for row in naver.get_market_master(end_day, selected_markets)
+            if str(row.get("market", "")).upper() in selected_markets
+        ]
     if max_stocks is not None:
         master = master[:max_stocks]
     if not master:
-        raise ValueError("the selected markets contain no KRX listings")
+        raise ValueError(f"the selected markets contain no {source.upper()} listings")
 
-    naver_by_ticker: dict[str, dict[str, Any]] = {}
-    for market in selected_markets:
-        try:
-            listing_options: dict[str, Any] = {"cache_date": end_day}
-            if max_stocks is not None:
-                listing_options["max_pages"] = max(1, math.ceil(max_stocks / 100))
-            for row in naver.get_market_stocks(market, **listing_options):
-                if isinstance(row, Mapping) and row.get("ticker"):
-                    naver_by_ticker[str(row["ticker"]).zfill(6)] = dict(row)
-        except Exception as exc:
-            log.warning("Naver %s market listing collection failed: %s", market, exc)
+    if source == "naver":
+        naver_by_ticker = {str(row["ticker"]).zfill(6): row for row in master}
+    else:
+        naver_by_ticker: dict[str, dict[str, Any]] = {}
+        for market in selected_markets:
+            try:
+                listing_options: dict[str, Any] = {"cache_date": end_day}
+                if max_stocks is not None:
+                    listing_options["max_pages"] = max(1, math.ceil(max_stocks / 100))
+                for row in naver.get_market_stocks(market, **listing_options):
+                    if isinstance(row, Mapping) and row.get("ticker"):
+                        naver_by_ticker[str(row["ticker"]).zfill(6)] = dict(row)
+            except Exception as exc:
+                log.warning("Naver %s market listing collection failed: %s", market, exc)
+    primary = krx if source == "krx" else naver
 
     start_day = end_day - timedelta(days=HISTORY_CALENDAR_DAYS)
     entries: list[dict[str, Any]] = []
@@ -598,10 +651,10 @@ def build_live_bundle(
     for master_row in master:
         ticker = str(master_row.get("ticker", "")).zfill(6)
         try:
-            daily = _daily_rows(krx.get_daily_market_data(ticker, start_day, end_day))
+            daily = _daily_rows(primary.get_daily_market_data(ticker, start_day, end_day))
             if len(daily) < 10:
                 raise ValueError(f"only {len(daily)} valid daily bars")
-            flows = _flow_rows(krx.get_investor_trading_value(ticker, start_day, end_day))
+            flows = _flow_rows(primary.get_investor_trading_value(ticker, start_day, end_day))
             profile = naver.get_stock_profile(ticker, cache_date=end_day)
             if not isinstance(profile, Mapping):
                 raise ValueError("Naver profile response is not an object")
@@ -659,7 +712,7 @@ def build_live_bundle(
         if (observation := _reference_observation(entry)) is not None
     ]
     winners, controls = classify_reference_groups(reference_observations)
-    benchmark = _benchmark_history(krx, start_day, end_day, log)
+    benchmark = _benchmark_history(primary, start_day, end_day, log)
     backtest_periods = _make_backtest_periods(entries, benchmark)
     log.info(
         "Live pipeline collected %d/%d tickers; skipped %d; reference samples %d winners/%d controls; backtest periods %d",
@@ -668,7 +721,10 @@ def build_live_bundle(
     return {
         "market_date": end_day.isoformat(),
         "data_mode": "live",
-        "data_sources": ["pykrx", "naver_stock_api"] + (["opendart"] if dart is not None else []),
+        "data_sources": (
+            (["pykrx", "naver_stock_api"] if source == "krx" else ["naver_stock_api"])
+            + (["opendart"] if dart is not None else [])
+        ),
         "universe_count": len(master),
         "stocks": [entry["stock"] for entry in entries],
         "reference_observations": reference_observations,
@@ -680,6 +736,7 @@ def build_live_bundle(
             "collected": len(entries),
             "skipped": failures,
             "dart_failures": dart_failures,
+            "source": source,
         },
         "reference_groups": {"winners": len(winners), "controls": len(controls)},
     }

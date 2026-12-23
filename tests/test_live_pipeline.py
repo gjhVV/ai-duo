@@ -11,6 +11,7 @@ from k_bottom_radar.pipeline import (
     _daily_rows,
     build_live_bundle,
 )
+import k_bottom_radar.pipeline as pipeline_module
 from k_bottom_radar.config import RadarConfig
 from k_bottom_radar.screener.stage3_flow import score_stage3
 
@@ -96,6 +97,22 @@ class MockNaverCollector:
             if spec["market"] == market
         ]
 
+    def get_market_master(self, market_date: date, markets: tuple[str, ...]) -> list[dict]:
+        return [
+            {**row, "market_cap": MockKRXCollector().specs[row["ticker"]]["cap"] * WON_PER_EOK}
+            for market in markets
+            for row in self.get_market_stocks(market, cache_date=market_date)
+        ]
+
+    def get_daily_market_data(self, ticker: str, start_date: date, end_date: date) -> list[dict]:
+        return MockKRXCollector().get_daily_market_data(ticker, start_date, end_date)
+
+    def get_investor_trading_value(self, ticker: str, start_date: date, end_date: date) -> list[dict]:
+        return MockKRXCollector().get_investor_trading_value(ticker, start_date, end_date)
+
+    def get_index_daily_market_data(self, market: str, start_date: date, end_date: date) -> list[dict]:
+        return MockKRXCollector().get_index_daily_market_data(market, start_date, end_date)
+
     def get_stock_profile(self, ticker: str, *, cache_date: date) -> dict:
         if ticker == "000003":
             raise RuntimeError("mock profile parse failure")
@@ -120,6 +137,7 @@ def test_mock_live_pipeline_builds_contract_snapshot_and_backtest() -> None:
         naver_collector=MockNaverCollector(),
         market_date=MARKET_DATE,
         markets="KOSPI,KOSDAQ",
+        source="krx",
         config=RadarConfig(opendart_api_key=None),
     )
     follower_stock = next(stock for stock in bundle["stocks"] if stock["ticker"] == "000002")
@@ -169,6 +187,7 @@ def test_live_cli_passes_options_and_writes_valid_snapshot(tmp_path, monkeypatch
         [
             "run", "--live", "--date", MARKET_DATE.isoformat(), "--markets", "KOSPI,KOSDAQ",
             "--max-stocks", "3", "--cache-dir", str(tmp_path / "cache"), "--disable-dart",
+            "--source", "naver",
             "--output", str(output),
         ]
     )
@@ -178,11 +197,58 @@ def test_live_cli_passes_options_and_writes_valid_snapshot(tmp_path, monkeypatch
     assert observed["markets"] == "KOSPI,KOSDAQ"
     assert observed["max_stocks"] == 3
     assert observed["cache_dir"] == str(tmp_path / "cache")
+    assert observed["source"] == "naver"
     assert observed["disable_dart"] is True
     snapshot = cli.validate_command(output)
     assert snapshot.meta.data_mode == "live"
+    assert snapshot.meta.data_sources == ["naver_stock_api"]
     assert len(snapshot.candidates) == 2
     assert "Skipping 000003" in caplog.text
+
+
+def test_auto_live_pipeline_uses_naver_only_without_krx_credentials(tmp_path, monkeypatch) -> None:
+    monkeypatch.delenv("KRX_ID", raising=False)
+    monkeypatch.delenv("KRX_PW", raising=False)
+
+    def fail_if_krx_is_created(*args, **kwargs):
+        raise AssertionError("auto source without credentials must not initialize KRX")
+
+    monkeypatch.setattr(pipeline_module, "KRXCollector", fail_if_krx_is_created)
+    bundle = build_live_bundle(
+        naver_collector=MockNaverCollector(),
+        market_date=MARKET_DATE,
+        markets="KOSPI,KOSDAQ",
+        config=RadarConfig(cache_dir=tmp_path / "cache", opendart_api_key=None),
+    )
+
+    snapshot = cli._build_snapshot(bundle)
+
+    assert bundle["collection_stats"]["source"] == "naver"
+    assert snapshot.meta.data_sources == ["naver_stock_api"]
+    assert snapshot.meta.data_mode == "live"
+    assert snapshot.meta.universe_count == 3
+    assert len(snapshot.candidates) == 2
+
+
+def test_auto_live_pipeline_falls_back_to_naver_after_krx_failure(tmp_path, monkeypatch, caplog) -> None:
+    monkeypatch.setenv("KRX_ID", "configured-test-id")
+    monkeypatch.setenv("KRX_PW", "configured-test-password")
+
+    class FailingKRXCollector:
+        def get_market_master(self, market_date: date) -> list[dict]:
+            raise RuntimeError("mock KRX login failure")
+
+    caplog.set_level(logging.WARNING, logger="k_bottom_radar.pipeline")
+    bundle = build_live_bundle(
+        krx_collector=FailingKRXCollector(),
+        naver_collector=MockNaverCollector(),
+        market_date=MARKET_DATE,
+        config=RadarConfig(cache_dir=tmp_path / "cache", opendart_api_key=None),
+    )
+
+    assert bundle["collection_stats"]["source"] == "naver"
+    assert bundle["data_sources"] == ["naver_stock_api"]
+    assert "falling back to Naver only" in caplog.text
 
 
 def test_historical_cutoff_uses_cutoff_daily_change_not_current_naver_quote() -> None:

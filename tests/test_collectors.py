@@ -9,7 +9,7 @@ import requests
 
 from k_bottom_radar.collectors.cache import JsonCache, RateLimitedJsonClient
 from k_bottom_radar.collectors.krx import KRXCollector
-from k_bottom_radar.collectors.naver import NaverCollector
+from k_bottom_radar.collectors.naver import DEFAULT_USER_AGENT, NaverCollector
 
 
 class FakeResponse:
@@ -189,5 +189,96 @@ def test_naver_profile_parses_metric_rows() -> None:
     assert profile == {
         "ticker": "005930", "name": "샘플", "sector": "반도체", "week52_high": 85000.0,
         "week52_low": 50000.0, "per": 12.4, "pbr": 1.8, "roe_pct": 14.2,
-        "debt_ratio_pct": 110.0, "op_margin_pct": 18.5,
+        "debt_ratio_pct": 110.0, "op_margin_pct": 18.5, "market_cap": None,
     }
+
+
+def test_naver_default_session_sets_browser_user_agent() -> None:
+    collector = NaverCollector()
+
+    assert collector.client.session.headers["User-Agent"] == DEFAULT_USER_AGENT
+
+
+def test_naver_daily_market_data_normalizes_chart_response() -> None:
+    class FakeClient:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+
+        def get_json(self, url: str, *, params: dict[str, Any], **kwargs: Any) -> Any:
+            self.calls.append((url, params, kwargs))
+            return {
+                "priceInfos": [
+                    {
+                        "localDate": "20261222", "openPrice": "70,000", "highPrice": 72_000,
+                        "lowPrice": 69_000, "closePrice": "71,000", "accumulatedTradingVolume": "1,200",
+                        "accumulatedTradingValue": "852억", "marketValue": "420조",
+                    }
+                ]
+            }
+
+    client = FakeClient()
+    collector = NaverCollector(client=client, chart_base_url="https://chart.test/domestic")
+
+    rows = collector.get_daily_market_data("5930", date(2026, 12, 1), date(2026, 12, 22))
+
+    assert rows == [
+        {
+            "date": "2026-12-22", "ticker": "005930", "open": 70_000, "high": 72_000,
+            "low": 69_000, "close": 71_000, "volume": 1_200,
+            "trading_value": 85_200_000_000, "market_cap": 420_000_000_000_000.0,
+        }
+    ]
+    assert client.calls[0][0] == "https://chart.test/domestic/item/005930/day"
+    assert client.calls[0][1] == {"startDateTime": "202612010000", "endDateTime": "202612220000"}
+    assert client.calls[0][2]["namespace"] == "naver-daily"
+
+
+def test_naver_investor_trading_value_converts_share_quantity_to_won() -> None:
+    class FakeClient:
+        def get_json(self, url: str, *, params: dict[str, Any], **kwargs: Any) -> Any:
+            return {
+                "trendInfos": [
+                    {
+                        "localDate": "20261222", "closePrice": "10,000",
+                        "foreignNetBuyQuantity": "12", "institutionBuyQuantity": "20",
+                        "institutionSellQuantity": "5", "individualNetBuyAmount": "-3억",
+                    }
+                ]
+            }
+
+    rows = NaverCollector(client=FakeClient()).get_investor_trading_value(
+        "1234", date(2026, 12, 1), date(2026, 12, 22)
+    )
+
+    assert rows == [
+        {
+            "date": "2026-12-22", "ticker": "001234", "foreign": 120_000.0,
+            "institutional": 150_000.0, "individual": -300_000_000.0,
+        }
+    ]
+
+
+def test_naver_index_and_market_master_use_common_market_shape() -> None:
+    class FakeClient:
+        def get_json(self, url: str, *, params: dict[str, Any] | None = None, **kwargs: Any) -> Any:
+            if "/stocks/marketValue/" in url:
+                return {
+                    "stocks": [
+                        {"itemCode": "5930", "stockName": "삼성전자", "marketValue": "420조",
+                         "industryName": "반도체", "fluctuationsRatio": "1.3"}
+                    ]
+                }
+            return {"priceInfos": [{"localDate": "20261222", "closePrice": "2,550.5"}]}
+
+    collector = NaverCollector(client=FakeClient(), chart_base_url="https://chart.test/domestic")
+
+    master = collector.get_market_master(date(2026, 12, 22), "KOSPI")
+    index = collector.get_index_daily_market_data("KOSPI", date(2026, 12, 1), date(2026, 12, 22))
+
+    assert master == [
+        {
+            "ticker": "005930", "name": "삼성전자", "market": "KOSPI",
+            "market_cap": 420_000_000_000_000.0, "sector": "반도체", "change_1d_pct": 1.3,
+        }
+    ]
+    assert index == [{"date": "2026-12-22", "close": 2550.5}]
