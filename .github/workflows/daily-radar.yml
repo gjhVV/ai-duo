@@ -69,6 +69,27 @@ jobs:
           python -m py_compile $(git ls-files '*.py')
           pytest -q
 
+      - name: Determine cache week & day keys
+        id: cache_keys
+        run: |
+          echo "week=$(date -u +%Y-W%V)" >> "$GITHUB_OUTPUT"
+          echo "run_id=${GITHUB_RUN_ID}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore market data cache
+        uses: actions/cache@v4
+        with:
+          path: data/cache
+          key: radar-cache-${{ steps.cache_keys.outputs.week }}-${{ steps.cache_keys.outputs.run_id }}
+          restore-keys: |
+            radar-cache-${{ steps.cache_keys.outputs.week }}-
+            radar-cache-
+
+      - name: Prune cache directories older than 10 days
+        run: |
+          if [ -d data/cache ]; then
+            find data/cache -mindepth 1 -maxdepth 1 -type d -mtime +10 -exec rm -rf {} +
+          fi
+
       - name: Run live K-Bottom Radar pipeline
         env:
           OPENDART_API_KEY: ${{ secrets.OPENDART_API_KEY }}
