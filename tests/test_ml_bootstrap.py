@@ -1,0 +1,411 @@
+"""Network-free Phase 5 bootstrap replay and ML guardrail tests."""
+
+from __future__ import annotations
+
+from datetime import date, timedelta
+from pathlib import Path
+
+import pytest
+
+from k_bottom_radar import cli
+from k_bottom_radar.config import RadarConfig
+from k_bottom_radar.ml.bootstrap import run_ml_bootstrap
+from k_bottom_radar.ml.ledger import load_ledger
+from k_bottom_radar.ml.trainer import train_and_predict
+from k_bottom_radar.ml_models import FEATURE_NAMES, LedgerEntry, MLFeatureVector, MLModelArtifact
+from k_bottom_radar.models import RadarSnapshot
+import k_bottom_radar.ml.bootstrap as bootstrap_module
+
+
+ROOT = Path(__file__).resolve().parents[1]
+RADAR_SAMPLE = ROOT / "data/radar_snapshot.sample.json"
+END_DAY = date(2026, 12, 22)
+WON_PER_EOK = 100_000_000
+
+
+def _trading_days(end: date, count: int) -> list[date]:
+    rows: list[date] = []
+    current = end
+    while len(rows) < count:
+        if current.weekday() < 5:
+            rows.append(current)
+        current -= timedelta(days=1)
+    return list(reversed(rows))
+
+
+class ReplayKRX:
+    def __init__(self) -> None:
+        self.days = _trading_days(END_DAY, 400)
+        self.offset = 70
+        self.anchor = len(self.days) - self.offset - 1
+
+    def get_market_master(self, market_date: date) -> list[dict[str, str]]:
+        return [
+            {"ticker": "000001", "name": "대장전자", "market": "KOSPI"},
+            {"ticker": "000002", "name": "후발전자", "market": "KOSPI"},
+        ]
+
+    def get_daily_market_data(self, ticker: str, start_date: date, end_date: date) -> list[dict]:
+        rows = []
+        for index, day in enumerate(self.days):
+            close = 110 if index == self.anchor + 20 else 115 if index == self.anchor + 60 else 100
+            high = 130 if index == self.anchor + 8 else 110
+            rows.append(
+                {
+                    "date": day.isoformat(),
+                    "open": close,
+                    "high": high,
+                    "low": 90 if index <= self.anchor else 95,
+                    "close": close,
+                    "volume": 3_000 if index == self.anchor else 1_000,
+                    "trading_value": 10 * WON_PER_EOK,
+                    "market_cap": 1_000 * WON_PER_EOK,
+                }
+            )
+        return [row for row in rows if start_date <= date.fromisoformat(row["date"]) <= end_date]
+
+    def get_investor_trading_value(self, ticker: str, start_date: date, end_date: date) -> list[dict]:
+        return [
+            {
+                "date": day.isoformat(),
+                "foreign": 100_000_000,
+                "institutional": 50_000_000,
+                "individual": -150_000_000,
+            }
+            for day in self.days
+            if start_date <= day <= end_date
+        ]
+
+
+class ReplayNaver:
+    def __init__(self) -> None:
+        self.profile_calls: list[str] = []
+        self.trend_pages: list[int] = []
+        self.market_data = ReplayKRX()
+
+    def get_market_master(
+        self, market_date: date, markets: tuple[str, ...], *, max_pages: int = 1000
+    ) -> list[dict]:
+        return [
+            row for market in markets
+            for row in self.get_market_stocks(market, cache_date=market_date, max_pages=max_pages)
+        ]
+
+    def get_market_stocks(self, market: str, *, cache_date: date, max_pages: int = 1000) -> list[dict]:
+        return [
+            {"ticker": code, "name": name, "market": market, "sector": "전자"}
+            for code, name in (("000001", "대장전자"), ("000002", "후발전자"))
+        ]
+
+    def get_stock_profile(self, ticker: str, *, cache_date: date) -> dict:
+        self.profile_calls.append(ticker)
+        return {
+            "name": "대장전자" if ticker == "000001" else "후발전자",
+            "sector": "전자",
+            "is_common_stock": True,
+            "security_type": "common",
+            "normal_listing": True,
+            "pbr": 2.0,
+            "roe_pct": 20.0,
+            "debt_ratio_pct": 999.0,
+            "op_margin_pct": 18.0,
+            "earnings_turnaround": True,
+            "yoy_op_profit_growth_pct": 100.0,
+        }
+
+    def get_industry_map(self, cache_date: date) -> dict[str, str]:
+        return {}
+
+    def get_daily_market_data(self, ticker: str, start_date: date, end_date: date) -> list[dict]:
+        return self.market_data.get_daily_market_data(ticker, start_date, end_date)
+
+    def get_investor_trading_value(
+        self, ticker: str, start_date: date, end_date: date, *, max_pages: int = 1
+    ) -> list[dict]:
+        self.trend_pages.append(max_pages)
+        return self.market_data.get_investor_trading_value(ticker, start_date, end_date)
+
+
+class NaverBarsWithoutMarketCap(ReplayNaver):
+    def get_market_stocks(self, market: str, *, cache_date: date, max_pages: int = 1000) -> list[dict]:
+        return [
+            {
+                "ticker": code,
+                "name": name,
+                "market": market,
+                "sector": "전자",
+                "market_cap": 1_000 * WON_PER_EOK,
+            }
+            for code, name in (("000001", "대장전자"), ("000002", "후발전자"))
+        ]
+
+    def get_daily_market_data(self, ticker: str, start_date: date, end_date: date) -> list[dict]:
+        rows = self.market_data.get_daily_market_data(ticker, start_date, end_date)
+        for row in rows:
+            row["market_cap"] = None
+        if rows:
+            rows[-1]["close"] = 200
+            rows[-1]["open"] = 200
+            rows[-1]["high"] = 210
+        return rows
+
+
+def _entry(day: date, ticker: str, *, positive: bool, return60: float) -> LedgerEntry:
+    return LedgerEntry(
+        market_date=day,
+        ticker=ticker,
+        name=f"종목{ticker}",
+        entry_price=10_000,
+        rule_score=75,
+        grade="A",
+        features=MLFeatureVector(
+            dist_from_52w_low_pct=10,
+            dist_from_52w_high_pct=-20,
+            volume_ratio_20d=1.5,
+            smart_money_mcap_pct=1.0,
+            twin_buy_days=5,
+            divergence_detected=0,
+            catchup_gap_pct=20,
+            leader_dist_52w_high_pct=-5,
+            pbr=1,
+            roe_pct=10,
+            debt_ratio_pct=50,
+            op_margin_pct=8,
+        ),
+        return_60d_pct=return60,
+        max_return_60d_pct=20,
+        min_return_60d_pct=-5,
+        hit_tp1_60d=positive,
+    )
+
+
+def test_bootstrap_replay_masks_fundamentals_scores_future_and_is_idempotent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        bootstrap_module,
+        "score_candidate",
+        lambda stock, config: {"passed": True, "total_score": 70.0},
+    )
+    monkeypatch.setattr(bootstrap_module, "_passes_candidate_cutoffs", lambda *args, **kwargs: True)
+    monkeypatch.setattr(bootstrap_module, "passes_smart_flow_cutoff", lambda *args, **kwargs: True)
+    krx, naver = ReplayKRX(), ReplayNaver()
+    output = tmp_path / "history/bootstrap_ledger.jsonl"
+
+    first = run_ml_bootstrap(
+        output_path=output,
+        markets="KOSPI",
+        max_stocks=2,
+        workers=2,
+        offsets="70",
+        min_score=0,
+        top_per_offset=2,
+        source="krx",
+        market_date=END_DAY,
+        krx_collector=krx,
+        naver_collector=naver,
+        config=RadarConfig(
+            min_candidate_score=0,
+            max_candidate_low_distance_pct=100,
+            max_candidate_high_distance_pct=0,
+            require_positive_smart_flow=False,
+            opendart_api_key=None,
+        ),
+    )
+    second = run_ml_bootstrap(
+        output_path=output,
+        markets="KOSPI",
+        max_stocks=2,
+        workers=1,
+        offsets="70",
+        min_score=0,
+        top_per_offset=2,
+        source="krx",
+        market_date=END_DAY,
+        krx_collector=krx,
+        naver_collector=naver,
+        config=RadarConfig(
+            min_candidate_score=0,
+            max_candidate_low_distance_pct=100,
+            max_candidate_high_distance_pct=0,
+            require_positive_smart_flow=False,
+            opendart_api_key=None,
+        ),
+    )
+
+    ledger = load_ledger(output)
+    assert first == second == 2
+    assert len(ledger) == 2
+    assert {entry.market_date for entry in ledger} == {krx.days[krx.anchor]}
+    for entry in ledger:
+        assert entry.features.pbr is None
+        assert entry.features.roe_pct is None
+        assert entry.features.debt_ratio_pct is None
+        assert entry.features.op_margin_pct is None
+        assert entry.return_20d_pct == pytest.approx(10.0)
+        assert entry.return_60d_pct == pytest.approx(15.0)
+        assert entry.max_return_60d_pct == pytest.approx(30.0)
+        assert entry.min_return_60d_pct == pytest.approx(-5.0)
+        assert entry.hit_tp1_60d is True
+    # The feature cutoff ignores the later +30% price spike at anchor+8.
+    assert ledger[0].features.dist_from_52w_high_pct == pytest.approx(-9.0909, abs=0.001)
+    assert naver.profile_calls.count("000001") == 2
+
+
+def test_live_60d_sample_count_switches_to_live_only_training(tmp_path: Path) -> None:
+    radar = RadarSnapshot.model_validate_json(RADAR_SAMPLE.read_text(encoding="utf-8"))
+    actual = [
+        _entry(date(2026, 1, 1) + timedelta(days=index), f"{index:06d}", positive=True, return60=12)
+        for index in range(60)
+    ]
+    bootstrap = [
+        _entry(date(2024, 1, 1) + timedelta(days=index), f"{index + 100:06d}", positive=False, return60=-8)
+        for index in range(80)
+    ]
+
+    result = train_and_predict(
+        actual,
+        radar,
+        model_path=tmp_path / "model_active.json",
+        bootstrap_entries=bootstrap,
+    )
+
+    assert result.validation.train_samples + result.validation.oos_samples == 60
+    assert "실전 표본만 사용" in result.meta.promotion_reason
+
+
+def test_naver_bootstrap_requests_full_trend_history(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(
+        bootstrap_module,
+        "score_candidate",
+        lambda stock, config: {"passed": True, "total_score": 70.0},
+    )
+    monkeypatch.setattr(bootstrap_module, "_passes_candidate_cutoffs", lambda *args, **kwargs: True)
+    monkeypatch.setattr(bootstrap_module, "passes_smart_flow_cutoff", lambda *args, **kwargs: True)
+    naver = ReplayNaver()
+
+    run_ml_bootstrap(
+        output_path=tmp_path / "naver-bootstrap.jsonl",
+        markets="KOSPI",
+        max_stocks=2,
+        offsets="70",
+        min_score=0,
+        top_per_offset=2,
+        source="naver",
+        market_date=END_DAY,
+        naver_collector=naver,
+        config=RadarConfig(
+            min_candidate_score=0,
+            max_candidate_low_distance_pct=100,
+            max_candidate_high_distance_pct=0,
+            require_positive_smart_flow=False,
+            opendart_api_key=None,
+        ),
+    )
+
+    assert naver.trend_pages == [10, 10]
+
+
+def test_naver_missing_daily_market_cap_is_backfilled_by_historical_close(
+    tmp_path: Path, monkeypatch
+) -> None:
+    observed_caps: list[float] = []
+
+    def score(stock, config):
+        observed_caps.append(stock["market_cap_eok"])
+        return {"passed": True, "total_score": 70.0}
+
+    monkeypatch.setattr(bootstrap_module, "score_candidate", score)
+    monkeypatch.setattr(bootstrap_module, "_passes_candidate_cutoffs", lambda *args, **kwargs: True)
+    monkeypatch.setattr(bootstrap_module, "passes_smart_flow_cutoff", lambda *args, **kwargs: True)
+    naver = NaverBarsWithoutMarketCap()
+    output = tmp_path / "naver-no-daily-cap.jsonl"
+
+    count = run_ml_bootstrap(
+        output_path=output,
+        markets="KOSPI",
+        max_stocks=2,
+        offsets="70",
+        min_score=0,
+        top_per_offset=2,
+        source="naver",
+        market_date=END_DAY,
+        naver_collector=naver,
+        config=RadarConfig(
+            min_candidate_score=0,
+            max_candidate_low_distance_pct=100,
+            max_candidate_high_distance_pct=0,
+            require_positive_smart_flow=False,
+            opendart_api_key=None,
+        ),
+    )
+
+    ledger = load_ledger(output)
+    assert count == len(ledger) == 2
+    assert observed_caps == [500.0, 500.0]
+    assert [entry.features.smart_money_mcap_pct for entry in ledger] == pytest.approx([6.0, 6.0])
+
+
+def test_oos_selection_count_guardrail_rejects_too_few_selected_rows(tmp_path: Path) -> None:
+    radar = RadarSnapshot.model_validate_json(RADAR_SAMPLE.read_text(encoding="utf-8"))
+    entries = [
+        _entry(date(2026, 1, 1) + timedelta(days=index), f"{index:06d}", positive=False, return60=-5)
+        for index in range(45)
+    ]
+
+    result = train_and_predict(entries, radar, model_path=tmp_path / "model_active.json")
+
+    assert result.meta.promotion_verdict == "REJECTED_GUARDRAIL"
+    assert "선택 표본" in result.meta.promotion_reason
+    assert result.meta.model_status == "SHADOW"
+
+
+def test_brier_above_quarter_guardrail_rejects_poor_calibration(tmp_path: Path) -> None:
+    radar = RadarSnapshot.model_validate_json(RADAR_SAMPLE.read_text(encoding="utf-8"))
+    entries = [
+        _entry(
+            date(2026, 1, 1) + timedelta(days=index),
+            f"{index:06d}",
+            positive=index < 32,
+            return60=12 if index < 32 else -5,
+        )
+        for index in range(45)
+    ]
+
+    result = train_and_predict(entries, radar, model_path=tmp_path / "model_active.json")
+
+    assert result.validation.brier_score > 0.25
+    assert result.meta.promotion_verdict == "REJECTED_GUARDRAIL"
+    assert "Brier" in result.meta.promotion_reason
+
+
+def test_ml_bootstrap_cli_forwards_options_without_network(tmp_path: Path, monkeypatch, capsys) -> None:
+    observed: dict[str, object] = {}
+
+    def fake_bootstrap(**kwargs) -> int:
+        observed.update(kwargs)
+        return 12
+
+    monkeypatch.setattr(cli, "run_ml_bootstrap", fake_bootstrap)
+    output = tmp_path / "bootstrap.jsonl"
+    result = cli.main(
+        [
+            "ml-bootstrap",
+            "--output", str(output),
+            "--markets", "KOSDAQ",
+            "--max-stocks", "25",
+            "--workers", "2",
+            "--offsets", "70,100",
+            "--min-score", "42",
+            "--top-per-offset", "4",
+            "--source", "naver",
+            "--date", END_DAY.isoformat(),
+        ]
+    )
+
+    assert result == 0
+    assert observed["output_path"] == output
+    assert observed["offsets"] == "70,100"
+    assert observed["max_stocks"] == 25
+    assert observed["top_per_offset"] == 4
+    assert "upserted=12" in capsys.readouterr().out

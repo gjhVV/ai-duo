@@ -283,6 +283,104 @@ def test_unclassified_stocks_do_not_get_a_fake_sector_gap() -> None:
         assert context["catchup_gap_pct"] == 0.0
 
 
+def test_sector_leader_prefers_near_high_strength_and_normalizes_range_gap() -> None:
+    entries = [
+        {
+            "stock": {
+                "ticker": "000001", "name": "큰비강세", "sector": "전자",
+                "market_cap_eok": 10_000, "current_price": 100,
+                "week52_low": 50, "week52_high": 200,
+                "dist_from_52w_low_pct": 100, "dist_from_52w_high_pct": -50,
+            }
+        },
+        {
+            "stock": {
+                "ticker": "000002", "name": "강세대장", "sector": "전자",
+                "market_cap_eok": 5_000, "current_price": 190,
+                "week52_low": 100, "week52_high": 200,
+                "dist_from_52w_low_pct": 90, "dist_from_52w_high_pct": -5,
+            }
+        },
+        {
+            "stock": {
+                "ticker": "000003", "name": "후발", "sector": "전자",
+                "market_cap_eok": 1_000, "current_price": 110,
+                "week52_low": 100, "week52_high": 200,
+                "dist_from_52w_low_pct": 10, "dist_from_52w_high_pct": -45,
+            }
+        },
+        {
+            "stock": {
+                "ticker": "000004", "name": "폴백대장", "sector": "기계",
+                "market_cap_eok": 3_000, "current_price": 100,
+                "week52_low": 80, "week52_high": 150,
+                "dist_from_52w_low_pct": 25, "dist_from_52w_high_pct": -33,
+            }
+        },
+        {
+            "stock": {
+                "ticker": "000005", "name": "폴백소형", "sector": "기계",
+                "market_cap_eok": 500, "current_price": 100,
+                "week52_low": 70, "week52_high": 150,
+                "dist_from_52w_low_pct": 42, "dist_from_52w_high_pct": -33,
+            }
+        },
+    ]
+
+    _assign_sector_context(entries)
+
+    electronics = entries[:3]
+    assert {entry["stock"]["sector_context"]["leader_ticker"] for entry in electronics} == {"000002"}
+    follower_context = entries[2]["stock"]["sector_context"]
+    assert follower_context["catchup_gap_pct"] == 80.0
+    assert all(0 <= entry["stock"]["sector_context"]["catchup_gap_pct"] <= 100 for entry in entries)
+    assert entries[3]["stock"]["sector_context"]["leader_ticker"] == "000004"
+
+
+def test_quarterly_financials_are_requested_only_for_scoring_survivors() -> None:
+    class QuarterlyNaverCollector(MockNaverCollector):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_profile_ticker = None
+            self.quarter_calls: list[str] = []
+
+        def get_stock_profile(self, ticker: str, *, cache_date: date) -> dict:
+            profile = super().get_stock_profile(ticker, cache_date=cache_date)
+            if ticker == "000003":
+                profile["debt_ratio_pct"] = 1_000
+            return profile
+
+        def get_quarterly_financial_metrics(self, ticker: str, *, cache_date: date) -> dict:
+            self.quarter_calls.append(ticker)
+            if ticker == "000002":
+                return {"op_margin_change_qoq_pct": 5.0, "quarterly_turnaround": True}
+            return {"op_margin_change_qoq_pct": None, "quarterly_turnaround": False}
+
+    naver = QuarterlyNaverCollector()
+    bundle = build_live_bundle(
+        krx_collector=MockKRXCollector(),
+        naver_collector=naver,
+        market_date=MARKET_DATE,
+        markets="KOSPI,KOSDAQ",
+        max_stocks=3,
+        source="krx",
+        disable_dart=True,
+        config=RadarConfig(
+            min_candidate_score=0,
+            max_candidate_low_distance_pct=100,
+            max_candidate_high_distance_pct=0,
+            require_positive_smart_flow=False,
+            opendart_api_key=None,
+        ),
+    )
+
+    assert set(naver.quarter_calls) == {"000001", "000002"}
+    enriched = next(stock for stock in bundle["stocks"] if stock["ticker"] == "000002")
+    assert enriched["op_margin_change_qoq_pct"] == 5.0
+    assert enriched["quarterly_turnaround"] is True
+    assert enriched["earnings_turnaround"] is True
+
+
 def test_naver_live_sampling_balances_max_stocks_across_markets() -> None:
     krx = MockKRXCollector()
     krx.specs["000004"] = {
