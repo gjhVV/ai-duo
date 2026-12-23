@@ -1,0 +1,119 @@
+{
+  "schema_version": "1.0.0",
+  "meta": {
+    "generated_at": "2026-12-23T16:40:00+09:00",
+    "market_date": "2026-12-23",
+    "data_mode": "sample",
+    "model_status": "SHADOW",
+    "model_version": "ml-logreg-sample-v1",
+    "last_trained_at": "2026-12-23T16:40:00+09:00",
+    "promotion_verdict": "INSUFFICIENT_DATA",
+    "promotion_reason": "샘플 미리보기 상태입니다. 실전 누적 표본 30건 이상 및 워크포워드 가드레일 통과 시 ACTIVE 모델로 자동 승격됩니다."
+  },
+  "ledger_stats": {
+    "total_logged_picks": 48,
+    "evaluated_20d_count": 24,
+    "evaluated_60d_count": 14,
+    "live_hit_rate_20d_pct": 62.5,
+    "live_avg_return_20d_pct": 6.4,
+    "live_hit_rate_60d_pct": 71.4,
+    "live_avg_return_60d_pct": 16.8,
+    "first_logged_date": "2026-09-15",
+    "latest_logged_date": "2026-12-23"
+  },
+  "validation": {
+    "train_samples": 84,
+    "oos_samples": 36,
+    "ml_oos_hit_rate_60d_pct": 72.2,
+    "rule_oos_hit_rate_60d_pct": 63.9,
+    "ml_oos_avg_return_60d_pct": 17.6,
+    "rule_oos_avg_return_60d_pct": 12.4,
+    "brier_score": 0.184
+  },
+  "feature_importances": [
+    {
+      "feature": "smart_money_mcap_pct",
+      "label": "20D 외인·기관 시총비 수급",
+      "weight": 0.68,
+      "direction": "positive"
+    },
+    {
+      "feature": "catchup_gap_pct",
+      "label": "업종 대장주 키맞추기 갭",
+      "weight": 0.51,
+      "direction": "positive"
+    },
+    {
+      "feature": "divergence_detected",
+      "label": "주가-수급 괴리 (다이버전스)",
+      "weight": 0.44,
+      "direction": "positive"
+    },
+    {
+      "feature": "twin_buy_days",
+      "label": "20D 외인·기관 쌍끌이 일수",
+      "weight": 0.36,
+      "direction": "positive"
+    },
+    {
+      "feature": "debt_ratio_pct",
+      "label": "부채비율",
+      "weight": -0.31,
+      "direction": "negative"
+    },
+    {
+      "feature": "volume_ratio_20d",
+      "label": "20일 평균 대비 거래량 배수",
+      "weight": 0.25,
+      "direction": "positive"
+    },
+    {
+      "feature": "dist_from_52w_low_pct",
+      "label": "52주 저점 이격 (과열 억제)",
+      "weight": -0.22,
+      "direction": "negative"
+    }
+  ],
+  "predictions": [
+    {
+      "ticker": "042700",
+      "name": "한미반도체(샘플)",
+      "win_prob_60d_pct": 74.2,
+      "confidence": "HIGH",
+      "top_drivers": [
+        "20D 외인·기관 시총비 수급(+)",
+        "업종 대장주 키맞추기 갭(+)"
+      ]
+    },
+    {
+      "ticker": "010120",
+      "name": "LS ELECTRIC(샘플)",
+      "win_prob_60d_pct": 71.5,
+      "confidence": "HIGH",
+      "top_drivers": [
+        "20D 외인·기관 시총비 수급(+)",
+        "주가-수급 괴리(+)"
+      ]
+    },
+    {
+      "ticker": "082740",
+      "name": "한화엔진(샘플)",
+      "win_prob_60d_pct": 68.9,
+      "confidence": "MEDIUM",
+      "top_drivers": [
+        "20일 평균 대비 거래량 배수(+)",
+        "20D 외인·기관 시총비 수급(+)"
+      ]
+    },
+    {
+      "ticker": "095340",
+      "name": "ISC(샘플)",
+      "win_prob_60d_pct": 66.1,
+      "confidence": "MEDIUM",
+      "top_drivers": [
+        "업종 대장주 키맞추기 갭(+)",
+        "부채비율 저위험(+)"
+      ]
+    }
+  ]
+}

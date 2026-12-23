@@ -88,6 +88,15 @@
           52주 신고가 역추적 · 백테스트
         </button>
         <button
+          id="tab-btn-ml"
+          class="tab-btn"
+          role="tab"
+          aria-selected="false"
+          data-tab="ml"
+        >
+          AI 자가학습 (ML)
+        </button>
+        <button
           id="tab-btn-strategy"
           class="tab-btn"
           role="tab"
@@ -220,7 +229,39 @@
         </div>
       </section>
 
-      <!-- TAB 3: Strategy Rubric -->
+      <!-- TAB 4: AI Self-Learning ML -->
+      <section id="panel-ml" class="tab-panel" aria-labelledby="tab-btn-ml">
+        <div id="ml-status-bar" class="exit-notice"></div>
+        <div id="ml-kpis" class="kpi-row kpi-row-4"></div>
+
+        <div class="radar-layout">
+          <div class="sheet">
+            <div class="retro-header">
+              <div>
+                <h2>학습된 핵심 팩터 영향도 (L2 로지스틱 회귀 계수)</h2>
+                <p id="ml-validation-subtitle">—</p>
+              </div>
+              <span id="ml-brier-pill" class="mono" style="font-size: 12px; color: var(--ink-secondary);"></span>
+            </div>
+            <div class="table-wrap">
+              <table class="radar-table" aria-label="ML 학습 피처 중요도">
+                <thead>
+                  <tr>
+                    <th>팩터명</th>
+                    <th>방향 / 영향도 막대</th>
+                    <th class="align-right">계수 가중치</th>
+                  </tr>
+                </thead>
+                <tbody id="ml-features-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <aside id="ml-predictions-panel" class="sheet inspector" aria-label="ML 후보별 60일 상승 확률 예측"></aside>
+        </div>
+      </section>
+
+      <!-- TAB 5: Strategy Rubric -->
       <section id="panel-strategy" class="tab-panel" aria-labelledby="tab-btn-strategy">
         <div class="strategy-grid">
           <article class="strategy-card">
