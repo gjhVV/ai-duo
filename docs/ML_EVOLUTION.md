@@ -179,4 +179,24 @@
   14. `market_regime_score: float | None = None` — 시장 국면 점수 (`+1.0` 상승 / `0.0` 횡보 / `-1.0` 하락)
 - 기존 12개 피처로 저장된 `picks_ledger.jsonl` / `bootstrap_ledger.jsonl` 행은 자동으로 `None`으로 로드되어 학습셋 중앙값 대체로 처리되며, 기존 `model_active.json`의 `feature_names`가 현재 `FEATURE_NAMES`와 다르면 `trainer.py`가 안전하게 이전 Champion을 무시하고 새 14피처 모델로 재검증합니다.
 
+---
+
+## 5. Phase 7: ML 정규화 스케일 교정 · 시계열 내부 CV · 적응형 컷오프 · 1000종목 확장
+
+실전 214건 워크포워드 진단(`Run #51301178686`)에서 확인된 두 가지 ML 구조적 병목(**평균 손실 대비 L2 과규제** 및 **기저 승률 < 40% 구간에서 고정 0.50 임계치 0건 선택**)을 교정하고, 시총 1,500억 원대 알짜 중견·소부장주까지 탐색 범위를 넓히는 고도화 규격입니다.
+
+### 5.1 표준 L2 정규화 스케일링 & 시계열 내부 교차검증 (`ml/trainer.py`)
+- **표준 L2 스케일링**: 가중치 그래디언트의 L2 페널티를 표본 수 `N`으로 정규화합니다 (`grad_weights = standardized.T @ residual + (l2_reg / N) * model_weights`). 이를 통해 `l2_reg`가 표본 크기와 무관하게 일관된 규제 강도를 가지며 피처 가중치가 0으로 붕괴되는 과규제를 제거합니다.
+- **학습셋 내부 시계열 CV (`select_best_l2_reg`)**: OOS 홀드아웃은 절대 건드리지 않고, `train_rows` 내부에서만 시간순 75/25 검증 분할로 후보 `l2_reg` 그리드(`(0.5, 1.0, 3.0, 10.0, 30.0)`) 중 검증 Brier 점수(동점 시 log-loss)가 가장 낮은 `l2_reg`를 자동 선택합니다.
+
+### 5.2 학습셋 기반 적응형 선택 임계치 (`decision_threshold`)
+- 60거래일 `+10% / TP1` 도달 기저 승률은 장세에 따라 `25~45%` 사이에서 변동하므로 고정 `0.50` 컷오프 대신, **학습셋 예측 확률의 중앙값(50% 분위수)을 하한 `0.35`, 상한 `0.60`으로 클램핑한 `decision_threshold`**를 학습셋에서만 산출합니다(OOS 누수 0%).
+- OOS 평가 시 `probabilities >= decision_threshold`로 선택된 상위 종목군의 승률·평균 수익률을 규칙 엔진 기준선과 비교하며, 기존 승격 가드레일(`ml_hit >= rule_hit`, `ml_return >= rule_return`, `selected >= 3`, `brier <= 0.25`, Champion 비교)은 엄격히 유지합니다.
+- `MLModelArtifact`에 선택 필드 `decision_threshold: float = 0.5`를 추가해 하위 호환을 유지합니다.
+
+### 5.3 부트스트랩 깔끔한 재구축 (`ml-bootstrap --reset`) & 탐색 범위 1000종목 확장
+- `ml-bootstrap`에 `--reset` 플래그를 추가해 Phase 6의 14피처(시장 국면 · 20D RS · 업종 분산 캡 · 강세 대장주)로 구버전 12피처 부트스트랩 원장을 깔끔하게 재생성할 수 있도록 합니다.
+- `daily-radar.yml` 기본 탐색 범위를 `600 → 1000종목` (KOSPI 시총 상위 500 + KOSDAQ 시총 상위 500)으로 확장해 시총 1,500억 원대 알짜 중견·소부장주까지 커버합니다.
+
+
 
