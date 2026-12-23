@@ -115,3 +115,33 @@
 3. `validation.brier_score`는 `0.0 <= brier_score <= 1.0` 범위여야 합니다.
 4. `predictions[].win_prob_60d_pct`는 `0.0 <= p <= 100.0` 범위여야 합니다.
 5. `feature_importances`는 `abs(weight)` 내림차순으로 정렬되어야 합니다.
+
+---
+
+## 3. Phase 5: 무누수 역사적 부트스트랩 · 피처 정밀화 · 하이브리드 랭킹
+
+초기 실전 원장(`picks_ledger.jsonl`)이 60거래일 성숙 표본 40건에 도달하기까지 약 3개월의 공백을 해소하고, 실전 스캔에서 발견된 피처 왜곡을 보정하기 위한 고도화 규격입니다.
+
+### 3.1 무누수 역사적 부트스트랩 (`ml-bootstrap` → `data/history/bootstrap_ledger.jsonl`)
+- **과거 시점 재생**: 최근 550일 이상의 일봉·투자자 수급 이력에서 20거래일 간격으로 최소 8개 과거 컷오프(`offset = 70, 90, 110, 130, 150, 170, 190, 210` 거래일 전)를 재생합니다.
+- **Zero-Leakage 규칙**:
+  1. 각 과거 시점 `anchor_index` 이후의 가격·거래량·수급 데이터는 피처 계산에 절대 포함하지 않습니다 (`end_index=anchor_index`).
+  2. 네이버 연간 재무 API는 과거 시점 스냅샷을 제공하지 않으므로, 부트스트랩 레코드의 재무 피처 4개(`pbr`, `roe_pct`, `debt_ratio_pct`, `op_margin_pct`)는 반드시 **`null`로 마스킹**해 미래 재무 누수를 차단합니다.
+  3. 각 과거 시점 후보에 대해 실제 경과한 20·60거래일 수익률(`return_20d_pct`, `return_60d_pct`, `max_return_60d_pct`, `min_return_60d_pct`, `hit_tp1_60d`)을 즉시 채점합니다.
+  4. 실전 원장(`picks_ledger.jsonl`)과 분리 저장(`data/history/bootstrap_ledger.jsonl`)하며, 학습 시 실전 표본에는 `2.0x` 가중치를 부여하고, **실전 60D 채점 완료 표본이 60건 이상 누적되면 부트스트랩을 제외하고 실전 표본만으로 자동 전환**합니다.
+
+### 3.2 Walk-Forward 승격 가드레일 보강 (`ml/trainer.py`)
+- 기존 승격 기준(`train >= 30`, `oos >= 10`, `ml_hit >= rule_hit`, `ml_return >= rule_return`, Champion 비교)에 아래 두 가지를 추가합니다:
+  1. **최소 선택 표본 방어**: OOS 검증셋에서 ML이 `p >= 0.5`로 선택한 종목이 최소 `3`건 이상이어야 승격 가능(1~2건 우연 적중 과적합 차단).
+  2. **확률 보정 하한**: `brier_score <= 0.25` (무작위 동전 던지기 수준보다 나쁜 확률 예측 모델 승격 차단).
+
+### 3.3 실전 피처 정밀화 (`pipeline.py`, `collectors/naver.py`)
+- **업종 대장주 선정 & 키맞추기 갭 정규화**:
+  - 동일 업종 내 52주 신고가 근접(`dist_from_52w_high_pct >= -15%`) 종목 중 시가총액 최대 종목을 우선 대장주로 선정하고, 해당 종목이 없을 때만 업종 시총 최대 종목으로 폴백합니다.
+  - `catchup_gap_pct`는 무제한 `leader_low - own_low` 대신 **52주 레인지 내 상대 위치 차이** (`pos_52w = clamp((close - low_52w) / (high_52w - low_52w) * 100, 0, 100)`, `catchup_gap_pct = round(max(0.0, leader_pos_52w - own_pos_52w), 2)`)로 계산해 `0 ~ 100%p` 범위로 정규화합니다.
+- **2-Pass 후보 분기 실적 모멘텀 보강**:
+  - 600종목 전체 속도를 유지하기 위해 2-Pass 생존 후보에만 네이버 `/finance/quarter`에서 최근 2개 확정 분기 영업이익률 변화(`op_margin_change_qoq_pct`) 및 분기 흑자 전환(`earnings_turnaround`)을 보강 파싱합니다.
+
+### 3.4 UI 하이브리드 랭킹 (`web/app.js`)
+- `data/ml_snapshot.json`의 예측값이 존재할 때 레이더 테이블에 종목별 AI 60D 상승확률 배지를 표시하고, `규칙+AI 하이브리드순`(`0.6 * total_score + 0.4 * win_prob_60d_pct`) 및 `AI 60D 상승확률순` 정렬을 지원합니다.
+
