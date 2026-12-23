@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any, Iterable, Mapping, Sequence
 
 import requests
@@ -185,7 +185,9 @@ def _investor_net_won(row: Mapping[str, Any], kind: str, close: float) -> float:
 
 def _finance_label(value: Any) -> str:
     if isinstance(value, Mapping):
-        label = _direct_value(value, ("title", "label", "name", "period", "date", "value", "code"))
+        label = _direct_value(
+            value, ("title", "label", "name", "period", "date", "value", "key", "code")
+        )
         return str(label or "").strip()
     return str(value or "").strip()
 
@@ -206,7 +208,9 @@ def _finance_period_key(label: str) -> tuple[int, int] | None:
 
 def _finance_is_estimate(value: Any, label: str) -> bool:
     if isinstance(value, Mapping):
-        flag = _direct_value(value, ("isEstimate", "isForecast", "estimated", "forecast"))
+        flag = _direct_value(
+            value, ("isEstimate", "isForecast", "isConsensus", "estimated", "forecast")
+        )
         if isinstance(flag, bool):
             return flag
         if flag is not None and str(flag).strip().lower() in {
@@ -216,11 +220,16 @@ def _finance_is_estimate(value: Any, label: str) -> bool:
     return bool(re.search(r"\(\s*E\s*\)|\bE\b|예상|추정|전망", label, re.IGNORECASE))
 
 
-def _finance_columns(finance_info: Mapping[str, Any]) -> tuple[list[str], list[int]]:
+def _finance_columns(finance_info: Mapping[str, Any]) -> tuple[list[str], list[str], list[int]]:
     raw_titles = _direct_value(finance_info, ("trTitleList", "titleList", "periodList"))
     if not isinstance(raw_titles, list):
-        return [], []
+        return [], [], []
     titles = [_finance_label(value) for value in raw_titles]
+    keys = [
+        str(_direct_value(value, ("key", "columnKey")) or title).strip()
+        if isinstance(value, Mapping) else title
+        for value, title in zip(raw_titles, titles)
+    ]
     actual_indices = [
         index for index, (raw, label) in enumerate(zip(raw_titles, titles))
         if label and not _finance_is_estimate(raw, label)
@@ -229,41 +238,50 @@ def _finance_columns(finance_info: Mapping[str, Any]) -> tuple[list[str], list[i
         actual_indices.sort(
             key=lambda index: (_finance_period_key(titles[index]) or (-1, -1), index)
         )
-    return titles, actual_indices
+    return titles, keys, actual_indices
 
 
-def _finance_row_value(row: Mapping[str, Any], titles: list[str], index: int) -> Any | None:
-    cell_source = _direct_value(row, ("dataList", "valueList", "values", "cells", "data", "items"))
+def _finance_row_value(
+    row: Mapping[str, Any],
+    titles: list[str],
+    index: int,
+    column_keys: Sequence[str] | None = None,
+) -> Any | None:
+    cell_source = _direct_value(
+        row, ("columns", "dataList", "valueList", "values", "cells", "data", "items")
+    )
+    targets = {_key(titles[index])} if index < len(titles) else set()
+    if column_keys is not None and index < len(column_keys):
+        targets.add(_key(column_keys[index]))
+
+    def cell_value(value: Any) -> Any | None:
+        if isinstance(value, Mapping):
+            return _find(value, ("value", "text", "rawValue", "displayValue", "amount", "data"))
+        return value
+
     if isinstance(cell_source, list):
         mapped: dict[str, Any] = {}
         for cell in cell_source:
             if not isinstance(cell, Mapping):
                 continue
             label = _finance_label(cell)
-            if label and _direct_value(cell, ("value", "text", "rawValue", "displayValue", "amount")) is not None:
-                mapped[_key(label)] = _direct_value(
-                    cell, ("value", "text", "rawValue", "displayValue", "amount")
-                )
-        if mapped and index < len(titles):
-            target = _key(titles[index])
+            value = cell_value(cell)
+            if label and value is not None:
+                mapped[_key(label)] = value
+        for target in targets:
             if target in mapped:
                 return mapped[target]
         if index < len(cell_source):
-            cell = cell_source[index]
-            if isinstance(cell, Mapping):
-                return _find(cell, ("value", "text", "rawValue", "displayValue", "amount"))
-            return cell
+            return cell_value(cell_source[index])
         return None
     if isinstance(cell_source, Mapping):
-        wanted = _key(titles[index]) if index < len(titles) else ""
         for label, value in cell_source.items():
-            if _key(label) == wanted:
-                return _find(value, ("value", "text", "rawValue", "displayValue", "amount"))
-    if index < len(titles):
-        wanted = _key(titles[index])
+            if _key(label) in targets:
+                return cell_value(value)
+    if targets:
         for label, value in row.items():
-            if _key(label) == wanted:
-                return value
+            if _key(label) in targets:
+                return cell_value(value)
     return None
 
 
@@ -271,7 +289,7 @@ def _finance_metrics(payload: Any) -> dict[str, Any]:
     finance_info = _find(payload, ("financeInfo",))
     if not isinstance(finance_info, Mapping):
         return {}
-    titles, actual_indices = _finance_columns(finance_info)
+    titles, column_keys, actual_indices = _finance_columns(finance_info)
     row_list = _direct_value(finance_info, ("rowList", "rows", "financeRows"))
     if not isinstance(row_list, list) or not actual_indices:
         return {}
@@ -298,11 +316,13 @@ def _finance_metrics(payload: Any) -> dict[str, Any]:
     latest_index = actual_indices[-1]
     for field in ("debt_ratio_pct", "roe_pct", "op_margin_pct"):
         row = rows.get(field)
-        values[field] = _number(_finance_row_value(row, titles, latest_index)) if row else None
+        values[field] = (
+            _number(_finance_row_value(row, titles, latest_index, column_keys)) if row else None
+        )
 
     profit_row = rows.get("operating_profit")
     profit_values = [
-        _number(_finance_row_value(profit_row, titles, index)) if profit_row else None
+        _number(_finance_row_value(profit_row, titles, index, column_keys)) if profit_row else None
         for index in actual_indices
     ]
     latest_profit = profit_values[-1] if profit_values else None
@@ -539,7 +559,7 @@ class NaverCollector:
         end_date: date | datetime | str,
         *,
         page_size: int = 60,
-        max_pages: int = 100,
+        max_pages: int = 10,
     ) -> list[dict[str, Any]]:
         """Fetch Naver investor trend and estimate net-buy value in won.
 
@@ -551,10 +571,16 @@ class NaverCollector:
             raise ValueError("page_size and max_pages must be positive")
         code = str(ticker).zfill(6)
         rows: list[dict[str, Any]] = []
+        seen_dates: set[date] = set()
+        previous_oldest_date: date | None = None
         for page in range(1, max_pages + 1):
+            params = {"pageSize": page_size, "page": page}
+            if previous_oldest_date is not None:
+                cursor_date = previous_oldest_date - timedelta(days=1)
+                params["bizdate"] = cursor_date.strftime("%Y%m%d")
             payload = self.client.get_json(
                 f"{self.base_url}/stock/{code}/trend",
-                params={"pageSize": page_size, "page": page},
+                params=params,
                 namespace="naver-investor",
                 cache_date=end_day,
             )
@@ -569,6 +595,10 @@ class NaverCollector:
             ]
             if not page_rows_with_dates:
                 break
+            page_dates = {day for _, day in page_rows_with_dates}
+            if not page_dates.difference(seen_dates):
+                break
+            oldest_page_date = min(page_dates)
             for raw, day in page_rows_with_dates:
                 if not start_day <= day <= end_day:
                     continue
@@ -584,9 +614,12 @@ class NaverCollector:
                         "individual": _investor_net_won(raw, "individual", close),
                     }
                 )
-            oldest_page_date = min(day for _, day in page_rows_with_dates)
+            seen_dates.update(page_dates)
+            if previous_oldest_date is not None and oldest_page_date >= previous_oldest_date:
+                break
             if len(page_rows) < page_size or oldest_page_date <= start_day:
                 break
+            previous_oldest_date = oldest_page_date
         rows.sort(key=lambda row: row["date"])
         return list({row["date"]: row for row in rows}.values())
 

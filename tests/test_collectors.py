@@ -1,6 +1,6 @@
 """Network-free tests for cache, KRX adapters, and Naver response parsing."""
 
-from datetime import date
+from datetime import date, timedelta
 from typing import Any
 
 import pandas as pd
@@ -288,6 +288,87 @@ def test_naver_profile_keeps_integration_values_when_annual_finance_fails() -> N
     assert profile["debt_ratio_pct"] == 120.0
     assert profile["roe_pct"] == 8.5
     assert profile["op_margin_pct"] == 6.2
+
+
+def test_naver_finance_annual_parses_columns_keys_and_consensus_forecasts() -> None:
+    class FakeClient:
+        def get_json(self, url: str, **kwargs: Any) -> Any:
+            if url.endswith("/finance/annual"):
+                return {
+                    "financeInfo": {
+                        "trTitleList": [
+                            {"title": "2023.12", "key": "202312", "isConsensus": "N"},
+                            {"title": "2024.12", "key": "202412", "isConsensus": "N"},
+                            {"title": "2025.12", "key": "202512", "isConsensus": "Y"},
+                        ],
+                        "rowList": [
+                            {"title": "부채비율", "columns": {
+                                "202312": {"value": "45.1"},
+                                "202412": {"value": "34.2"},
+                                "202512": {"value": "30.0"},
+                            }},
+                            {"title": "ROE", "columns": {
+                                "202312": "10.0", "202412": "12.5", "202512": "15.0",
+                            }},
+                            {"title": "영업이익률", "columns": {
+                                "202312": {"value": "5.0"},
+                                "202412": {"value": "6.5"},
+                                "202512": {"value": "8.0"},
+                            }},
+                            {"title": "영업이익", "columns": {
+                                "202312": {"value": "-100"},
+                                "202412": {"value": "200"},
+                                "202512": {"value": "300"},
+                            }},
+                        ],
+                    }
+                }
+            return {"stockInfo": {"stockName": "열전자", "industryName": "반도체"}}
+
+    profile = NaverCollector(client=FakeClient()).get_stock_profile("000001")
+
+    assert profile["debt_ratio_pct"] == 34.2
+    assert profile["roe_pct"] == 12.5
+    assert profile["op_margin_pct"] == 6.5
+    assert profile["earnings_turnaround"] is True
+    assert profile["yoy_op_profit_growth_pct"] == 300.0
+
+
+def test_naver_investor_trend_stops_on_repeated_page_and_passes_bizdate_cursor() -> None:
+    end_day = date(2026, 12, 22)
+    page = [
+        {
+            "bizdate": (end_day - timedelta(days=offset)).strftime("%Y%m%d"),
+            "closePrice": "1,000",
+            "foreignerPureBuyQuant": "+10",
+            "organPureBuyQuant": "-5",
+            "individualPureBuyQuant": "-5",
+        }
+        for offset in range(60)
+    ]
+
+    class FakeClient:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        def get_json(self, url: str, *, params: dict[str, Any], **kwargs: Any) -> Any:
+            self.calls.append(dict(params))
+            return {"result": list(page)}
+
+    client = FakeClient()
+    start_day = end_day - timedelta(days=120)
+    rows = NaverCollector(client=client).get_investor_trading_value(
+        "005930", start_day, end_day
+    )
+
+    assert len(client.calls) == 2
+    assert client.calls[0] == {"pageSize": 60, "page": 1}
+    assert client.calls[1] == {
+        "pageSize": 60,
+        "page": 2,
+        "bizdate": (end_day - timedelta(days=60)).strftime("%Y%m%d"),
+    }
+    assert len(rows) == 60
 
 
 def test_naver_default_session_sets_browser_user_agent() -> None:
