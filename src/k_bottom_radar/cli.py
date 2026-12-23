@@ -18,6 +18,13 @@ from .analysis.retrospective import analyze_retrospective, classify_reference_gr
 from .config import RadarConfig
 from .exit_models import ExitSnapshot, Watchlist
 from .exit_monitor import build_exit_snapshot
+from .ml.ledger import (
+    append_snapshot_to_ledger,
+    evaluate_ledger_outcomes,
+    load_ledger,
+)
+from .ml.trainer import train_and_predict
+from .ml_models import MLSnapshot
 from .models import CandidateStock, RadarSnapshot
 from .pipeline import (
     _passes_candidate_cutoffs,
@@ -278,6 +285,61 @@ def validate_exit_command(input_path: Path) -> ExitSnapshot:
     return ExitSnapshot.model_validate_json(input_path.read_text(encoding="utf-8"))
 
 
+def track_command(
+    snapshot_path: Path,
+    ledger_path: Path,
+    *,
+    allow_sample: bool = False,
+    evaluate: bool = False,
+    market_date: date | None = None,
+    cache_dir: Path | None = None,
+) -> tuple[int, int]:
+    """Record a radar snapshot and optionally score mature ledger outcomes."""
+    snapshot = RadarSnapshot.model_validate_json(snapshot_path.read_text(encoding="utf-8"))
+    inserted = append_snapshot_to_ledger(snapshot, ledger_path, allow_sample=allow_sample)
+    evaluated = 0
+    if evaluate:
+        from .collectors.cache import JsonCache
+        from .collectors.naver import NaverCollector
+
+        cache = JsonCache(cache_dir or ledger_path.parent / "cache")
+        collector = NaverCollector(cache=cache)
+        evaluated = evaluate_ledger_outcomes(
+            ledger_path, collector, as_of_date=market_date or date.today()
+        )
+    return inserted, evaluated
+
+
+def ml_train_command(
+    snapshot_path: Path,
+    ledger_path: Path,
+    model_path: Path,
+    output_path: Path,
+    *,
+    bootstrap_ledger_path: Path | None = None,
+) -> MLSnapshot:
+    """Train/evaluate a challenger and write the ML output contract."""
+    current_snapshot = RadarSnapshot.model_validate_json(snapshot_path.read_text(encoding="utf-8"))
+    entries = load_ledger(ledger_path)
+    bootstrap_entries = load_ledger(bootstrap_ledger_path) if bootstrap_ledger_path else []
+    result = train_and_predict(
+        entries,
+        current_snapshot,
+        model_path=model_path,
+        bootstrap_entries=bootstrap_entries,
+    )
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = output_path.with_name(f".{output_path.name}.tmp")
+    temporary.write_text(result.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    temporary.replace(output_path)
+    return result
+
+
+def validate_ml_command(input_path: Path) -> MLSnapshot:
+    """Validate a saved ML snapshot against its Pydantic contract."""
+    return MLSnapshot.model_validate_json(input_path.read_text(encoding="utf-8"))
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="k_bottom_radar")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -335,6 +397,33 @@ def build_parser() -> argparse.ArgumentParser:
     exit_parser.add_argument("--disable-dart", action="store_true", help="skip OpenDART disclosure checks")
     validate_exit_parser = subparsers.add_parser("validate-exit", help="validate an Exit Monitor snapshot")
     validate_exit_parser.add_argument("--input", type=Path, required=True, help="Exit Monitor JSON path")
+    track_parser = subparsers.add_parser("track", help="append a radar snapshot to the recommendation ledger")
+    track_parser.add_argument(
+        "--snapshot", type=Path, default=Path("data/radar_snapshot.json"),
+        help="radar snapshot input (default: data/radar_snapshot.json)",
+    )
+    track_parser.add_argument(
+        "--ledger", type=Path, default=Path("data/history/picks_ledger.jsonl"),
+        help="JSONL ledger path",
+    )
+    track_parser.add_argument("--allow-sample", action="store_true", help="allow tracking a sample snapshot")
+    track_parser.add_argument(
+        "--evaluate", action="store_true", help="fetch daily bars and score matured 20/60-session outcomes"
+    )
+    track_parser.add_argument(
+        "--date", type=date.fromisoformat, help="evaluation cutoff in YYYY-MM-DD format"
+    )
+    track_parser.add_argument("--cache-dir", type=Path, help="Naver response cache directory for --evaluate")
+    train_parser = subparsers.add_parser("ml-train", help="fit and validate the ML challenger")
+    train_parser.add_argument("--snapshot", type=Path, default=Path("data/radar_snapshot.json"))
+    train_parser.add_argument("--ledger", type=Path, default=Path("data/history/picks_ledger.jsonl"))
+    train_parser.add_argument("--model", type=Path, default=Path("data/ml/model_active.json"))
+    train_parser.add_argument("--output", type=Path, default=Path("data/ml_snapshot.json"))
+    train_parser.add_argument(
+        "--bootstrap-ledger", type=Path, help="optional historical bundle encoded as ledger JSONL"
+    )
+    validate_ml_parser = subparsers.add_parser("validate-ml", help="validate an ML snapshot")
+    validate_ml_parser.add_argument("--input", type=Path, default=Path("data/ml_snapshot.json"))
     return parser
 
 
@@ -384,11 +473,39 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"exit snapshot written: {args.output} "
                 f"(mode={snapshot.meta.data_mode}, positions={len(snapshot.positions)})"
             )
-        else:
+        elif args.command == "validate-exit":
             snapshot = validate_exit_command(args.input)
             print(
                 f"exit snapshot valid: {args.input} "
                 f"(schema={snapshot.schema_version}, positions={len(snapshot.positions)})"
+            )
+        elif args.command == "track":
+            inserted, evaluated = track_command(
+                args.snapshot,
+                args.ledger,
+                allow_sample=args.allow_sample,
+                evaluate=args.evaluate,
+                market_date=args.date,
+                cache_dir=args.cache_dir,
+            )
+            print(f"ledger updated: {args.ledger} (upserted={inserted}, evaluated={evaluated})")
+        elif args.command == "ml-train":
+            snapshot = ml_train_command(
+                args.snapshot,
+                args.ledger,
+                args.model,
+                args.output,
+                bootstrap_ledger_path=args.bootstrap_ledger,
+            )
+            print(
+                f"ML snapshot written: {args.output} "
+                f"(status={snapshot.meta.model_status}, verdict={snapshot.meta.promotion_verdict})"
+            )
+        else:
+            snapshot = validate_ml_command(args.input)
+            print(
+                f"ML snapshot valid: {args.input} "
+                f"(schema={snapshot.schema_version}, predictions={len(snapshot.predictions)})"
             )
     except (OSError, ValidationError, ValueError, TypeError, KeyError, RuntimeError) as exc:
         print(f"k_bottom_radar: {exc}", file=sys.stderr)
