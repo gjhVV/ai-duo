@@ -19,7 +19,7 @@
     href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@500;600;700&family=Noto+Sans+KR:wght@400;500;600;700;800&display=swap"
     rel="stylesheet"
   />
-  <link rel="stylesheet" href="./styles.css" />
+  <link rel="stylesheet" href="./styles.css?v=20261224b" />
 </head>
 <body>
   <div id="mode-banner" class="mode-banner" role="status">
@@ -76,7 +76,7 @@
           aria-selected="false"
           data-tab="lookup"
         >
-          🔍 종목 조회·진단
+          🔍 종목 조회·진단 <span id="lookup-tab-count" class="tab-count-pill" hidden></span>
         </button>
         <button
           id="tab-btn-exit"
@@ -127,7 +127,7 @@
               id="search-input"
               class="input-search"
               type="search"
-              placeholder="종목명 · 코드 · 업종 검색"
+              placeholder="전 종목 · 코드 · 업종 검색 (Top 20 밖 종목도 즉시 연결)"
               aria-label="종목 검색"
             />
             <select id="market-filter" class="select-control" aria-label="시장 필터">
@@ -160,6 +160,7 @@
           </div>
         </div>
 
+        <div id="radar-lookup-bridge" class="radar-lookup-bridge" hidden></div>
         <div id="sector-diversity-bar" class="sector-diversity-bar" hidden></div>
 
         <div class="radar-layout">
@@ -197,14 +198,21 @@
               class="input-search"
               style="min-width: 280px;"
               type="search"
-              placeholder="궁금한 종목명 또는 6자리 코드 검색 (예: 삼성전자, 카카오, 005930)"
+              placeholder="궁금한 종목명 또는 6자리 코드 검색 (공백 무관 · 예: 삼성전자, SK하이닉스, 005930)"
               aria-label="전 종목 진단 검색"
             />
             <select id="lookup-status-filter" class="select-control" aria-label="진단 상태 필터">
               <option value="ALL">전체 종목</option>
               <option value="TOP_CANDIDATE">✅ 오늘 Top 20 선정</option>
               <option value="STAGE1_PASSED">🟢 1단계 지뢰 통과</option>
-              <option value="STAGE1_FAILED">🔴 1단계 지뢰 탈락</option>
+              <option value="STAGE1_FAILED">🔴 1단계 미달/탈락</option>
+            </select>
+            <select id="lookup-sort-select" class="select-control" aria-label="전 종목 정렬 기준">
+              <option value="market_cap">시가총액순</option>
+              <option value="total_score">종합 점수 높은순</option>
+              <option value="rs_20d">20D 상대강도(RS)순</option>
+              <option value="smart_money">20D 외인·기관 수급순</option>
+              <option value="low_dist">52주 저점 근접순</option>
             </select>
           </div>
           <div class="toolbar-right">
@@ -214,7 +222,7 @@
               href="https://github.com/gjhVV/ai-duo/actions/workflows/stock-inspect.yml"
               target="_blank"
               rel="noopener noreferrer"
-              title="인덱스에 없는 초소형주·장중 실시간 종목을 네이버·OpenDART에서 직접 조회"
+              title="장중 최신 데이터 또는 저유동성 종목의 4단계 정밀 재무·수급·DART 조회"
             >실시간 1종목 정밀 조회 ↗</a>
           </div>
         </div>
@@ -419,18 +427,18 @@
             <p style="margin:0; color: var(--muted); font-size: 13px;">한국 증시 핵심 선행지표인 외국인·기관 순매수를 시가총액으로 정규화해 비교합니다.</p>
             <ul>
               <li><strong>순매수 강도 (16점)</strong>: 최근 20거래일 <code>(외국인+기관 순매수) / 시가총액</code> 비율</li>
-              <li><strong>쌍끌이 전환 (11점)</strong>: 외인·기관 동반 순매수 일수 및 직전 구간 대비 매수 전환</li>
+              <li><strong>쌍끌이 전환 · 5D 가속 (11점)</strong>: 외인·기관 동반 순매수 일수, 직전 대비 전환 및 최근 5일 매집 가속 가점(차익실현 이탈 감점)</li>
               <li><strong>주가-수급 다이버전스 (8점)</strong>: 주가는 저점 박스권인데 누적 수급선이 뚜렷하게 우상향</li>
             </ul>
           </article>
 
           <article class="strategy-card">
             <h3>4단계. 상승 촉매 &amp; 업종 키맞추기 <span class="points-tag">35점</span></h3>
-            <p style="margin:0; color: var(--muted); font-size: 13px;">52주 신고가 역추적 결과와 직결되는 업종 선도주·실적 턴어라운드 명분을 검증합니다.</p>
+            <p style="margin:0; color: var(--muted); font-size: 13px;">52주 신고가 역추적 결과와 직결되는 업종 선도주·실적 턴어라운드·수익성 동반 저평가를 검증합니다.</p>
             <ul>
               <li><strong>업종 키맞추기 (15점)</strong>: 동일 업종 대장주가 이미 52주 신고가 돌파 시, 건강한 2~3등 후발주 가점</li>
               <li><strong>실적 턴어라운드 (12점)</strong>: 분기 영업이익 흑자전환 또는 YoY +20% 이상 개선</li>
-              <li><strong>밸류에이션·주주환원 (8점)</strong>: PBR 밴드 하단(ROE 양수) 및 자사주·대형 수주 공시</li>
+              <li><strong>밸류에이션·주주환원 (8점)</strong>: 저PBR·수익성(저PER/고ROE) 동반 저평가 가점(적자 밸류트랩 감점) 및 자사주·수주 공시</li>
             </ul>
           </article>
         </div>
@@ -443,6 +451,6 @@
     </footer>
   </div>
 
-  <script src="./app.js"></script>
+  <script src="./app.js?v=20261224b"></script>
 </body>
 </html>

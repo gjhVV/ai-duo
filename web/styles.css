@@ -1175,6 +1175,63 @@ body {
   width: 100%;
 }
 
+.tab-count-pill {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  font-family: "IBM Plex Mono", monospace;
+  background: var(--surface-subtle);
+  color: var(--ink-secondary);
+  border: 1px solid var(--border);
+}
+
+.tab-btn.is-active .tab-count-pill {
+  background: rgba(255, 255, 255, 0.18);
+  color: #ffffff;
+  border-color: rgba(255, 255, 255, 0.3);
+}
+
+.radar-lookup-bridge {
+  margin-bottom: 12px;
+  padding: 10px 13px;
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  border: 1px solid rgba(27, 92, 168, 0.25);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+}
+
+.radar-lookup-bridge strong {
+  color: var(--ink);
+}
+
+.lookup-bridge-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.lookup-bridge-chip:hover {
+  border-color: var(--accent);
+  background: var(--surface);
+}
+
 @media (max-width: 960px) {
   .exit-analyzer-grid {
     grid-template-columns: 1fr 1fr;
@@ -1184,6 +1241,10 @@ body {
 @media (max-width: 600px) {
   .exit-analyzer-grid {
     grid-template-columns: 1fr;
+  }
+  .input-search {
+    min-width: 0 !important;
+    width: 100%;
   }
 }
 
