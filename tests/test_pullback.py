@@ -101,6 +101,65 @@ def test_pullback_hard_gates_and_negative_flow_override() -> None:
     assert "Stage 1" in pullback_gate_failures(stock, stage1_passed=False)[0]
 
 
+def test_pullback_blocks_same_day_selloff_at_minus_four_percent() -> None:
+    stock = strong_stock()
+    stock["change_1d_pct"] = -4.0
+    failures = pullback_gate_failures(stock, stage1_passed=True)
+    assert "당일 -4% 이하 급락 음봉 (하락 진정 확인 필요)" in failures
+    stock["change_1d_pct"] = -3.99
+    assert not any("급락 음봉" in reason for reason in pullback_gate_failures(stock, stage1_passed=True))
+
+
+@pytest.mark.parametrize(
+    ("change", "deduction", "risk"),
+    [
+        (8.0, 5.0, "당일 +8% 이상 단기 급등 구간이므로 눌림 재확인 후 분할 접근을 권장합니다."),
+        (11.99, 5.0, "당일 +8% 이상 단기 급등 구간이므로 눌림 재확인 후 분할 접근을 권장합니다."),
+        (12.0, 10.0, "당일 +12% 이상 급등 슈팅 구간으로 추격 매수 리스크가 높습니다."),
+    ],
+)
+def test_pullback_intraday_rally_deduction_and_tier_limit(change, deduction, risk) -> None:
+    stock = strong_stock()
+    stock["relative_strength_20d_pct"] = 1.25
+    stock["flow_20d"]["smart_money_mcap_pct"] = 0.37
+    stock["flow_20d"]["twin_buy_days"] = 3
+    stock["smart_money_5d_eok"] = 71
+    stock["vol_dryup_10_60_ratio"] = 1.01
+    baseline = score_pullback(stock)
+    stock["change_1d_pct"] = change
+    result = score_pullback(stock)
+    assert result["scores"]["trend_pullback"] == baseline["scores"]["trend_pullback"] - deduction
+    assert result["total_score"] == sum(result["scores"].values())
+    assert risk in result["risk_notes"]
+    if change >= 12:
+        assert result["pullback_tier"] == "B_TREND_READY"
+
+
+def test_pullback_sector_cap_applies_after_score_order_and_zero_disables() -> None:
+    stocks = [
+        strong_stock("000001"),
+        strong_stock("000002"),
+        strong_stock("000003"),
+        strong_stock("000004"),
+    ]
+    for stock in stocks[:3]:
+        stock["sector"] = "반도체"
+    stocks[3]["sector"] = "자동차"
+    bundle = {
+        "market_date": "2026-12-24",
+        "data_mode": "live",
+        "market_regime": "BULL",
+        "universe_count": 4,
+        "data_sources": ["naver_stock_api"],
+        "stocks": stocks,
+    }
+    capped = build_pullback_snapshot(bundle, max_per_sector=1)
+    assert [item.ticker for item in capped.candidates] == ["000001", "000004"]
+    assert [item.rank for item in capped.candidates] == [1, 2]
+    uncapped = build_pullback_snapshot(bundle, max_per_sector=0)
+    assert [item.ticker for item in uncapped.candidates] == ["000001", "000002", "000003", "000004"]
+
+
 def test_pullback_scores_tier_and_same_bundle_build() -> None:
     stock = strong_stock()
     result = score_pullback(stock)

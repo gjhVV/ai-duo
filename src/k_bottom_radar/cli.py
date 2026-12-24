@@ -300,7 +300,10 @@ def run_command(
             )
         else:
             pullback = build_pullback_snapshot(
-                bundle, allow_negative_flow=allow_negative_flow, config=active_config
+                bundle,
+                allow_negative_flow=allow_negative_flow,
+                config=active_config,
+                max_per_sector=2 if max_per_sector is None else max_per_sector,
             )
     output_path.parent.mkdir(parents=True, exist_ok=True)
     temporary = output_path.with_name(f".{output_path.name}.tmp")

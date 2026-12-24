@@ -1509,9 +1509,11 @@ def build_live_bundle(
 
 def build_pullback_snapshot(
     bundle: Mapping[str, Any], *, allow_negative_flow: bool = False,
-    config: RadarConfig | None = None,
+    config: RadarConfig | None = None, max_per_sector: int = 2,
 ) -> PullbackSnapshot:
     """Build Track B from the already collected bundle without extra requests."""
+    if max_per_sector < 0:
+        raise ValueError("max_per_sector must be zero or a positive integer")
     stocks = bundle.get("stocks")
     if not isinstance(stocks, list):
         raise ValueError("pullback input must contain a stocks array")
@@ -1583,7 +1585,17 @@ def build_pullback_snapshot(
         }
         candidates.append(value)
     candidates.sort(key=lambda row: row["total_score"], reverse=True)
-    final = candidates[:20]
+    selected: list[dict[str, Any]] = []
+    sector_counts: dict[str, int] = defaultdict(int)
+    for candidate in candidates:
+        sector = str(candidate.get("sector") or "업종 미분류").strip() or "업종 미분류"
+        if max_per_sector > 0 and sector_counts[sector] >= max_per_sector:
+            continue
+        selected.append(candidate)
+        sector_counts[sector] += 1
+        if len(selected) >= 20:
+            break
+    final = selected
     for index, candidate in enumerate(final, start=1):
         candidate["rank"] = index
     market_date = _as_date(bundle.get("market_date") or date.today())
