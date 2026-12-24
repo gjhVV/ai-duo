@@ -28,12 +28,18 @@ from .ml.ledger import (
 from .ml.bootstrap import run_ml_bootstrap
 from .ml.trainer import train_and_predict
 from .ml_models import MLSnapshot
+from .lookup_models import StockLookupSnapshot
 from .models import CandidateStock, RadarSnapshot
 from .pipeline import (
     _passes_candidate_cutoffs,
-    _smart_money_flow_totals,
+    apply_sector_cap,
     build_live_bundle,
+    build_lookup_snapshot,
+    calibrated_scores,
+    candidate_explanations,
+    inspect_stock_snapshot,
     passes_smart_flow_cutoff,
+    write_lookup_snapshot,
 )
 from .screener import grade_for_score, score_candidate
 from .screener.stage3_flow import flow_price_divergence_detected
@@ -109,13 +115,7 @@ def _build_snapshot(
         if not analysis["passed"]:
             continue
         passed_stage1 += 1
-        raw_scores = analysis["scores"]
-        scores = {
-            "stage2_price": round(raw_scores["stage2_price"] / 30 * weights["stage2_price"], 1),
-            "stage3_flow": round(raw_scores["stage3_flow"] / 35 * weights["stage3_flow"], 1),
-            "stage4_catalyst": round(raw_scores["stage4_catalyst"] / 35 * weights["stage4_catalyst"], 1),
-        }
-        total = round(sum(scores.values()), 1)
+        scores, total = calibrated_scores(analysis, weights)
         if scores["stage2_price"] > 0:
             stage2_count += 1
         if scores["stage2_price"] > 0 and scores["stage3_flow"] > 0:
@@ -131,43 +131,7 @@ def _build_snapshot(
             flow = dict(candidate["flow_20d"])
             flow["divergence_detected"] = flow_price_divergence_detected(stock)
             candidate["flow_20d"] = flow
-        evidence_reasons = list(analysis["evidence_reasons"])
-        event_summary = str(stock.get("shareholder_event_summary", "") or "").strip()
-        if stock.get("shareholder_event") and event_summary:
-            dart_reason = f"DART 공시: {event_summary}"
-            event_reason_index = next(
-                (
-                    index for index, reason in enumerate(evidence_reasons)
-                    if "주주환원/공시 촉매" in reason
-                ),
-                None,
-            )
-            if event_reason_index is not None:
-                evidence_reasons[event_reason_index] = dart_reason
-            elif len(evidence_reasons) < 4:
-                evidence_reasons.append(dart_reason)
-            elif evidence_reasons:
-                evidence_reasons[-1] = dart_reason
-        risk_notes = list(analysis["risk_notes"])
-        relative_strength = stock.get("relative_strength_20d_pct")
-        try:
-            relative_strength = float(relative_strength) if relative_strength is not None else None
-        except (TypeError, ValueError):
-            relative_strength = None
-        if relative_strength is not None and math.isfinite(relative_strength):
-            if relative_strength >= 3.0:
-                evidence_reasons.append(
-                    f"지수 대비 초과강세: 20D 상대강도 +{relative_strength:.1f}%p"
-                )
-            if relative_strength <= -5.0:
-                risk_notes.append(
-                    f"지수 대비 약세 주의: 20D 상대강도 {relative_strength:.1f}%p"
-                )
-        twenty_day_flow, five_day_flow = _smart_money_flow_totals(stock)
-        if twenty_day_flow <= 0 < five_day_flow:
-            guidance = "20일 누적 수급은 음수이나 최근 5거래일 외인·기관 순매수로 반전 초입"
-            if guidance not in risk_notes:
-                risk_notes.append(guidance)
+        evidence_reasons, risk_notes = candidate_explanations(stock, analysis)
         candidate.update(
             {
                 "scores": scores,
@@ -180,16 +144,7 @@ def _build_snapshot(
         )
         prepared.append(candidate)
     prepared.sort(key=lambda candidate: candidate["total_score"], reverse=True)
-    if active_config.max_candidates_per_sector > 0:
-        sector_counts: dict[str, int] = {}
-        diverse: list[dict] = []
-        for candidate in prepared:
-            sector = str(candidate.get("sector") or "업종 미분류").strip() or "업종 미분류"
-            if sector_counts.get(sector, 0) >= active_config.max_candidates_per_sector:
-                continue
-            sector_counts[sector] = sector_counts.get(sector, 0) + 1
-            diverse.append(candidate)
-        prepared = diverse
+    prepared = apply_sector_cap(prepared, active_config.max_candidates_per_sector)
     prepared = prepared[:20]
     for rank, candidate in enumerate(prepared, start=1):
         candidate["rank"] = rank
@@ -244,12 +199,14 @@ def run_command(
     allow_negative_flow: bool = False,
     max_per_sector: int | None = None,
     min_price: int | None = None,
+    lookup_output: Path | None = None,
 ) -> RadarSnapshot:
     """Run a prepared bundle, validate a snapshot, or use the sample fixture.
 
     ``--input`` may be a pipeline bundle (``stocks``/retrospective/backtest
     inputs) or a prebuilt snapshot. Without it, the bundled fixture is written
-    unchanged and remains marked ``sample``.
+    unchanged and remains marked ``sample``. Lookup export requires a collected
+    bundle, since a prebuilt candidate snapshot lacks the excluded stocks.
     """
     if min_score is not None and (not math.isfinite(min_score) or min_score < 0):
         raise ValueError("min_score must be a finite number greater than or equal to zero")
@@ -266,6 +223,9 @@ def run_command(
         active_config = replace(active_config, require_positive_smart_flow=False)
     if min_price is not None:
         active_config = replace(active_config, min_price_won=min_price)
+    bundle = None
+    if lookup_output is not None and output_path.resolve() == lookup_output.resolve():
+        raise ValueError("--output and --lookup-output must be different paths")
     if live:
         if input_path is not None:
             raise ValueError("--input cannot be combined with --live")
@@ -295,16 +255,24 @@ def run_command(
         if not isinstance(payload, dict):
             raise ValueError("run input JSON must be an object")
         if isinstance(payload, dict) and "stocks" in payload:
+            bundle = payload
             snapshot = _build_snapshot(
-                payload, min_score=min_score, config=active_config,
+                bundle, min_score=min_score, config=active_config,
                 max_per_sector=max_per_sector,
             )
         else:
             snapshot = RadarSnapshot.model_validate(payload)
+    lookup = None
+    if lookup_output is not None:
+        if bundle is None:
+            raise ValueError("--lookup-output requires --live or a prepared --input bundle with stocks")
+        lookup = build_lookup_snapshot(bundle, snapshot, config=active_config)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     temporary = output_path.with_name(f".{output_path.name}.tmp")
     temporary.write_text(snapshot.model_dump_json(indent=2) + "\n", encoding="utf-8")
     temporary.replace(output_path)
+    if lookup is not None:
+        write_lookup_snapshot(lookup, lookup_output)
     return snapshot
 
 
@@ -508,6 +476,15 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument(
         "--disable-dart", action="store_true", help="skip OpenDART even when an API key is configured"
     )
+    run_parser.add_argument("--lookup-output", type=Path, help="write all collected stocks to a lookup JSON")
+    lookup_parser = subparsers.add_parser("validate-lookup", help="validate a stock lookup JSON")
+    lookup_parser.add_argument("--input", type=Path, required=True, help="lookup JSON path")
+    inspect_parser = subparsers.add_parser("inspect", help="diagnose one live stock by name or six-digit ticker")
+    inspect_parser.add_argument("--query", required=True, help="Korean listing name or six-digit ticker")
+    inspect_parser.add_argument("--date", type=date.fromisoformat, help="market date in YYYY-MM-DD")
+    inspect_parser.add_argument("--cache-dir", type=Path, help="live response cache directory")
+    inspect_parser.add_argument("--disable-dart", action="store_true", help="skip OpenDART disclosure checks")
+    inspect_parser.add_argument("--output", type=Path, help="optional one-stock lookup JSON path")
     validate_parser = subparsers.add_parser("validate", help="validate a snapshot JSON file")
     validate_parser.add_argument("--input", type=Path, required=True, help="snapshot JSON path")
     exit_parser = subparsers.add_parser("exit", help="generate or copy an Exit Monitor snapshot")
@@ -625,11 +602,37 @@ def main(argv: Sequence[str] | None = None) -> int:
                 allow_negative_flow=args.allow_negative_flow,
                 max_per_sector=args.max_per_sector,
                 min_price=args.min_price,
+                lookup_output=args.lookup_output,
             )
             print(
                 f"snapshot written: {args.output} "
                 f"(mode={snapshot.meta.data_mode}, candidates={len(snapshot.candidates)})"
             )
+            if args.lookup_output is not None:
+                print(f"stock lookup written: {args.lookup_output}")
+        elif args.command == "validate-lookup":
+            lookup = StockLookupSnapshot.model_validate_json(args.input.read_text(encoding="utf-8"))
+            print(f"stock lookup valid: {args.input} (schema={lookup.schema_version}, stocks={len(lookup.stocks)})")
+        elif args.command == "inspect":
+            lookup = inspect_stock_snapshot(
+                args.query, market_date=args.date, cache_dir=args.cache_dir, disable_dart=args.disable_dart,
+            )
+            item = lookup.stocks[0]
+            print(f"{item.name} ({item.ticker}) | {item.selection_status} | 종합 {item.total_score:.1f}점 · {item.grade}등급")
+            print(item.selection_summary)
+            print(f"현재가 {item.current_price:,}원 ({item.change_1d_pct:+.2f}%) | 시총 {item.market_cap_eok:,}억 | {item.sector}")
+            print(f"52주 저점 대비 {item.dist_from_52w_low_pct:+.1f}% | 고점 대비 {item.dist_from_52w_high_pct:+.1f}% | 거래량 비율 {item.volume_ratio_20d:.2f}배")
+            relative_strength = "자료 없음" if item.relative_strength_20d_pct is None else f"{item.relative_strength_20d_pct:+.1f}%p"
+            print(f"20일선 {item.ma20:,.1f}원 | 20일 평균 거래대금 {item.avg_value_20d_eok:,.1f}억 | 상대강도 {relative_strength}")
+            print(f"가격 {item.scores.stage2_price:.1f} · 수급 {item.scores.stage3_flow:.1f} · 촉매 {item.scores.stage4_catalyst:.1f}")
+            print(f"20일 외인 {item.flow_20d.foreign_eok:+.2f}억 · 기관 {item.flow_20d.inst_eok:+.2f}억 | 5일 합산 {item.smart_money_5d_eok:+.2f}억")
+            for reason in item.evidence_reasons:
+                print(f"근거: {reason}")
+            for reason in dict.fromkeys([*item.stage1_failed_reasons, *item.risk_notes]):
+                print(f"위험: {reason}")
+            if args.output is not None:
+                write_lookup_snapshot(lookup, args.output)
+                print(f"stock lookup written: {args.output}")
         elif args.command == "validate":
             snapshot = validate_command(args.input)
             print(
