@@ -11,11 +11,13 @@
     lookupQuery: "",
     lookupStatusFilter: "ALL",
     lookupSort: "market_cap",
+    lookupReboundOnly: false,
     selectedLookupTicker: null,
     mlSnapshot: null,
     search: "",
     market: "ALL",
     grade: "ALL",
+    reboundOnly: false,
     twinOnly: false,
     sortBy: "total_score",
     activeTab: "radar",
@@ -39,6 +41,7 @@
     searchInput: document.getElementById("search-input"),
     marketFilter: document.getElementById("market-filter"),
     gradeFilter: document.getElementById("grade-filter"),
+    reboundOnlyToggle: document.getElementById("rebound-only-toggle"),
     twinOnlyToggle: document.getElementById("twin-only-toggle"),
     sortSelect: document.getElementById("sort-select"),
     resultCounter: document.getElementById("result-counter"),
@@ -51,6 +54,7 @@
     lookupQueryInput: document.getElementById("lookup-query-input"),
     lookupStatusFilter: document.getElementById("lookup-status-filter"),
     lookupSortSelect: document.getElementById("lookup-sort-select"),
+    lookupReboundOnlyToggle: document.getElementById("lookup-rebound-only-toggle"),
     lookupResultCounter: document.getElementById("lookup-result-counter"),
     lookupTbody: document.getElementById("lookup-tbody"),
     lookupInspector: document.getElementById("lookup-inspector"),
@@ -91,6 +95,130 @@
     if (!qCompact) return true;
     const joined = fields.join(" ").toLowerCase();
     return joined.includes(q) || normalizeSearch(joined).includes(qCompact);
+  }
+
+  function renderReboundBadge(item, withChips = false) {
+    if (item?.rebound_confirmed === undefined || item?.rebound_confirmed === null) {
+      return "";
+    }
+    const signals = Array.isArray(item.rebound_signals) ? item.rebound_signals : [];
+    const title = signals.length ? signals.join(" · ") : "20일선 회복·거래량 기준봉·추세 전환 대기";
+    const badge = item.rebound_confirmed
+      ? `<span class="rebound-badge is-confirmed" title="${escapeHtml(title)}">🔥 반등확인</span>`
+      : `<span class="rebound-badge is-waiting" title="${escapeHtml(title)}">⏳ 반등대기</span>`;
+    if (!withChips) return badge;
+    const chipsHtml = signals.length
+      ? `<div class="rebound-signal-chips">${signals.map((sig) => `<span class="rebound-signal-chip">✓ ${escapeHtml(sig)}</span>`).join("")}</div>`
+      : "";
+    return `${badge}${chipsHtml}`;
+  }
+
+  function renderQuarterlyTrendSection(quarters) {
+    const rows = Array.isArray(quarters) ? quarters : [];
+    if (!rows.length) {
+      return `
+        <div class="section-block">
+          <div class="section-kicker"><span>최근 4분기 실적 추이</span><span class="mono">분기 실적</span></div>
+          <div style="font-size:12px; color:var(--muted);">최근 4분기 세부 표가 아직 수집되지 않았습니다. 오른쪽 '네이버 증권 ↗'에서 확인해 주세요.</div>
+        </div>
+      `;
+    }
+    const body = rows
+      .map((q) => {
+        const rev = q.revenue_eok != null ? `${formatInt(Math.round(Number(q.revenue_eok)))}억` : "-";
+        const opVal = q.op_profit_eok != null ? Number(q.op_profit_eok) : null;
+        const opCls = opVal != null ? (opVal > 0 ? "is-up" : opVal < 0 ? "is-down" : "") : "";
+        const opTxt = opVal != null ? `${opVal >= 0 ? "+" : ""}${formatInt(Math.round(opVal))}억` : "-";
+        const opmVal = q.op_margin_pct != null ? Number(q.op_margin_pct) : null;
+        const opmTxt = opmVal != null ? `${opmVal.toFixed(1)}%` : "-";
+        const label = `${escapeHtml(q.period || "-")}${q.is_consensus ? " (E)" : ""}`;
+        return `
+          <tr>
+            <td>${label}</td>
+            <td>${rev}</td>
+            <td class="${opCls}">${opTxt}</td>
+            <td class="${opCls}">${opmTxt}</td>
+          </tr>
+        `;
+      })
+      .join("");
+    return `
+      <div class="section-block">
+        <div class="section-kicker">
+          <span>최근 4분기 실적 추이</span>
+          <span class="mono">매출 · 영업이익 · 영익률</span>
+        </div>
+        <table class="quarterly-table" aria-label="최근 4분기 실적 추이">
+          <thead>
+            <tr>
+              <th>분기</th>
+              <th>매출액</th>
+              <th>영업이익</th>
+              <th>영익률</th>
+            </tr>
+          </thead>
+          <tbody>${body}</tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  function renderDisclosuresSection(disclosures, ticker, name) {
+    const items = Array.isArray(disclosures) ? disclosures : [];
+    const dartSearchUrl = `https://dart.fss.or.kr/dsab007/main.do?textCrpNm=${encodeURIComponent(name || ticker || "")}`;
+    if (!items.length) {
+      return `
+        <div class="section-block">
+          <div class="section-kicker">
+            <span>최근 OpenDART 공시</span>
+            <a class="naver-link" style="font-size:11px; padding:2px 7px;" href="${dartSearchUrl}" target="_blank" rel="noopener noreferrer">DART 전체보기 ↗</a>
+          </div>
+          <div style="font-size:12px; color:var(--muted);">최근 수집된 주요 공시가 없습니다. 진입 전 DART 전체보기에서 최신 공시를 확인하세요.</div>
+        </div>
+      `;
+    }
+    const tagMap = {
+      catalyst: { label: "촉매", cls: "is-catalyst" },
+      overhang: { label: "오버행", cls: "is-overhang" },
+      general: { label: "공시", cls: "is-general" },
+    };
+    const listHtml = items
+      .map((d) => {
+        const tag = tagMap[d.category] || tagMap.general;
+        const titleHtml = d.url
+          ? `<a class="disclosure-link" href="${escapeHtml(d.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(d.title)} ↗</a>`
+          : `<span class="disclosure-link">${escapeHtml(d.title)}</span>`;
+        return `
+          <li class="disclosure-item">
+            <span class="disclosure-tag ${tag.cls}">${tag.label}</span>
+            ${titleHtml}
+            <span class="disclosure-date">${escapeHtml(d.date || "")}</span>
+          </li>
+        `;
+      })
+      .join("");
+    return `
+      <div class="section-block">
+        <div class="section-kicker">
+          <span>최근 OpenDART 공시 (${items.length}건)</span>
+          <a class="naver-link" style="font-size:11px; padding:2px 7px;" href="${dartSearchUrl}" target="_blank" rel="noopener noreferrer">DART 전체보기 ↗</a>
+        </div>
+        <ul class="disclosure-list">${listHtml}</ul>
+      </div>
+    `;
+  }
+
+  function renderInvestDisciplineBox() {
+    return `
+      <div class="invest-discipline-box">
+        <strong>📋 실전 매수 전 반드시 지킬 3가지 원칙</strong>
+        <ol>
+          <li><strong>손익비·손절 준수</strong>: 승률 35~40% 손익비 구조 — 진입 즉시 <code>매도 시그널(Exit)</code>에 등록해 <code>-8~10%</code> 손절·<code>+12%</code> 본전보호·분할익절 준수</li>
+          <li><strong>소액 분산 테스트</strong>: 초기 1~3개월은 시드의 10~20%, 종목당 3~5%씩 4~5종목 분산하며 실전 원장 성적 확인</li>
+          <li><strong>2분 최종 확인</strong>: 위 <strong>최근 4분기 실적 흐름</strong>과 <strong>OpenDART 공시 원문(수주 규모·유증/CB 여부)</strong>·뉴스 악재 확인 후 진입</li>
+        </ol>
+      </div>
+    `;
   }
 
   function escapeHtml(value) {
@@ -292,6 +420,7 @@
     const list = (state.snapshot?.candidates || []).filter((c) => {
       if (state.market !== "ALL" && c.market !== state.market) return false;
       if (state.grade !== "ALL" && c.grade !== state.grade) return false;
+      if (state.reboundOnly && c.rebound_confirmed !== true) return false;
       if (state.twinOnly && (c.flow_20d?.twin_buy_days || 0) < 5) return false;
       if (state.search.trim()) {
         if (
@@ -477,6 +606,7 @@
             <td>
               <div class="stock-title">
                 <span>${escapeHtml(c.name)}</span>
+                ${renderReboundBadge(c)}
               </div>
               <div class="stock-sub">
                 <span class="market-badge">${escapeHtml(c.market)}</span>
@@ -631,6 +761,7 @@
             <h2 class="inspector-name">${escapeHtml(c.name)}</h2>
             <span class="grade-badge grade-${escapeHtml(c.grade)}">${escapeHtml(c.grade)}</span>
             <span class="score-val">${c.total_score.toFixed(1)}점</span>
+            ${renderReboundBadge(c)}
           </div>
           <div class="inspector-meta">
             <span class="mono">${escapeHtml(c.ticker)}</span>
@@ -638,6 +769,11 @@
             <span>${escapeHtml(c.sector)}</span>
             <span>시총 ${formatInt(c.market_cap_eok)}억</span>
           </div>
+          ${
+            Array.isArray(c.rebound_signals) && c.rebound_signals.length
+              ? `<div class="rebound-signal-chips">${c.rebound_signals.map((sig) => `<span class="rebound-signal-chip">✓ ${escapeHtml(sig)}</span>`).join("")}</div>`
+              : ""
+          }
         </div>
         <a class="naver-link" href="${escapeHtml(c.naver_url)}" target="_blank" rel="noopener noreferrer">
           네이버 증권 ↗
@@ -711,6 +847,10 @@
         </div>
       </div>
 
+      ${renderQuarterlyTrendSection(c.quarterly_trend)}
+
+      ${renderDisclosuresSection(c.recent_disclosures, c.ticker, c.name)}
+
       <div class="section-block">
         <div class="section-kicker">
           <span>업종 52주 신고가 키맞추기 &amp; 실적</span>
@@ -727,6 +867,7 @@
         <div class="section-kicker"><span>선정 핵심 근거</span></div>
         <ul class="evidence-list">${reasonsHtml}</ul>
         ${riskHtml}
+        ${renderInvestDisciplineBox()}
       </div>
     `;
   }
@@ -1658,6 +1799,13 @@
       renderCandidatesTable();
     });
 
+    if (els.reboundOnlyToggle) {
+      els.reboundOnlyToggle.addEventListener("change", (e) => {
+        state.reboundOnly = e.target.checked;
+        renderCandidatesTable();
+      });
+    }
+
     els.twinOnlyToggle.addEventListener("change", (e) => {
       state.twinOnly = e.target.checked;
       renderCandidatesTable();
@@ -1717,6 +1865,13 @@
     if (els.lookupSortSelect) {
       els.lookupSortSelect.addEventListener("change", (e) => {
         state.lookupSort = e.target.value;
+        renderLookupPanel();
+      });
+    }
+
+    if (els.lookupReboundOnlyToggle) {
+      els.lookupReboundOnlyToggle.addEventListener("change", (e) => {
+        state.lookupReboundOnly = e.target.checked;
         renderLookupPanel();
       });
     }
@@ -1837,12 +1992,18 @@
           <div class="inspector-title-row">
             <h2 class="inspector-name">${escapeHtml(s.name)}</h2>
             <span class="status-chip ${badge.cls}">${escapeHtml(badge.label)}</span>
+            ${renderReboundBadge(s)}
           </div>
           <div class="inspector-meta">
             <span class="mono">${escapeHtml(s.ticker)}</span>
             <span>${escapeHtml(s.market)} · ${escapeHtml(s.sector)}</span>
             <span>시총 ${formatInt(s.market_cap_eok)}억</span>
           </div>
+          ${
+            Array.isArray(s.rebound_signals) && s.rebound_signals.length
+              ? `<div class="rebound-signal-chips">${s.rebound_signals.map((sig) => `<span class="rebound-signal-chip">✓ ${escapeHtml(sig)}</span>`).join("")}</div>`
+              : ""
+          }
         </div>
         <a class="naver-link" href="${escapeHtml(s.naver_url)}" target="_blank" rel="noopener noreferrer">
           네이버 증권 ↗
@@ -1912,6 +2073,10 @@
         </div>
       </div>
 
+      ${Array.isArray(s.quarterly_trend) && s.quarterly_trend.length ? renderQuarterlyTrendSection(s.quarterly_trend) : ""}
+
+      ${hasDeepFlow ? renderDisclosuresSection(s.recent_disclosures, s.ticker, s.name) : ""}
+
       <div class="section-block">
         <div class="section-kicker">
           <span>최근 20거래일 종가 &amp; 20일선</span>
@@ -1958,6 +2123,7 @@
       if (filter === "TOP_CANDIDATE" && s.selection_status !== "TOP_CANDIDATE") return false;
       if (filter === "STAGE1_PASSED" && !s.stage1_passed) return false;
       if (filter === "STAGE1_FAILED" && s.stage1_passed) return false;
+      if (state.lookupReboundOnly && s.rebound_confirmed !== true) return false;
       if (qCompact) {
         if (!matchesQuery([s.name, s.ticker, s.sector], state.lookupQuery)) return false;
       }
@@ -2049,7 +2215,7 @@
           <tr class="${isSelected ? "is-selected" : ""}" data-lookup-ticker="${escapeHtml(s.ticker)}">
             <td><span class="status-chip ${badge.cls}">${escapeHtml(badge.label)}</span></td>
             <td>
-              <div class="stock-title"><span>${escapeHtml(s.name)}</span></div>
+              <div class="stock-title"><span>${escapeHtml(s.name)}</span>${renderReboundBadge(s)}</div>
               <div class="stock-sub">
                 <span class="market-badge">${escapeHtml(s.market)}</span>
                 <span class="mono">${escapeHtml(s.ticker)}</span>
