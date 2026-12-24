@@ -16,6 +16,7 @@
     mlSnapshot: null,
     healthReport: null,
     pullbackSnapshot: null,
+    t0PatternSnapshot: null,
     pullbackQuery: "",
     pullbackTierFilter: "ALL",
     pullbackReboundOnly: false,
@@ -95,6 +96,12 @@
     mlBrierPill: document.getElementById("ml-brier-pill"),
     mlFeaturesTbody: document.getElementById("ml-features-tbody"),
     mlPredictionsPanel: document.getElementById("ml-predictions-panel"),
+    t0StatusBar: document.getElementById("t0-status-bar"),
+    t0MatchedCountPill: document.getElementById("t0-matched-count-pill"),
+    t0MatchedTbody: document.getElementById("t0-matched-tbody"),
+    t0PhaseTbody: document.getElementById("t0-phase-tbody"),
+    t0BacktestPeriodsTbody: document.getElementById("t0-backtest-periods-tbody"),
+    t0WinnersTbody: document.getElementById("t0-winners-tbody"),
     backtestKpis: document.getElementById("backtest-kpis"),
     retroSubtitle: document.getElementById("retro-subtitle"),
     calibratedWeightsPill: document.getElementById("calibrated-weights-pill"),
@@ -463,6 +470,29 @@
         if (res.ok) {
           const data = await res.json();
           if (data && data.meta && Array.isArray(data.candidates)) {
+            return { data, loadedFrom: url };
+          }
+        }
+      } catch (_) {
+        // Fallback to next URL
+      }
+    }
+    return null;
+  }
+
+  async function loadT0PatternSnapshot() {
+    const urls = [
+      "./data/t0_pattern_snapshot.json",
+      "../data/t0_pattern_snapshot.json",
+      "./data/t0_pattern_snapshot.sample.json",
+      "../data/t0_pattern_snapshot.sample.json",
+    ];
+    for (const url of urls) {
+      try {
+        const res = await fetch(url, { cache: "no-store" });
+        if (res.ok) {
+          const data = await res.json();
+          if (data && data.meta && Array.isArray(data.phase_metrics)) {
             return { data, loadedFrom: url };
           }
         }
@@ -1040,13 +1070,45 @@
     `;
   }
 
-  function renderRetrospective(snapshot) {
-    const { retrospective: retro, backtest: bt } = snapshot;
+  function renderRetrospective(snapshot, t0Snap) {
+    const { retrospective: retro, backtest: fallbackBt } = snapshot;
+    const t0Bt = t0Snap?.backtest;
+    const useT0Bt = Boolean(t0Bt && Number(t0Bt.total_picks || 0) > 0);
+    const bt = useT0Bt
+      ? {
+          hit_rate_20d_pct: Number(t0Bt.hit_rate_20d_pct || 0),
+          hit_rate_60d_pct: Number(t0Bt.hit_rate_60d_pct || 0),
+          avg_return_60d_pct: Number(t0Bt.avg_return_60d_pct || 0),
+          kospi_benchmark_60d_pct: Number(t0Bt.kospi_benchmark_60d_pct || 0),
+          max_drawdown_pct: Number(t0Bt.max_drawdown_pct || 0),
+          sample_picks: Number(t0Bt.total_picks || 0),
+          lookback_label: t0Bt.lookback_label || "무누수 T0 워크포워드 검증",
+          alpha_60d_pct: Number(t0Bt.alpha_60d_pct || 0),
+        }
+      : fallbackBt;
+
+    const winnerCount = t0Snap?.meta?.winner_count ?? retro.winner_count;
+    const controlCount = t0Snap?.meta?.control_count ?? retro.control_count;
+
+    if (els.t0StatusBar) {
+      if (t0Snap?.meta) {
+        const isLive = t0Snap.meta.data_mode === "live";
+        const modeTxt = isLive ? "LIVE T0 패턴 분석 · 백테스트" : "SAMPLE T0 미리보기";
+        els.t0StatusBar.innerHTML = `<span><strong>${modeTxt}</strong> (${escapeHtml(t0Snap.meta.market_date || "-")}) — 52주 신고가 성공군 <strong>${formatInt(winnerCount)}</strong>종목 vs 저가 대조군 <strong>${formatInt(controlCount)}</strong>종목의 저점 전후(T-20~+20D) 패턴을 검증·백테스트해 저가권 ${formatInt(t0Snap.meta.low_zone_scanned_count || 0)}종목 중 <strong>Top ${formatInt(t0Snap.meta.matched_candidate_count || 0)}</strong>을 추출했습니다.</span><span class="mono">T0 schema v${escapeHtml(t0Snap.schema_version || "1.0.0")}</span>`;
+      } else {
+        els.t0StatusBar.innerHTML = `<span>52주 신고가 성공군 vs 대조군 역추적 검증 결과입니다.</span>`;
+      }
+    }
+
+    const alphaSub =
+      useT0Bt && Number.isFinite(bt.alpha_60d_pct)
+        ? `KOSPI ${formatSignedPct(bt.kospi_benchmark_60d_pct, 1)} (Alpha ${formatSignedPct(bt.alpha_60d_pct, 1)}p)`
+        : `동일 기간 KOSPI ${formatSignedPct(bt.kospi_benchmark_60d_pct, 1)}`;
 
     const kpis = [
       {
         label: "역추적 표본 (성공 vs 대조)",
-        value: `${retro.winner_count} vs ${retro.control_count}`,
+        value: `${winnerCount} vs ${controlCount}`,
         sub: retro.window_label,
         cls: "",
       },
@@ -1065,13 +1127,13 @@
       {
         label: "60거래일 평균 수익률",
         value: formatSignedPct(bt.avg_return_60d_pct, 1),
-        sub: `동일 기간 KOSPI ${formatSignedPct(bt.kospi_benchmark_60d_pct, 1)}`,
-        cls: "is-up",
+        sub: alphaSub,
+        cls: bt.avg_return_60d_pct >= 0 ? "is-up" : "is-down",
       },
       {
         label: "최대 낙폭 (MDD)",
         value: `${bt.max_drawdown_pct.toFixed(1)}%`,
-        sub: "과거 시뮬레이션 기준",
+        sub: "과거 무누수 시뮬레이션",
         cls: "is-down",
       },
     ];
@@ -1087,6 +1149,167 @@
         `
       )
       .join("");
+
+    // 1) Matched low-price candidates discovered by validated T0 launch pattern
+    const matched = t0Snap?.matched_low_candidates || [];
+    if (els.t0MatchedCountPill) {
+      els.t0MatchedCountPill.textContent = `저가 매칭 Top ${matched.length}`;
+    }
+    if (els.t0MatchedTbody) {
+      els.t0MatchedTbody.innerHTML = matched.length
+        ? matched
+            .map((c) => {
+              const chgCls = c.change_1d_pct > 0 ? "is-up" : c.change_1d_pct < 0 ? "is-down" : "";
+              const rsVal = c.relative_strength_20d_pct != null ? Number(c.relative_strength_20d_pct) : null;
+              const rsHtml =
+                rsVal !== null && Number.isFinite(rsVal)
+                  ? `<div class="rs-inline ${rsVal >= 0 ? "is-pos" : "is-neg"}">RS ${rsVal >= 0 ? "+" : ""}${rsVal.toFixed(1)}%p</div>`
+                  : "";
+              const dryTxt =
+                c.vol_dryup_10_60_ratio != null ? `응축 ${Number(c.vol_dryup_10_60_ratio).toFixed(2)}x` : "—";
+              const sigChips = (c.matched_signals || [])
+                .slice(0, 3)
+                .map((s) => `<span class="t0-sig-chip">✓ ${escapeHtml(s)}</span>`)
+                .join("");
+              const simTxt = (c.similar_winners || []).length
+                ? `<div class="flow-sub" style="margin-top:4px;">유사 선행주: ${escapeHtml(c.similar_winners.join(" · "))}</div>`
+                : "";
+              return `
+                <tr data-t0-ticker="${escapeHtml(c.ticker)}" data-t0-name="${escapeHtml(c.name)}" style="cursor:pointer;" title="클릭하면 🔍 종목 조회·진단으로 이동합니다">
+                  <td class="rank-cell">${c.rank}</td>
+                  <td>
+                    <div class="stock-title"><span>${escapeHtml(c.name)}</span>${renderReboundBadge(c)}</div>
+                    <div class="stock-sub">
+                      <span class="market-badge">${escapeHtml(c.market)}</span>
+                      <span class="mono">${escapeHtml(c.ticker)}</span>
+                      <span>· ${escapeHtml(c.sector)}</span>
+                    </div>
+                  </td>
+                  <td class="mini-spark-cell">${buildMiniSparklineSvg(c.price_series)}</td>
+                  <td class="align-right">
+                    <div class="price-main">${formatInt(c.current_price)}원</div>
+                    <div class="price-chg ${chgCls}">${formatSignedPct(c.change_1d_pct, 2)}</div>
+                    ${rsHtml}
+                  </td>
+                  <td class="align-right mono" style="font-size:12px;">
+                    <div class="is-up">저 +${Number(c.dist_from_52w_low_pct).toFixed(1)}%</div>
+                    <div class="is-down">고 ${Number(c.dist_from_52w_high_pct).toFixed(1)}%</div>
+                  </td>
+                  <td class="align-right">
+                    <div class="flow-main">${formatSignedPct(c.flow_20d_mcap_pct || 0, 2)}</div>
+                    <div class="flow-sub">${escapeHtml(dryTxt)}</div>
+                  </td>
+                  <td style="max-width: 280px;">
+                    <div class="t0-sig-list">${sigChips}</div>
+                    ${simTxt}
+                  </td>
+                  <td class="align-right">
+                    <span class="score-pill">
+                      <span class="score-val">${Number(c.t0_match_score).toFixed(1)}</span>
+                      <span class="grade-badge grade-${escapeHtml(c.grade)}">${escapeHtml(c.grade)}</span>
+                    </span>
+                  </td>
+                </tr>
+              `;
+            })
+            .join("")
+        : `<tr><td colspan="8" class="empty-state">T0 이륙 패턴 매칭 데이터를 기다리는 중입니다.</td></tr>`;
+    }
+
+    // 2) T0 Pre-low vs Launch phase metrics
+    const metrics = t0Snap?.phase_metrics || [];
+    if (els.t0PhaseTbody) {
+      els.t0PhaseTbody.innerHTML = metrics.length
+        ? metrics
+            .map((m) => {
+              const phaseLabel = m.phase === "pre_t0" ? "저점 직전 (T-20~-1)" : "이륙 초입 (T0~+20D)";
+              const diffSign = m.diff > 0 ? "+" : "";
+              const diffCls = m.direction === "higher" ? (m.diff > 0 ? "is-up" : "") : m.direction === "lower" ? (m.diff < 0 ? "is-pass" : "") : "";
+              return `
+                <tr>
+                  <td><span class="phase-chip phase-${escapeHtml(m.phase)}">${phaseLabel}</span></td>
+                  <td style="font-weight:700;">${escapeHtml(m.label)}</td>
+                  <td class="align-right mono" style="font-weight:700;">${Number(m.winner_median).toFixed(2)}${escapeHtml(m.unit)}</td>
+                  <td class="align-right mono" style="color:var(--muted);">${Number(m.control_median).toFixed(2)}${escapeHtml(m.unit)}</td>
+                  <td class="align-right mono ${diffCls}" style="font-weight:700;">${diffSign}${Number(m.diff).toFixed(2)}${escapeHtml(m.unit)}</td>
+                  <td style="font-size:12.5px; color:var(--ink-secondary); max-width:360px;">${escapeHtml(m.insight)}</td>
+                </tr>
+              `;
+            })
+            .join("")
+        : `<tr><td colspan="6" class="empty-state">T0 구간별 분석 데이터가 아직 없습니다.</td></tr>`;
+    }
+
+    // 3) Per-period leakage-safe walk-forward backtest table
+    const periods = t0Snap?.backtest?.periods || [];
+    if (els.t0BacktestPeriodsTbody) {
+      els.t0BacktestPeriodsTbody.innerHTML = periods.length
+        ? periods
+            .map((p) => {
+              const alphaCls = p.alpha_60d_pct >= 0 ? "is-up" : "is-down";
+              const bestTxt = p.best_pick_name
+                ? `${escapeHtml(p.best_pick_name)} <span class="mono is-up">(${formatSignedPct(p.best_pick_return_60d_pct || 0, 1)})</span>`
+                : "—";
+              return `
+                <tr>
+                  <td class="mono" style="font-weight:700;">${escapeHtml(p.anchor_date)}</td>
+                  <td class="align-right mono">${p.pick_count}개</td>
+                  <td class="align-right mono">${Number(p.hit_rate_20d_pct).toFixed(1)}% / ${formatSignedPct(p.avg_return_20d_pct, 1)}</td>
+                  <td class="align-right mono" style="font-weight:700;">${Number(p.hit_rate_60d_pct).toFixed(1)}% / ${formatSignedPct(p.avg_return_60d_pct, 1)}</td>
+                  <td class="align-right mono">${formatSignedPct(p.kospi_return_60d_pct, 1)}</td>
+                  <td class="align-right mono ${alphaCls}" style="font-weight:700;">${formatSignedPct(p.alpha_60d_pct, 1)}p</td>
+                  <td>${bestTxt}</td>
+                </tr>
+              `;
+            })
+            .join("")
+        : `<tr><td colspan="7" class="empty-state">과거 시점별 백테스트 검증 결과를 준비 중입니다.</td></tr>`;
+    }
+
+    // 4) Real 52w-high winner case studies
+    const winners = t0Snap?.winner_cases || [];
+    if (els.t0WinnersTbody) {
+      els.t0WinnersTbody.innerHTML = winners.length
+        ? winners
+            .map((w) => {
+              const ret60 =
+                w.return_60d_from_t0_pct != null ? formatSignedPct(w.return_60d_from_t0_pct, 1) : "집계중";
+              const d20 = w.days_to_ma20 != null ? `${w.days_to_ma20}일` : "—";
+              const sigs = (w.launch_signals || [])
+                .map((s) => `<span class="t0-sig-chip">${escapeHtml(s)}</span>`)
+                .join("");
+              return `
+                <tr>
+                  <td>
+                    <div class="stock-title">
+                      <a href="${escapeHtml(w.naver_url)}" target="_blank" rel="noopener noreferrer" style="color:inherit; text-decoration:none;">${escapeHtml(w.name)} ↗</a>
+                    </div>
+                    <div class="stock-sub">
+                      <span class="market-badge">${escapeHtml(w.market)}</span>
+                      <span class="mono">${escapeHtml(w.ticker)}</span>
+                      <span>· ${escapeHtml(w.sector)}</span>
+                    </div>
+                  </td>
+                  <td class="align-right mono">
+                    <div>${escapeHtml(w.t0_date)}</div>
+                    <div class="flow-sub">${formatInt(w.t0_price)}원</div>
+                  </td>
+                  <td class="align-right mono">
+                    <div style="font-weight:700;">${formatInt(w.current_price)}원</div>
+                    <div class="flow-sub is-up">+${Number(w.gain_from_t0_pct).toFixed(1)}%</div>
+                  </td>
+                  <td class="align-right mono is-up" style="font-weight:700;">${ret60}</td>
+                  <td class="align-right mono">
+                    <div>20선 ${d20}</div>
+                    <div class="flow-sub">수급 ${formatSignedPct(w.launch_smart_flow_mcap_pct || 0, 2)}</div>
+                  </td>
+                  <td><div class="t0-sig-list">${sigs}</div></td>
+                </tr>
+              `;
+            })
+            .join("")
+        : `<tr><td colspan="6" class="empty-state">실제 52주 신고가 선행 사례를 수집 중입니다.</td></tr>`;
+    }
 
     els.retroSubtitle.textContent = `${retro.period_label} · ${retro.window_label}`;
     const cw = retro.calibrated_weights;
@@ -2174,6 +2397,14 @@
       });
     }
 
+    if (els.t0MatchedTbody) {
+      els.t0MatchedTbody.addEventListener("click", (e) => {
+        const row = e.target.closest("tr[data-t0-ticker]");
+        if (!row) return;
+        openStockInLookup(row.dataset.t0Ticker, row.dataset.t0Name || row.dataset.t0Ticker);
+      });
+    }
+
     if (els.pullbackSearchInput) {
       els.pullbackSearchInput.addEventListener("input", (e) => {
         state.pullbackQuery = e.target.value;
@@ -2775,13 +3006,14 @@
     }
     bindEvents();
     try {
-      const [{ data }, exitLoaded, mlLoaded, lookupLoaded, healthLoaded, pullbackLoaded] = await Promise.all([
+      const [{ data }, exitLoaded, mlLoaded, lookupLoaded, healthLoaded, pullbackLoaded, t0Loaded] = await Promise.all([
         loadSnapshot(),
         loadExitSnapshot(),
         loadMLSnapshot(),
         loadLookupSnapshot(),
         loadPipelineHealth(),
         loadPullbackSnapshot(),
+        loadT0PatternSnapshot(),
       ]);
       state.snapshot = data;
       state.exitSnapshot = exitLoaded?.data || null;
@@ -2789,6 +3021,7 @@
       state.lookupSnapshot = lookupLoaded?.data || null;
       state.healthReport = healthLoaded?.data || null;
       state.pullbackSnapshot = pullbackLoaded?.data || null;
+      state.t0PatternSnapshot = t0Loaded?.data || null;
       if (els.exitBuyDateInput && data?.meta?.market_date) {
         els.exitBuyDateInput.value = data.meta.market_date;
       }
@@ -2798,7 +3031,7 @@
       renderCandidatesTable();
       renderPullbackPanel();
       renderLookupPanel();
-      renderRetrospective(data);
+      renderRetrospective(data, state.t0PatternSnapshot);
       renderExitMonitor(state.exitSnapshot);
       renderMLPanel(state.mlSnapshot);
     } catch (err) {

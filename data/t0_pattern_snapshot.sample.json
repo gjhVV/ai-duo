@@ -1,0 +1,265 @@
+{
+  "schema_version": "1.0.0",
+  "meta": {
+    "generated_at": "2026-12-24T19:00:00+09:00",
+    "market_date": "2026-12-24",
+    "data_mode": "sample",
+    "market_regime": "NEUTRAL",
+    "winner_count": 38,
+    "control_count": 54,
+    "low_zone_scanned_count": 215,
+    "matched_candidate_count": 2,
+    "data_sources": [
+      "sample_fixture (t0_pattern schema v1.0.0)",
+      "target: naver_stock_api + opendart"
+    ]
+  },
+  "phase_metrics": [
+    {
+      "id": "pre20_vol_dryup_ratio",
+      "phase": "pre_t0",
+      "label": "저점 직전 10D/60D 거래량 응축비",
+      "unit": "배",
+      "winner_median": 0.68,
+      "control_median": 1.04,
+      "diff": -0.36,
+      "direction": "lower",
+      "insight": "신고가 성공군은 바닥 직전 거래량이 60일 평균 대비 0.68배로 조용히 마르는 매도세 고갈이 뚜렷했습니다."
+    },
+    {
+      "id": "pre20_avg_range_pct",
+      "phase": "pre_t0",
+      "label": "저점 직전 20D 평균 일중 변동폭",
+      "unit": "%",
+      "winner_median": 3.8,
+      "control_median": 3.1,
+      "diff": 0.7,
+      "direction": "higher",
+      "insight": "성공군은 바닥 구간에서도 하방 경직성과 장중 탄력(변동폭 3.8%)이 유지됐습니다."
+    },
+    {
+      "id": "pre20_smart_flow_mcap_pct",
+      "phase": "pre_t0",
+      "label": "저점 직전 20D 외인·기관 선취매",
+      "unit": "%",
+      "winner_median": 0.24,
+      "control_median": -0.35,
+      "diff": 0.59,
+      "direction": "higher",
+      "insight": "성공군은 최저점 기록 전부터 외인·기관 매도가 멈추고 시총비 +0.24% 선취매가 유입됐습니다."
+    },
+    {
+      "id": "launch_days_to_ma20",
+      "phase": "launch",
+      "label": "저점 후 20일선 첫 회복 소요일",
+      "unit": "일",
+      "winner_median": 7.0,
+      "control_median": 16.0,
+      "diff": -9.0,
+      "direction": "lower",
+      "insight": "신고가 성공군은 52주 저점 기록 후 평균 7거래일 만에 20일 이동평균선을 빠르게 탈환했습니다."
+    },
+    {
+      "id": "launch_vol_breakout_rate_pct",
+      "phase": "launch",
+      "label": "이륙 초입(T0~+20D) 2배↑ 기준봉 출현율",
+      "unit": "%",
+      "winner_median": 68.4,
+      "control_median": 24.1,
+      "diff": 44.3,
+      "direction": "higher",
+      "insight": "성공군의 68.4%가 바닥 직후 20거래일 내 거래량 2배 이상 양봉(기준봉)으로 이륙 신호를 줬습니다."
+    },
+    {
+      "id": "launch_smart_flow_mcap_pct",
+      "phase": "launch",
+      "label": "이륙 초입(T0~+20D) 외인·기관 시총비 수급",
+      "unit": "%",
+      "winner_median": 1.18,
+      "control_median": -0.18,
+      "diff": 1.36,
+      "direction": "higher",
+      "insight": "오르기 시작할 때 외인·기관이 시총의 +1.18%를 집중 순매수하며 대조군(-0.18%)과 극명히 갈렸습니다."
+    },
+    {
+      "id": "launch_twin_buy_days",
+      "phase": "launch",
+      "label": "이륙 초입 외인·기관 쌍끌이 일수",
+      "unit": "일",
+      "winner_median": 5.0,
+      "control_median": 1.0,
+      "diff": 4.0,
+      "direction": "higher",
+      "insight": "이륙 초입 20거래일 중 외인·기관 동반 순매수가 중앙값 5일 이상 발생했습니다."
+    },
+    {
+      "id": "launch_rs_20d_pct",
+      "phase": "launch",
+      "label": "이륙 초입 20D 지수 대비 상대강도(RS)",
+      "unit": "%p",
+      "winner_median": 8.6,
+      "control_median": -2.4,
+      "diff": 11.0,
+      "direction": "higher",
+      "insight": "바닥 탈출 첫 20거래일 만에 지수를 +8.6%p 웃도는 상대강도 반전이 확인됐습니다."
+    }
+  ],
+  "winner_cases": [
+    {
+      "ticker": "010120",
+      "name": "LS ELECTRIC(샘플)",
+      "market": "KOSPI",
+      "sector": "전기장비",
+      "t0_date": "2026-04-08",
+      "t0_price": 116000,
+      "current_price": 218500,
+      "gain_from_t0_pct": 88.36,
+      "return_60d_from_t0_pct": 42.5,
+      "days_to_ma20": 6,
+      "launch_smart_flow_mcap_pct": 1.84,
+      "launch_signals": ["거래량 응축 0.64x", "6일차 20선 회복", "외인·기관 +1.84%"],
+      "naver_url": "https://stock.naver.com/domestic/stock/010120/price"
+    },
+    {
+      "ticker": "281820",
+      "name": "케이씨텍(샘플)",
+      "market": "KOSPI",
+      "sector": "반도체와반도체장비",
+      "t0_date": "2026-03-19",
+      "t0_price": 54200,
+      "current_price": 112800,
+      "gain_from_t0_pct": 108.12,
+      "return_60d_from_t0_pct": 38.9,
+      "days_to_ma20": 8,
+      "launch_smart_flow_mcap_pct": 1.42,
+      "launch_signals": ["거래량 응축 0.71x", "2배↑ 기준봉", "쌍끌이 6일"],
+      "naver_url": "https://stock.naver.com/domestic/stock/281820/price"
+    }
+  ],
+  "backtest": {
+    "lookback_label": "70·95·120·145·170거래일 전 무누수 T0 패턴 워크포워드 검증",
+    "total_periods": 3,
+    "total_picks": 24,
+    "hit_rate_20d_pct": 62.5,
+    "hit_rate_60d_pct": 70.8,
+    "avg_return_20d_pct": 5.4,
+    "avg_return_60d_pct": 14.2,
+    "kospi_benchmark_60d_pct": 3.1,
+    "alpha_60d_pct": 11.1,
+    "max_drawdown_pct": -7.8,
+    "periods": [
+      {
+        "anchor_date": "2026-04-20",
+        "pick_count": 8,
+        "hit_rate_20d_pct": 62.5,
+        "hit_rate_60d_pct": 75.0,
+        "avg_return_20d_pct": 6.1,
+        "avg_return_60d_pct": 16.8,
+        "kospi_return_60d_pct": 4.2,
+        "alpha_60d_pct": 12.6,
+        "best_pick_name": "LS ELECTRIC(샘플)",
+        "best_pick_return_60d_pct": 42.5
+      },
+      {
+        "anchor_date": "2026-06-15",
+        "pick_count": 8,
+        "hit_rate_20d_pct": 50.0,
+        "hit_rate_60d_pct": 62.5,
+        "avg_return_20d_pct": 3.2,
+        "avg_return_60d_pct": 9.4,
+        "kospi_return_60d_pct": 1.5,
+        "alpha_60d_pct": 7.9,
+        "best_pick_name": "케이씨텍(샘플)",
+        "best_pick_return_60d_pct": 38.9
+      },
+      {
+        "anchor_date": "2026-08-18",
+        "pick_count": 8,
+        "hit_rate_20d_pct": 75.0,
+        "hit_rate_60d_pct": 75.0,
+        "avg_return_20d_pct": 6.9,
+        "avg_return_60d_pct": 16.4,
+        "kospi_return_60d_pct": 3.6,
+        "alpha_60d_pct": 12.8,
+        "best_pick_name": "이엔에프테크놀로지(샘플)",
+        "best_pick_return_60d_pct": 29.4
+      }
+    ]
+  },
+  "matched_low_candidates": [
+    {
+      "rank": 1,
+      "ticker": "102710",
+      "name": "이엔에프테크놀로지(샘플)",
+      "market": "KOSDAQ",
+      "sector": "반도체와반도체장비",
+      "current_price": 41500,
+      "change_1d_pct": 1.22,
+      "market_cap_eok": 5940,
+      "dist_from_52w_low_pct": 21.4,
+      "dist_from_52w_high_pct": -36.9,
+      "t0_match_score": 84.2,
+      "grade": "S",
+      "rebound_confirmed": true,
+      "matched_signals": ["거래량 응축 0.72x", "20일선 회복", "외인·기관 +1.91%"],
+      "similar_winners": ["케이씨텍 (+108%)", "LS ELECTRIC (+88%)"],
+      "flow_20d_mcap_pct": 1.91,
+      "vol_dryup_10_60_ratio": 0.72,
+      "relative_strength_20d_pct": 4.2,
+      "price_series": [
+        { "date": "12-10", "close": 37400, "cum_smart_flow_eok": 45.0 },
+        { "date": "12-11", "close": 37800, "cum_smart_flow_eok": 54.0 },
+        { "date": "12-12", "close": 38200, "cum_smart_flow_eok": 66.0 },
+        { "date": "12-15", "close": 38500, "cum_smart_flow_eok": 74.0 },
+        { "date": "12-16", "close": 39100, "cum_smart_flow_eok": 83.0 },
+        { "date": "12-17", "close": 39400, "cum_smart_flow_eok": 92.0 },
+        { "date": "12-18", "close": 39900, "cum_smart_flow_eok": 101.0 },
+        { "date": "12-19", "close": 40500, "cum_smart_flow_eok": 109.0 },
+        { "date": "12-22", "close": 41000, "cum_smart_flow_eok": 116.0 },
+        { "date": "12-23", "close": 41500, "cum_smart_flow_eok": 124.0 }
+      ],
+      "evidence_reasons": [
+        "52주 저점 대비 +21.4% 이륙 초입에서 거래량 응축(0.72x)과 20일선 돌파가 동시에 확인됐습니다.",
+        "외인·기관 20일 시총비 +1.91% 순매수로 과거 52주 신고가 성공군 이륙 패턴과 84.2점 일치합니다."
+      ],
+      "naver_url": "https://stock.naver.com/domestic/stock/102710/price"
+    },
+    {
+      "rank": 2,
+      "ticker": "013120",
+      "name": "동원개발(샘플)",
+      "market": "KOSDAQ",
+      "sector": "건설",
+      "current_price": 2180,
+      "change_1d_pct": 0.92,
+      "market_cap_eok": 1980,
+      "dist_from_52w_low_pct": 18.2,
+      "dist_from_52w_high_pct": -39.9,
+      "t0_match_score": 76.5,
+      "grade": "A",
+      "rebound_confirmed": true,
+      "matched_signals": ["거래량 응축 0.69x", "20일선 회복", "쌍끌이 11일"],
+      "similar_winners": ["LS ELECTRIC (+88%)"],
+      "flow_20d_mcap_pct": 0.85,
+      "vol_dryup_10_60_ratio": 0.69,
+      "relative_strength_20d_pct": 6.4,
+      "price_series": [
+        { "date": "12-10", "close": 1960, "cum_smart_flow_eok": 5.0 },
+        { "date": "12-11", "close": 1980, "cum_smart_flow_eok": 7.0 },
+        { "date": "12-12", "close": 2000, "cum_smart_flow_eok": 9.5 },
+        { "date": "12-15", "close": 2020, "cum_smart_flow_eok": 11.2 },
+        { "date": "12-16", "close": 2040, "cum_smart_flow_eok": 13.0 },
+        { "date": "12-17", "close": 2070, "cum_smart_flow_eok": 15.4 },
+        { "date": "12-18", "close": 2090, "cum_smart_flow_eok": 17.8 },
+        { "date": "12-19", "close": 2120, "cum_smart_flow_eok": 20.1 },
+        { "date": "12-22", "close": 2160, "cum_smart_flow_eok": 22.5 },
+        { "date": "12-23", "close": 2180, "cum_smart_flow_eok": 25.0 }
+      ],
+      "evidence_reasons": [
+        "저점 직전 거래량 응축(0.69x) 이후 20D 지수 대비 상대강도 +6.4%p 반전이 나타났습니다.",
+        "외인·기관 쌍끌이 매집이 지속되어 신고가 성공군 초기 이륙 패턴과 76.5점 일치합니다."
+      ],
+      "naver_url": "https://stock.naver.com/domestic/stock/013120/price"
+    }
+  ]
+}

@@ -19,7 +19,7 @@
     href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@500;600;700&family=Noto+Sans+KR:wght@400;500;600;700;800&display=swap"
     rel="stylesheet"
   />
-  <link rel="stylesheet" href="./styles.css?v=20261224i" />
+  <link rel="stylesheet" href="./styles.css?v=20261224k" />
 </head>
 <body>
   <div id="mode-banner" class="mode-banner" role="status">
@@ -414,14 +414,115 @@
         </div>
       </section>
 
-      <!-- TAB 3: Retrospective & Backtest -->
+      <!-- TAB 3: Retrospective & Backtest (Phase 15 T0 Lab) -->
       <section id="panel-retro" class="tab-panel" aria-labelledby="tab-btn-retro">
+        <div id="t0-status-bar" class="exit-notice"></div>
         <div id="backtest-kpis" class="kpi-row"></div>
+
+        <div class="sheet" style="margin-bottom: 18px;">
+          <div class="retro-header">
+            <div>
+              <h2>🎯 검증된 T0 이륙 패턴으로 발굴한 오늘의 저가 종목</h2>
+              <p id="t0-matched-subtitle">52주 신고가 선행주들이 오르기 시작할 때(T0~+20D)의 거래량·수급·20선 지문과 일치하는 저가권 후보입니다. (클릭 시 종목 진단)</p>
+            </div>
+            <span id="t0-matched-count-pill" class="mono" style="font-size: 12px; color: var(--ink-secondary);"></span>
+          </div>
+          <div class="table-wrap">
+            <table class="radar-table" aria-label="T0 이륙 패턴 매칭 저가 종목 목록">
+              <thead>
+                <tr>
+                  <th style="width: 44px;">#</th>
+                  <th>종목 / 업종</th>
+                  <th class="mini-chart-col">20D 차트</th>
+                  <th class="align-right">현재가 / 20D RS</th>
+                  <th class="align-right">52주 저·고점</th>
+                  <th class="align-right">20D 수급 / 응축</th>
+                  <th>일치 이륙 신호 · 유사 선행 사례</th>
+                  <th class="align-right">T0 유사도</th>
+                </tr>
+              </thead>
+              <tbody id="t0-matched-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="sheet" style="margin-bottom: 18px;">
+          <div class="retro-header">
+            <div>
+              <h2>📊 52주 신고가 종목의 저가 전후 (T-20 ~ T0 ~ +20D) 정량 분석</h2>
+              <p id="t0-phase-subtitle">52주 신고가 달성 성공군과 저가 정체 대조군의 바닥 직전(T-20~-1) 및 오르기 시작할 때(T0~+20D) 중앙값 비교입니다.</p>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="radar-table" aria-label="T0 전후 구간별 정량 지표 비교">
+              <thead>
+                <tr>
+                  <th>구간</th>
+                  <th>검증 지표</th>
+                  <th class="align-right">신고가 성공군</th>
+                  <th class="align-right">저가 대조군</th>
+                  <th class="align-right">격차</th>
+                  <th>분석 인사이트</th>
+                </tr>
+              </thead>
+              <tbody id="t0-phase-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="sheet" style="margin-bottom: 18px;">
+          <div class="retro-header">
+            <div>
+              <h2>🧪 과거 시점별 무누수 백테스트 검증 성적표</h2>
+              <p id="t0-backtest-subtitle">과거 각 기준일 시점의 데이터만 사용해 저가 종목을 선정하고, 이후 20·60거래일 실제 수익률과 KOSPI 초과수익(Alpha)을 검증했습니다.</p>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="radar-table" aria-label="시점별 무누수 백테스트 검증표">
+              <thead>
+                <tr>
+                  <th>과거 기준일</th>
+                  <th class="align-right">선정 수</th>
+                  <th class="align-right">20D 승률 / 평균</th>
+                  <th class="align-right">60D 승률 / 평균</th>
+                  <th class="align-right">KOSPI 60D</th>
+                  <th class="align-right">초과수익 (Alpha)</th>
+                  <th>해당 시점 최고 수익 사례</th>
+                </tr>
+              </thead>
+              <tbody id="t0-backtest-periods-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="sheet" style="margin-bottom: 18px;">
+          <div class="retro-header">
+            <div>
+              <h2>🏆 실제 52주 신고가 선행 사례 (저점 T0 → 이륙 기록)</h2>
+              <p>최근 52주 신고가를 달성한 실제 종목들이 바닥(T0)에서 어떤 신호와 수급으로 출발했는지 확인할 수 있습니다.</p>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="radar-table" aria-label="실제 52주 신고가 선행 사례">
+              <thead>
+                <tr>
+                  <th>종목 / 업종</th>
+                  <th class="align-right">저점일(T0) · 저점가</th>
+                  <th class="align-right">현재가 (저점 대비)</th>
+                  <th class="align-right">T0+60D 수익률</th>
+                  <th class="align-right">20선 돌파 / 이륙수급</th>
+                  <th>이륙 초입 확인 시그널</th>
+                </tr>
+              </thead>
+              <tbody id="t0-winners-tbody"></tbody>
+            </table>
+          </div>
+        </div>
 
         <div class="sheet">
           <div class="retro-header">
             <div>
-              <h2>52주 신고가 성공군 vs 저가 정체 대조군 (바닥 전후 시그널 변별력)</h2>
+              <h2>52주 신고가 성공군 vs 저가 정체 대조군 (7대 시그널 변별력 · 가중치 보정)</h2>
               <p id="retro-subtitle">—</p>
             </div>
             <div id="calibrated-weights-pill" class="mono" style="font-size: 12px; color: var(--ink-secondary);"></div>
@@ -531,6 +632,6 @@
     </footer>
   </div>
 
-  <script src="./app.js?v=20261224j"></script>
+  <script src="./app.js?v=20261224k"></script>
 </body>
 </html>
