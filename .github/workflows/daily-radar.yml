@@ -106,7 +106,7 @@ jobs:
           INPUT_DISABLE_DART: ${{ inputs.disable_dart }}
         run: |
           export RADAR_MIN_MARKET_CAP_EOK="${INPUT_MIN_MARKET_CAP:-300}"
-          ARGS=("--live" "--output" "data/radar_snapshot.json" "--lookup-output" "data/stock_lookup.json")
+          ARGS=("--live" "--output" "data/radar_snapshot.json" "--lookup-output" "data/stock_lookup.json" "--pullback-output" "data/pullback_snapshot.json")
           MARKETS_VAL="${INPUT_MARKETS:-KOSPI,KOSDAQ}"
           ARGS+=("--markets" "$MARKETS_VAL")
           MAX_VAL="${INPUT_MAX_STOCKS:-all}"
@@ -125,6 +125,22 @@ jobs:
           python -m k_bottom_radar run "${ARGS[@]}"
           python -m k_bottom_radar validate --input data/radar_snapshot.json
           python -m k_bottom_radar validate-lookup --input data/stock_lookup.json
+          python -m k_bottom_radar validate-pullback --input data/pullback_snapshot.json
+
+      - name: Sync KIS holdings into watchlist (optional read-only)
+        env:
+          KIS_APP_KEY: ${{ secrets.KIS_APP_KEY }}
+          KIS_APP_SECRET: ${{ secrets.KIS_APP_SECRET }}
+          KIS_ACCOUNT_NO: ${{ secrets.KIS_ACCOUNT_NO }}
+          KIS_ENV: ${{ secrets.KIS_ENV }}
+          KIS_CONFIRM_REAL: ${{ secrets.KIS_CONFIRM_REAL }}
+          INPUT_MARKET_DATE: ${{ inputs.market_date }}
+        run: |
+          KIS_ARGS=("--watchlist" "data/watchlist.json" "--preset" "smallcap")
+          if [ -n "$INPUT_MARKET_DATE" ]; then
+            KIS_ARGS+=("--date" "$INPUT_MARKET_DATE")
+          fi
+          python -m k_bottom_radar kis-sync "${KIS_ARGS[@]}"
 
       - name: Run Exit Monitor (when data/watchlist.json exists)
         env:
@@ -347,6 +363,38 @@ jobs:
               print(f"- **요약**: {hp.get('summary', '-')}")
               if hp.get("alerts"):
                   print("- **경고**: " + " / ".join(hp["alerts"]))
+
+          pullback_path = Path("data/pullback_snapshot.json")
+          if pullback_path.exists():
+              pb = json.loads(pullback_path.read_text(encoding="utf-8"))
+              pm = pb["meta"]
+              p_cands = pb.get("candidates", [])
+              print()
+              print(f"### 🚀 Track B — 52주 신고가 눌림목 후보 ({pm['market_date']})")
+              print(
+                  f"- **요약**: 1단계 통과 `{pm['stage1_passed_count']}` → 눌림 조건 통과 `{pm['pullback_qualified_count']}` → 최종 `Top {pm['final_candidate_count']}`"
+              )
+              if not p_cands:
+                  print("> 오늘 조건을 충족한 52주 신고가 눌림목 후보가 없습니다.")
+              else:
+                  tier_map = {"A_DOUBLE_PASS": "🔥 A 더블패스", "B_TREND_READY": "🟢 B 추세준비", "C_WATCH": "👀 C 관찰"}
+                  print()
+                  print("| # | 티어 | 종목 (코드) | 현재가 / RS | 고점 이격 | 20D 수급 / 응축 | 점수 |")
+                  print("|---:|---|---|---:|---:|---:|---:|")
+                  for c in p_cands[:10]:
+                      f20 = c["flow_20d"]
+                      rs = c.get("relative_strength_20d_pct")
+                      rs_txt = f" · RS {rs:+.1f}%p" if rs is not None else ""
+                      dry = c.get("vol_dryup_10_60_ratio")
+                      dry_txt = f" (응축 {dry:.2f}x)" if dry is not None else ""
+                      print(
+                          f"| {c['rank']} | {tier_map.get(c['pullback_tier'], c['pullback_tier'])} "
+                          f"| [{c['name']}]({c['naver_url']}) (`{c['ticker']}`) "
+                          f"| {c['current_price']:,}원 ({c['change_1d_pct']:+.2f}%{rs_txt}) "
+                          f"| {c['dist_from_52w_high_pct']:.1f}% "
+                          f"| {f20['smart_money_mcap_pct']:+.2f}%{dry_txt} "
+                          f"| **{c['total_score']:.1f}** ({c['grade']}) |"
+                      )
           PY
           cat /tmp/radar_report.md >> "$GITHUB_STEP_SUMMARY"
           cat /tmp/radar_report.md
@@ -372,6 +420,7 @@ jobs:
           path: |
             data/radar_snapshot.json
             data/stock_lookup.json
+            data/pullback_snapshot.json
             data/exit_snapshot.json
             data/ml_snapshot.json
             data/pipeline_health.json
@@ -386,11 +435,15 @@ jobs:
           cp data/radar_snapshot.json _site/data/radar_snapshot.json
           cp data/radar_snapshot.sample.json _site/data/radar_snapshot.sample.json
           cp data/stock_lookup.sample.json _site/data/stock_lookup.sample.json
+          cp data/pullback_snapshot.sample.json _site/data/pullback_snapshot.sample.json
           cp data/exit_snapshot.sample.json _site/data/exit_snapshot.sample.json
           cp data/ml_snapshot.sample.json _site/data/ml_snapshot.sample.json
           cp data/pipeline_health.sample.json _site/data/pipeline_health.sample.json
           if [ -f data/stock_lookup.json ]; then
             cp data/stock_lookup.json _site/data/stock_lookup.json
+          fi
+          if [ -f data/pullback_snapshot.json ]; then
+            cp data/pullback_snapshot.json _site/data/pullback_snapshot.json
           fi
           if [ -f data/exit_snapshot.json ]; then
             cp data/exit_snapshot.json _site/data/exit_snapshot.json
