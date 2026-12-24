@@ -10,6 +10,7 @@
     lookupSnapshot: null,
     lookupQuery: "",
     lookupStatusFilter: "ALL",
+    lookupSort: "market_cap",
     selectedLookupTicker: null,
     mlSnapshot: null,
     search: "",
@@ -41,12 +42,15 @@
     twinOnlyToggle: document.getElementById("twin-only-toggle"),
     sortSelect: document.getElementById("sort-select"),
     resultCounter: document.getElementById("result-counter"),
+    radarLookupBridge: document.getElementById("radar-lookup-bridge"),
     sectorDiversityBar: document.getElementById("sector-diversity-bar"),
     candidatesTbody: document.getElementById("candidates-tbody"),
     inspectorPanel: document.getElementById("inspector-panel"),
+    lookupTabCount: document.getElementById("lookup-tab-count"),
     lookupStatusBar: document.getElementById("lookup-status-bar"),
     lookupQueryInput: document.getElementById("lookup-query-input"),
     lookupStatusFilter: document.getElementById("lookup-status-filter"),
+    lookupSortSelect: document.getElementById("lookup-sort-select"),
     lookupResultCounter: document.getElementById("lookup-result-counter"),
     lookupTbody: document.getElementById("lookup-tbody"),
     lookupInspector: document.getElementById("lookup-inspector"),
@@ -76,6 +80,18 @@
     footerSources: document.getElementById("footer-sources"),
     tabCaption: document.getElementById("tab-caption"),
   };
+
+  function normalizeSearch(value) {
+    return String(value ?? "").trim().toLowerCase().replace(/\s+/g, "");
+  }
+
+  function matchesQuery(fields, rawQuery) {
+    const q = String(rawQuery ?? "").trim().toLowerCase();
+    const qCompact = normalizeSearch(rawQuery);
+    if (!qCompact) return true;
+    const joined = fields.join(" ").toLowerCase();
+    return joined.includes(q) || normalizeSearch(joined).includes(qCompact);
+  }
 
   function escapeHtml(value) {
     return String(value ?? "")
@@ -278,9 +294,14 @@
       if (state.grade !== "ALL" && c.grade !== state.grade) return false;
       if (state.twinOnly && (c.flow_20d?.twin_buy_days || 0) < 5) return false;
       if (state.search.trim()) {
-        const q = state.search.trim().toLowerCase();
-        const hay = `${c.name} ${c.ticker} ${c.sector} ${c.sector_context?.leader_name || ""}`.toLowerCase();
-        if (!hay.includes(q)) return false;
+        if (
+          !matchesQuery(
+            [c.name, c.ticker, c.sector, c.sector_context?.leader_name || ""],
+            state.search
+          )
+        ) {
+          return false;
+        }
       }
       return true;
     });
@@ -336,15 +357,90 @@
     return Math.max(6, Math.min(94, (fromLow / denom) * 100));
   }
 
+  function openStockInLookup(ticker, queryText) {
+    const lookupTabBtn = document.getElementById("tab-btn-lookup");
+    state.lookupStatusFilter = "ALL";
+    state.lookupQuery = queryText || ticker || "";
+    state.selectedLookupTicker = ticker || null;
+    if (els.lookupStatusFilter) els.lookupStatusFilter.value = "ALL";
+    if (els.lookupQueryInput) els.lookupQueryInput.value = state.lookupQuery;
+    if (lookupTabBtn) lookupTabBtn.click();
+    renderLookupPanel();
+  }
+
+  function renderRadarLookupBridge(rawQuery, topMatchesCount) {
+    if (!els.radarLookupBridge) return;
+    const qCompact = normalizeSearch(rawQuery);
+    const lookupStocks = state.lookupSnapshot?.stocks || [];
+    if (!qCompact || !lookupStocks.length) {
+      els.radarLookupBridge.hidden = true;
+      els.radarLookupBridge.innerHTML = "";
+      return;
+    }
+    const topTickers = new Set((state.snapshot?.candidates || []).map((c) => c.ticker));
+    const hits = lookupStocks
+      .filter((s) => !topTickers.has(s.ticker) && matchesQuery([s.name, s.ticker, s.sector], rawQuery))
+      .sort((a, b) => {
+        const aExact = normalizeSearch(a.name) === qCompact || normalizeSearch(a.ticker) === qCompact ? 0 : 1;
+        const bExact = normalizeSearch(b.name) === qCompact || normalizeSearch(b.ticker) === qCompact ? 0 : 1;
+        if (aExact !== bExact) return aExact - bExact;
+        return (b.market_cap_eok || 0) - (a.market_cap_eok || 0);
+      })
+      .slice(0, 6);
+
+    if (!hits.length) {
+      if (topMatchesCount === 0) {
+        els.radarLookupBridge.hidden = false;
+        els.radarLookupBridge.innerHTML = `
+          <span><strong>전 종목 검색</strong>에서도 '${escapeHtml(rawQuery.trim())}' 종목이 없습니다.</span>
+          <a class="lookup-bridge-chip" href="https://github.com/gjhVV/ai-duo/actions/workflows/stock-inspect.yml" target="_blank" rel="noopener noreferrer">
+            🔍 실시간 1종목 정밀 조회 ↗
+          </a>
+        `;
+      } else {
+        els.radarLookupBridge.hidden = true;
+        els.radarLookupBridge.innerHTML = "";
+      }
+      return;
+    }
+
+    const chips = hits
+      .map((s) => {
+        const badge = lookupStatusBadge(s.selection_status);
+        return `
+          <button
+            type="button"
+            class="lookup-bridge-chip"
+            data-bridge-ticker="${escapeHtml(s.ticker)}"
+            data-bridge-name="${escapeHtml(s.name)}"
+          >
+            <span>${escapeHtml(s.name)}</span>
+            <span class="mono">${escapeHtml(s.ticker)}</span>
+            <span>${Number(s.total_score || 0).toFixed(1)}점 · ${escapeHtml(badge.label)}</span>
+          </button>
+        `;
+      })
+      .join("");
+    els.radarLookupBridge.hidden = false;
+    els.radarLookupBridge.innerHTML = `
+      <strong>🔍 Top 20 밖 전 종목에서 발견 (클릭해 바로 진단):</strong>
+      ${chips}
+    `;
+  }
+
   function renderCandidatesTable() {
     renderSectorDiversityBar(state.snapshot?.candidates || []);
     const filtered = getFilteredCandidates();
+    renderRadarLookupBridge(state.search, filtered.length);
     els.resultCounter.textContent = `${filtered.length}개 종목 표시 중`;
 
     if (filtered.length === 0) {
+      const hint = state.search.trim()
+        ? "오늘 Top 20 후보에는 일치하는 종목이 없습니다. 위의 '🔍 Top 20 밖 전 종목에서 발견' 버튼을 눌러 바로 4단계 진단을 확인하세요."
+        : "조건에 일치하는 후보 종목이 없습니다. 필터를 완화해 보세요.";
       els.candidatesTbody.innerHTML = `
         <tr>
-          <td colspan="7" class="empty-state">조건에 일치하는 후보 종목이 없습니다. 필터를 완화해 보세요.</td>
+          <td colspan="7" class="empty-state">${hint}</td>
         </tr>
       `;
       els.inspectorPanel.innerHTML = `<div class="empty-state">왼쪽 목록에서 종목을 선택해 주세요.</div>`;
@@ -916,20 +1012,22 @@
   function findKnownStockByQuery(query) {
     const q = String(query || "").trim();
     if (!q) return null;
-    const codeMatch = q.match(/\b(\d{6})\b/);
+    const codeMatch = q.match(/(?<![A-Za-z0-9])([A-Za-z0-9]{6})(?![A-Za-z0-9])/);
     const catalog = buildKnownStockCatalog();
-    if (codeMatch && catalog.has(codeMatch[1])) {
-      return catalog.get(codeMatch[1]);
+    if (codeMatch && /\d/.test(codeMatch[1])) {
+      const code = codeMatch[1].toUpperCase();
+      if (catalog.has(code)) {
+        return catalog.get(code);
+      }
     }
-    const lower = q.toLowerCase();
+    const qCompact = normalizeSearch(q);
     for (const entry of catalog.values()) {
-      if (String(entry.data.name || "").toLowerCase() === lower) {
+      if (normalizeSearch(entry.data.name) === qCompact || normalizeSearch(entry.data.ticker) === qCompact) {
         return entry;
       }
     }
     for (const entry of catalog.values()) {
-      const hay = `${entry.data.name} ${entry.data.ticker}`.toLowerCase();
-      if (hay.includes(lower)) {
+      if (matchesQuery([entry.data.name, entry.data.ticker], q)) {
         return entry;
       }
     }
@@ -1581,6 +1679,27 @@
       });
     }
 
+    if (els.radarLookupBridge) {
+      els.radarLookupBridge.addEventListener("click", (e) => {
+        const btn = e.target.closest("button[data-bridge-ticker]");
+        if (!btn) return;
+        openStockInLookup(btn.dataset.bridgeTicker, btn.dataset.bridgeName || state.search.trim());
+      });
+    }
+
+    if (els.searchInput) {
+      els.searchInput.addEventListener("keydown", (e) => {
+        if (e.key !== "Enter") return;
+        if (getFilteredCandidates().length === 0 && els.radarLookupBridge) {
+          const firstChip = els.radarLookupBridge.querySelector("button[data-bridge-ticker]");
+          if (firstChip) {
+            e.preventDefault();
+            openStockInLookup(firstChip.dataset.bridgeTicker, firstChip.dataset.bridgeName || state.search.trim());
+          }
+        }
+      });
+    }
+
     if (els.lookupQueryInput) {
       els.lookupQueryInput.addEventListener("input", (e) => {
         state.lookupQuery = e.target.value;
@@ -1591,6 +1710,13 @@
     if (els.lookupStatusFilter) {
       els.lookupStatusFilter.addEventListener("change", (e) => {
         state.lookupStatusFilter = e.target.value;
+        renderLookupPanel();
+      });
+    }
+
+    if (els.lookupSortSelect) {
+      els.lookupSortSelect.addEventListener("change", (e) => {
+        state.lookupSort = e.target.value;
         renderLookupPanel();
       });
     }
@@ -1661,8 +1787,9 @@
   function lookupStatusBadge(status) {
     const map = {
       TOP_CANDIDATE: { label: "✅ Top 20", cls: "status-HOLD", box: "is-top" },
-      STAGE1_FAILED: { label: "🔴 지뢰탈락", cls: "status-EXIT_ALERT", box: "is-fail" },
+      STAGE1_FAILED: { label: "🔴 1단계미달", cls: "status-EXIT_ALERT", box: "is-fail" },
       CUTOFF_LOW_HIGH: { label: "🟡 바닥권외", cls: "status-TAKE_PROFIT", box: "is-warn" },
+      CUTOFF_RS: { label: "🟡 급락소외", cls: "status-TAKE_PROFIT", box: "is-warn" },
       CUTOFF_FLOW: { label: "🟡 수급미달", cls: "status-TAKE_PROFIT", box: "is-warn" },
       CUTOFF_SCORE: { label: "🟡 점수미달", cls: "status-TAKE_PROFIT", box: "is-warn" },
       SECTOR_CAPPED: { label: "🟡 업종캡", cls: "status-TAKE_PROFIT", box: "is-warn" },
@@ -1788,6 +1915,7 @@
     if (!els.lookupTbody || !els.lookupStatusBar) return;
     const snap = state.lookupSnapshot;
     if (!snap || !Array.isArray(snap.stocks)) {
+      if (els.lookupTabCount) els.lookupTabCount.hidden = true;
       els.lookupStatusBar.innerHTML = `<span>전 종목 조회 인덱스(<code>data/stock_lookup.json</code>)를 불러오지 못했습니다.</span>`;
       els.lookupTbody.innerHTML = `<tr><td colspan="6" class="empty-state">조회 가능한 종목 데이터가 없습니다.</td></tr>`;
       renderLookupInspector(null);
@@ -1796,33 +1924,69 @@
 
     const { meta, stocks } = snap;
     const isLive = meta.data_mode === "live";
+    if (els.lookupTabCount) {
+      els.lookupTabCount.hidden = false;
+      els.lookupTabCount.textContent = formatInt(meta.total_stocks);
+    }
     els.lookupStatusBar.innerHTML = isLive
-      ? `<span><strong>LIVE 전 종목 즉시 진단</strong> (${escapeHtml(meta.market_date)} 기준 · 총 <strong>${formatInt(meta.total_stocks)}개</strong> 보통주 인덱싱) — Top 20 바깥의 어떤 종목도 이름·코드로 즉시 진단할 수 있습니다.</span><span class="mono">lookup v${escapeHtml(snap.schema_version)}</span>`
-      : `<span><strong>SAMPLE 미리보기</strong> (${formatInt(meta.total_stocks)}개) — 다음 자동 실행 시 전 종목(1,200~1,600개+) 실데이터 인덱스가 자동 연결됩니다.</span><span class="mono">lookup sample</span>`;
+      ? `<span><strong>LIVE 전 종목 즉시 진단</strong> (${escapeHtml(meta.market_date)} 기준 · 총 <strong>${formatInt(meta.total_stocks)}개</strong> 종목 인덱싱) — Top 20 바깥 종목도 공백 없이 이름·코드로 즉시 진단·정렬할 수 있습니다.</span><span class="mono">lookup v${escapeHtml(snap.schema_version)}</span>`
+      : `<span><strong>SAMPLE 미리보기</strong> (${formatInt(meta.total_stocks)}개) — 다음 자동 실행 시 KOSPI·KOSDAQ 전 종목 실데이터 인덱스가 자동 연결됩니다.</span><span class="mono">lookup sample</span>`;
 
-    const q = state.lookupQuery.trim().toLowerCase();
+    const qCompact = normalizeSearch(state.lookupQuery);
     const filter = state.lookupStatusFilter;
+    const sortBy = state.lookupSort || "market_cap";
     const matched = stocks.filter((s) => {
       if (filter === "TOP_CANDIDATE" && s.selection_status !== "TOP_CANDIDATE") return false;
       if (filter === "STAGE1_PASSED" && !s.stage1_passed) return false;
       if (filter === "STAGE1_FAILED" && s.stage1_passed) return false;
-      if (q) {
-        const hay = `${s.name} ${s.ticker} ${s.sector}`.toLowerCase();
-        if (!hay.includes(q)) return false;
+      if (qCompact) {
+        if (!matchesQuery([s.name, s.ticker, s.sector], state.lookupQuery)) return false;
       }
       return true;
     });
 
-    if (q) {
-      matched.sort((a, b) => {
-        const aExact = a.name.toLowerCase() === q || a.ticker === q ? 0 : a.name.toLowerCase().startsWith(q) ? 1 : 2;
-        const bExact = b.name.toLowerCase() === q || b.ticker === q ? 0 : b.name.toLowerCase().startsWith(q) ? 1 : 2;
-        if (aExact !== bExact) return aExact - bExact;
+    const compareBySort = (a, b) => {
+      if (sortBy === "total_score") {
+        if ((b.total_score || 0) !== (a.total_score || 0)) return (b.total_score || 0) - (a.total_score || 0);
         return (b.market_cap_eok || 0) - (a.market_cap_eok || 0);
+      }
+      if (sortBy === "rs_20d") {
+        const ra = a.relative_strength_20d_pct != null ? Number(a.relative_strength_20d_pct) : -999;
+        const rb = b.relative_strength_20d_pct != null ? Number(b.relative_strength_20d_pct) : -999;
+        if (rb !== ra) return rb - ra;
+        return (b.total_score || 0) - (a.total_score || 0);
+      }
+      if (sortBy === "smart_money") {
+        const fa = Number(a.flow_20d?.smart_money_mcap_pct ?? -999);
+        const fb = Number(b.flow_20d?.smart_money_mcap_pct ?? -999);
+        if (fb !== fa) return fb - fa;
+        return (b.total_score || 0) - (a.total_score || 0);
+      }
+      if (sortBy === "low_dist") {
+        const la = a.recent_closes?.length ? Number(a.dist_from_52w_low_pct ?? 9999) : 9999;
+        const lb = b.recent_closes?.length ? Number(b.dist_from_52w_low_pct ?? 9999) : 9999;
+        if (la !== lb) return la - lb;
+        return (b.total_score || 0) - (a.total_score || 0);
+      }
+      return (b.market_cap_eok || 0) - (a.market_cap_eok || 0);
+    };
+
+    if (qCompact) {
+      matched.sort((a, b) => {
+        const aName = normalizeSearch(a.name);
+        const bName = normalizeSearch(b.name);
+        const aTicker = normalizeSearch(a.ticker);
+        const bTicker = normalizeSearch(b.ticker);
+        const aExact = aName === qCompact || aTicker === qCompact ? 0 : aName.startsWith(qCompact) ? 1 : 2;
+        const bExact = bName === qCompact || bTicker === qCompact ? 0 : bName.startsWith(qCompact) ? 1 : 2;
+        if (aExact !== bExact) return aExact - bExact;
+        return compareBySort(a, b);
       });
+    } else if (sortBy !== "market_cap") {
+      matched.sort(compareBySort);
     }
 
-    const visible = matched.slice(0, 60);
+    const visible = matched.slice(0, 80);
     if (els.lookupResultCounter) {
       els.lookupResultCounter.textContent =
         matched.length > visible.length
@@ -1831,7 +1995,7 @@
     }
 
     if (!visible.length) {
-      els.lookupTbody.innerHTML = `<tr><td colspan="6" class="empty-state">검색어와 일치하는 종목이 없습니다. 초소형주·신규상장주는 오른쪽 '실시간 1종목 정밀 조회 ↗'를 이용해 주세요.</td></tr>`;
+      els.lookupTbody.innerHTML = `<tr><td colspan="6" class="empty-state">검색어와 일치하는 종목이 없습니다. 신규상장·장중 최신 시세는 오른쪽 '실시간 1종목 정밀 조회 ↗'를 이용해 주세요.</td></tr>`;
       renderLookupInspector(null);
       return;
     }

@@ -4,10 +4,11 @@
 
 ---
 
-## 1. 생성 방식 (추가 API 호출 0건)
+## 1. 생성 방식 (추가 API 호출 0건 · 진짜 전 종목 100% 커버)
 - `python -m k_bottom_radar run --live --output data/radar_snapshot.json --lookup-output data/stock_lookup.json`
-- `build_live_bundle`에서 이미 수집·평가된 전체 보통주(시총 하한 및 거래대금 통과 종목 전체, 약 1,200~1,600개)를 추가 API 호출 없이 경량 JSON(`data/stock_lookup.json`)으로 함께 저장합니다.
-- 이 파일 외에 초소형·저유동성 종목이나 장중 실시간 재조회가 필요할 때는 `python -m k_bottom_radar inspect --query "<종목명 또는 6자리 코드>"` CLI로 1종목만 즉시 네이버·OpenDART에서 직접 조회해 동일한 진단 객체를 출력합니다.
+- `build_live_bundle`에서 수집·평가된 보통주(시총 하한 및 거래대금 통과 종목)뿐만 아니라, **네이버 마스터·1단계 조기 탈락 종목(시총 300억 미만, 20일 거래대금 5억 미만, 우선주·ETF·스팩 등)**까지 추가 API 호출 0건으로 경량 `STAGE1_FAILED` 항목으로 포함해 **KOSPI·KOSDAQ 상장 전 종목(~4,000개+)**을 `data/stock_lookup.json`에 저장합니다.
+- 50종목 초과 인덱스 저장 시에는 컴팩트 JSON(`separators=(",", ":")`)으로 직렬화해 모바일 로딩 속도를 최적화합니다.
+- 장중 실시간 재조회나 저유동성·초소형주의 4단계 정밀 재무/수급/DART 분석이 필요할 때는 `python -m k_bottom_radar inspect --query "<종목명 또는 6자리 코드>"` CLI로 1종목만 즉시 네이버·OpenDART에서 직접 조회해 동일한 진단 객체를 출력합니다.
 
 ---
 
@@ -22,7 +23,7 @@
     "data_mode": "live",
     "market_regime": "NEUTRAL",
     "effective_min_score": 50.0,
-    "total_stocks": 1420
+    "total_stocks": 4200
   },
   "stocks": [
     {
@@ -83,21 +84,23 @@
 
 ### `selection_status` 열거값 (우선순위 판정)
 1. `"TOP_CANDIDATE"`: 오늘 Top 20 최종 후보 선정 (`rank` 1~20 부여)
-2. `"STAGE1_FAILED"`: 1단계 지뢰 제거 탈락 (`stage1_failed_reasons`에 구체 사유 포함)
+2. `"STAGE1_FAILED"`: 1단계 지뢰 제거 탈락 (시총·거래대금 미달, 보통주 외 종목, 재무/오버행 탈락 등 `stage1_failed_reasons`에 구체 사유 포함)
 3. `"CUTOFF_LOW_HIGH"`: 1단계 통과했으나 52주 저점/고점 바닥권 컷오프 미충족 (`low > 35%` 또는 `high > -15%`)
-4. `"CUTOFF_FLOW"`: 20일 및 5일 외인·기관 합산 수급 모두 순매도
-5. `"CUTOFF_SCORE"`: 종합 점수가 `effective_min_score` 미만
-6. `"SECTOR_CAPPED"`: 점수·바닥·수급 모두 충족했으나 동일 업종 분산 캡(최대 3종목) 초과로 제외
-7. `"RANK_OUTSIDE_TOP20"`: 모든 기준 충족했으나 상위 20위권 밖
+4. `"CUTOFF_RS"`: 1단계·바닥권 통과했으나 최근 20거래일 지수 대비 상대강도(RS)가 `-15%p` 미만인 급락 소외주(낙하 칼날)
+5. `"CUTOFF_FLOW"`: 20일 및 5일 외인·기관 합산 수급 모두 순매도
+6. `"CUTOFF_SCORE"`: 종합 점수가 `effective_min_score` 미만
+7. `"SECTOR_CAPPED"`: 점수·바닥·수급 모두 충족했으나 동일 업종 분산 캡(최대 3종목) 초과로 제외
+8. `"RANK_OUTSIDE_TOP20"`: 모든 기준 충족했으나 상위 20위권 밖
 
 ### 불변식
 1. `meta.total_stocks == len(stocks)`
-2. `stocks`는 시가총액 내림차순(`market_cap_eok` desc, 동점 시 `ticker` asc)으로 정렬합니다.
-3. `recent_closes`는 최근 최대 20거래일 종가(양의 정수) 리스트입니다.
-4. `selection_status == "TOP_CANDIDATE"`이면 `rank`는 `1` 이상 정수, 그 외에는 `null`입니다.
+2. `ticker`는 6자리 KRX 코드(`^[0-9A-Z]{6}$`, 영문혼합 코드 포함)로 대문자 정규화합니다.
+3. `stocks`는 시가총액 내림차순(`market_cap_eok` desc, 동점 시 `ticker` asc)으로 정렬합니다.
+4. `recent_closes`는 최근 최대 20거래일 종가(양의 정수) 리스트입니다(마스터 전용 경량 항목은 `[]` 허용).
+5. `selection_status == "TOP_CANDIDATE"`이면 `rank`는 `1` 이상 정수, 그 외에는 `null`입니다.
 
 ---
 
 ## 3. 단일 종목 실시간 정밀 조회 CLI (`inspect`)
 - 명령어: `python -m k_bottom_radar inspect --query "<종목명 또는 6자리 코드>" [--date YYYY-MM-DD] [--cache-dir data/cache] [--disable-dart] [--output /tmp/stock_inspect.json]`
-- 네이버 종목 마스터에서 종목명(정확 일치 → 부분 일치) 또는 6자리 코드를 해석해 실시간 네이버 시세·수급·연간/분기 재무·업종·지수(시장 국면 & 20D RS)·OpenDART 오버행/촉매 공시를 직접 조회하고 `StockLookupItem`과 동일한 구조로 출력합니다.
+- 네이버 종목 마스터에서 종목명(정확 일치 → 부분 일치) 또는 6자리 코드(영문혼합 포함)를 해석해 실시간 네이버 시세·수급·연간/분기 재무·업종·지수(시장 국면 & 20D RS)·OpenDART 오버행/촉매 공시를 직접 조회하고 `StockLookupItem`과 동일한 구조로 출력합니다.
