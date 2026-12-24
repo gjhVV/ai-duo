@@ -8,8 +8,10 @@ from datetime import date, datetime, timedelta
 import logging
 import math
 import os
+from pathlib import Path
 import re
 from statistics import pstdev
+from tempfile import NamedTemporaryFile
 from typing import Any, Iterable, Mapping, Sequence
 
 from .analysis.retrospective import classify_reference_groups
@@ -17,7 +19,11 @@ from .collectors.cache import JsonCache
 from .collectors.krx import KRXCollector
 from .collectors.naver import NaverCollector
 from .config import RadarConfig
-from .screener import score_candidate
+from .models import RadarSnapshot
+from .lookup_models import (
+    LookupFlowSummary, LookupSectorContext, SelectionStatus, StockLookupItem, StockLookupSnapshot,
+)
+from .screener import GateResult, grade_for_score, score_candidate
 from .screener.stage3_flow import flow_price_divergence_detected
 from .screener.stage1_filter import evaluate_stage1, filter_stage1
 
@@ -1317,3 +1323,351 @@ def build_live_bundle(
         },
         "reference_groups": {"winners": len(winners), "controls": len(controls)},
     }
+
+
+def calibrated_scores(
+    analysis: Mapping[str, Any], weights: Mapping[str, float]
+) -> tuple[dict[str, float], float]:
+    """Use exactly the same score calibration for radar and lookup."""
+    raw = analysis["scores"]
+    scores = {
+        stage: round(raw[stage] / budget * weights[stage], 1)
+        for stage, budget in (("stage2_price", 30), ("stage3_flow", 35), ("stage4_catalyst", 35))
+    }
+    return scores, round(sum(scores.values()), 1)
+
+
+def candidate_explanations(
+    stock: Mapping[str, Any], analysis: Mapping[str, Any]
+) -> tuple[list[str], list[str]]:
+    """Enrich screener explanations consistently with the radar snapshot."""
+    evidence_reasons = list(analysis["evidence_reasons"])
+    event_summary = str(stock.get("shareholder_event_summary", "") or "").strip()
+    if stock.get("shareholder_event") and event_summary:
+        dart_reason = f"DART 공시: {event_summary}"
+        event_reason_index = next(
+            (
+                index for index, reason in enumerate(evidence_reasons)
+                if "주주환원/공시 촉매" in reason
+            ),
+            None,
+        )
+        if event_reason_index is not None:
+            evidence_reasons[event_reason_index] = dart_reason
+        elif len(evidence_reasons) < 4:
+            evidence_reasons.append(dart_reason)
+        elif evidence_reasons:
+            evidence_reasons[-1] = dart_reason
+    risk_notes = list(analysis["risk_notes"])
+    relative_strength = stock.get("relative_strength_20d_pct")
+    try:
+        relative_strength = float(relative_strength) if relative_strength is not None else None
+    except (TypeError, ValueError):
+        relative_strength = None
+    if relative_strength is not None and math.isfinite(relative_strength):
+        if relative_strength >= 3.0:
+            evidence_reasons.append(
+                f"지수 대비 초과강세: 20D 상대강도 +{relative_strength:.1f}%p"
+            )
+        if relative_strength <= -5.0:
+            risk_notes.append(
+                f"지수 대비 약세 주의: 20D 상대강도 {relative_strength:.1f}%p"
+            )
+    twenty_day_flow, five_day_flow = _smart_money_flow_totals(stock)
+    if twenty_day_flow <= 0 < five_day_flow:
+        guidance = "20일 누적 수급은 음수이나 최근 5거래일 외인·기관 순매수로 반전 초입"
+        if guidance not in risk_notes:
+            risk_notes.append(guidance)
+    return evidence_reasons, risk_notes
+
+
+def apply_sector_cap(prepared: list[dict], maximum: int) -> list[dict]:
+    """Apply the cap to score-ordered stocks before the global Top 20 cut."""
+    if maximum <= 0:
+        return prepared
+    sector_counts: dict[str, int] = {}
+    diverse: list[dict] = []
+    for candidate in prepared:
+        sector = str(candidate.get("sector") or "업종 미분류").strip() or "업종 미분류"
+        if sector_counts.get(sector, 0) >= maximum:
+            continue
+        sector_counts[sector] = sector_counts.get(sector, 0) + 1
+        diverse.append(candidate)
+    return diverse
+
+
+def _lookup_cutoff(
+    stock: Mapping[str, Any], stage1_passed: bool, failed_reasons: Sequence[str],
+    total_score: float, config: RadarConfig, effective_min_score: float,
+) -> tuple[SelectionStatus, str] | None:
+    """Return the first failed eligibility gate, in lookup contract order."""
+    if not stage1_passed:
+        return "STAGE1_FAILED", "1단계 지뢰 제거 탈락: " + "; ".join(failed_reasons)
+    if not _passes_candidate_cutoffs(stock, total_score, config, min_score=0):
+        low = stock.get("dist_from_52w_low_pct")
+        high = stock.get("dist_from_52w_high_pct")
+        return (
+            "CUTOFF_LOW_HIGH",
+            f"52주 저점 대비 {low}% · 고점 대비 {high}%로 바닥권 기준"
+            f"(저점 0~{config.max_candidate_low_distance_pct:g}% · 고점 {config.max_candidate_high_distance_pct:g}% 이하) 미충족.",
+        )
+    if not passes_smart_flow_cutoff(stock, config):
+        twenty, five = _smart_money_flow_totals(stock)
+        return "CUTOFF_FLOW", f"외인·기관 합산 20일 {twenty:+.2f}억 원 · 5일 {five:+.2f}억 원으로 순매수 기준 미충족."
+    if total_score < effective_min_score:
+        return "CUTOFF_SCORE", f"종합 {total_score:.1f}점으로 최소 선정 점수 {effective_min_score:g}점 미달."
+    return None
+
+
+def _lookup_item(
+    stock: Mapping[str, Any], analysis: Mapping[str, Any], gate: GateResult,
+    scores: Mapping[str, float], total: float, status: SelectionStatus, summary: str,
+    *, rank: int | None = None,
+) -> StockLookupItem:
+    flow = {key: stock["flow_20d"][key] for key in LookupFlowSummary.model_fields if key != "divergence_detected"}
+    flow["divergence_detected"] = flow_price_divergence_detected(stock)
+    context = {key: stock["sector_context"][key] for key in LookupSectorContext.model_fields}
+    evidence, risks = candidate_explanations(stock, analysis)
+    if not gate.passed:
+        risks = list(dict.fromkeys([*gate.failed_reasons, *risks]))
+    closes = [int(round(point["close"])) for point in stock.get("price_series", [])[-20:]]
+    fields = (
+        "ticker", "name", "market", "sector", "current_price", "change_1d_pct", "market_cap_eok",
+        "avg_value_20d_eok", "dist_from_52w_low_pct", "dist_from_52w_high_pct", "volume_ratio_20d",
+        "fundamentals", "naver_url",
+    )
+    return StockLookupItem.model_validate({
+        **{key: stock[key] for key in fields},
+        "relative_strength_20d_pct": _finite(stock.get("relative_strength_20d_pct")),
+        "ma20": stock.get("ma20", sum(closes) / len(closes) if len(closes) == 20 else 0.0),
+        "stage1_passed": gate.passed,
+        "stage1_failed_reasons": list(gate.failed_reasons),
+        "selection_status": status,
+        "selection_summary": summary,
+        "rank": rank,
+        "total_score": total,
+        "grade": grade_for_score(total),
+        "scores": scores,
+        "flow_20d": flow,
+        "smart_money_5d_eok": _smart_money_flow_totals(stock)[1],
+        "sector_context": context,
+        "evidence_reasons": evidence,
+        "risk_notes": risks,
+        "recent_closes": closes,
+    })
+
+
+def build_lookup_snapshot(
+    bundle: Mapping[str, Any], snapshot: RadarSnapshot, *, config: RadarConfig | None = None,
+) -> StockLookupSnapshot:
+    """Index every already-collected stock; never call a collector.
+
+    Replay the pre-Top-20 sector cap in stable score order, not just the
+    sectors represented in the final Top 20 (some capped stocks rank lower).
+    """
+    active_config = config or RadarConfig.from_env()
+    weights = snapshot.retrospective.calibrated_weights.model_dump()
+    effective_min_score = snapshot.meta.effective_min_score
+    if effective_min_score is None:
+        effective_min_score = active_config.min_candidate_score
+    final = {candidate.ticker: candidate for candidate in snapshot.candidates}
+    evaluated = []
+    eligible: list[dict] = []
+    for stock in bundle["stocks"]:
+        analysis = score_candidate(stock, active_config)
+        gate = evaluate_stage1(stock, active_config)
+        scores, total = calibrated_scores(analysis, weights)
+        cutoff = _lookup_cutoff(stock, gate.passed, gate.failed_reasons, total, active_config, effective_min_score)
+        evaluated.append((stock, analysis, gate, scores, total, cutoff))
+        if cutoff is None:
+            eligible.append({"ticker": stock["ticker"], "sector": stock["sector"], "total_score": total})
+    eligible.sort(key=lambda row: row["total_score"], reverse=True)
+    uncapped = {row["ticker"] for row in apply_sector_cap(eligible, active_config.max_candidates_per_sector)}
+    items = []
+    for stock, analysis, gate, scores, total, cutoff in evaluated:
+        ticker = stock["ticker"]
+        candidate = final.get(ticker)
+        rank = None
+        if candidate is not None:
+            rank = candidate.rank
+            scores, total = candidate.scores.model_dump(), candidate.total_score
+            status, summary = "TOP_CANDIDATE", f"오늘 Top 20 최종 후보 {rank}위로 선정되었습니다 (종합 {total:.1f}점 · {candidate.grade}등급)."
+        elif cutoff is not None:
+            status, summary = cutoff
+        elif ticker not in uncapped:
+            status, summary = "SECTOR_CAPPED", f"선정 기준을 충족했으나 동일 업종 최대 {active_config.max_candidates_per_sector}종목 분산 캡으로 제외되었습니다."
+        else:
+            status, summary = "RANK_OUTSIDE_TOP20", "선정 기준을 충족했으나 전체 종합 점수 상위 20위권 밖입니다."
+        items.append(_lookup_item(stock, analysis, gate, scores, total, status, summary, rank=rank))
+    items.sort(key=lambda item: (-item.market_cap_eok, item.ticker))
+    return StockLookupSnapshot(
+        schema_version="1.0.0",
+        meta={
+            "generated_at": snapshot.meta.generated_at, "market_date": snapshot.meta.market_date,
+            "data_mode": snapshot.meta.data_mode, "market_regime": snapshot.meta.market_regime or "NEUTRAL",
+            "effective_min_score": effective_min_score, "total_stocks": len(items),
+        },
+        stocks=items,
+    )
+
+
+def write_lookup_snapshot(snapshot: StockLookupSnapshot, path: Path) -> None:
+    """Serialize before replacing the target with a same-directory temp file."""
+    path = Path(path)
+    payload = snapshot.model_dump_json(indent=2) + "\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as handle:
+            temporary = Path(handle.name)
+            handle.write(payload)
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+class _InspectCache(JsonCache):
+    """Refresh volatile quotes/flows during today's inspection, not weekly fundamentals."""
+
+    _VOLATILE = frozenset({
+        "naver-market", "naver-daily", "naver-investor", "naver-index",
+        "naver-stock", "opendart-list",
+    })
+
+    def get(self, namespace: str, key: str, cache_date: date | None = None) -> Any | None:
+        if namespace in self._VOLATILE and (cache_date or date.today()) == date.today():
+            return None
+        return super().get(namespace, key, cache_date)
+
+
+def inspect_stock_snapshot(
+    query: str, *, market_date: date | datetime | str | None = None,
+    cache_dir: str | Path | None = None, disable_dart: bool = False,
+    naver_collector: Any | None = None, dart_collector: Any | None = None,
+    config: RadarConfig | None = None,
+) -> StockLookupSnapshot:
+    """Collect and diagnose just one ticker, retaining metadata for CLI export."""
+    from .exit_monitor import _sector_for_profile, resolve_ticker_query
+
+    active_config = config or RadarConfig.from_env()
+    as_of = _as_date(market_date) if market_date is not None else date.today()
+    cache = _InspectCache(cache_dir or active_config.cache_dir)
+    naver = naver_collector or NaverCollector(cache=cache)
+    if not str(query or "").strip():
+        raise ValueError("종목명 또는 6자리 종목코드를 입력하세요")
+    listings = naver.get_market_master(as_of, ("KOSPI", "KOSDAQ"))
+    ticker, name = resolve_ticker_query(query, listings)
+    listing = next((dict(row) for row in listings if str(row.get("ticker", "")).zfill(6) == ticker), {})
+    profile = dict(naver.get_stock_profile(ticker, cache_date=as_of))
+    market = str(listing.get("market") or profile.get("market") or "").upper()
+    if market not in {"KOSPI", "KOSDAQ"}:
+        raise ValueError(f"종목 {ticker}의 KOSPI/KOSDAQ 시장을 확인할 수 없습니다")
+    industry_map = {}
+    industry_method = getattr(naver, "get_industry_map", None)
+    if callable(industry_method):
+        try:
+            industry_map = industry_method(as_of) or {}
+        except Exception as exc:
+            LOGGER.warning("Naver industry list collection failed: %s", exc)
+    profile["sector"] = _sector_for_profile(profile, listing, industry_map)
+    master = {"ticker": ticker, "name": listing.get("name") or profile.get("name") or name, "market": market}
+    naver_row = dict(listing)
+    for field in ("market_cap", "market_cap_eok"):
+        if naver_row.get(field) is None and profile.get(field) is not None:
+            naver_row[field] = profile[field]
+
+    start_day = as_of - timedelta(days=HISTORY_CALENDAR_DAYS)
+    daily = [
+        row for row in _daily_rows(naver.get_daily_market_data(ticker, start_day, as_of))
+        if row["date"] <= as_of
+    ]
+    flows = _flow_rows(naver.get_investor_trading_value(ticker, start_day, as_of, max_pages=FULL_TREND_MAX_PAGES))
+    histories = _indexes_as_of(_collect_market_index_histories(naver, start_day, as_of, LOGGER), as_of)
+    regime = _combined_market_regime(histories)
+    # Historical daily prices must not use today's profile's 52-week range or
+    # listed daily percentage; annual/quarterly profile itself is latest available.
+    historical = market_date is not None and as_of < date.today()
+    stock = _build_stock_features(
+        master, daily, flows, profile, naver_row,
+        end_index=len(daily) - 1 if historical else None,
+        index_histories=histories, regime_score=market_regime_score(regime),
+    )
+    if stock is None:
+        raise ValueError(f"종목 {ticker}의 유효한 일봉이 10거래일 미만입니다")
+    # _build_stock_features supplies a self-leader fallback with a zero gap.
+    quarter_method = getattr(naver, "get_quarterly_financial_metrics", None)
+    if callable(quarter_method):
+        try:
+            quarterly = quarter_method(ticker, cache_date=as_of)
+            if isinstance(quarterly, Mapping):
+                margin_change = _finite(quarterly.get("op_margin_change_qoq_pct"))
+                if margin_change is not None:
+                    stock["op_margin_change_qoq_pct"] = margin_change
+                stock["quarterly_turnaround"] = bool(quarterly.get("quarterly_turnaround"))
+                stock["earnings_turnaround"] = bool(stock.get("earnings_turnaround") or stock["quarterly_turnaround"])
+        except Exception as exc:
+            LOGGER.warning("Naver quarterly collection failed for %s: %s", ticker, exc)
+
+    dart = None if disable_dart else dart_collector
+    if dart is None and not disable_dart and active_config.opendart_api_key:
+        from .collectors.dart import DartCollector
+
+        dart = DartCollector(active_config.opendart_api_key, cache=cache)
+    if dart is not None:
+        try:
+            events = dart.get_company_events(
+                ticker, as_of_date=as_of,
+                overhang_lookback_days=active_config.overhang_lookback_days,
+                overhang_max_events=active_config.overhang_max_events,
+                catalyst_lookback_days=active_config.catalyst_lookback_days,
+            )
+            if not isinstance(events, Mapping) or events.get("available") is False:
+                raise ValueError("OpenDART did not return usable disclosure data")
+            stock["overhang_safe"] = bool(stock["overhang_safe"] and events.get("overhang_safe", True))
+            stock["shareholder_event"] = bool(stock["shareholder_event"] or events.get("shareholder_event", False))
+            stock["shareholder_event_summary"] = str(events.get("shareholder_event_summary") or "")
+        except Exception as exc:
+            stock["overhang_safe"] = False
+            LOGGER.warning("OpenDART collection failed for %s: %s", ticker, exc)
+
+    floor = active_config.min_candidate_score
+    if regime == "BEAR" and floor > 0:
+        floor += active_config.bear_regime_min_score_delta
+    if not math.isfinite(floor) or floor < 0:
+        raise ValueError("effective_min_score must be finite and non-negative")
+    gate = evaluate_stage1(stock, active_config)
+    analysis = score_candidate(stock, active_config)
+    # No reference population to calibrate against: use the normal stage scores.
+    scores = analysis["scores"]
+    total = round(sum(scores.values()), 1)
+    cutoff = _lookup_cutoff(stock, gate.passed, gate.failed_reasons, total, active_config, floor)
+    status, summary = cutoff or (
+        "RANK_OUTSIDE_TOP20",
+        "개별 선정 기준을 충족했으나 단일 종목 조회로 Top 20 순위·업종 캡은 확인할 수 없습니다.",
+    )
+    item = _lookup_item(stock, analysis, gate, scores, total, status, summary)
+    if historical:
+        item.risk_notes.append("가격·수급은 지정일 기준이며 재무·시가총액은 최신 제공 자료일 수 있습니다.")
+    return StockLookupSnapshot(
+        schema_version="1.0.0",
+        meta={
+            "generated_at": datetime.now().astimezone(), "market_date": as_of,
+            "data_mode": "live", "market_regime": regime,
+            "effective_min_score": floor, "total_stocks": 1,
+        },
+        stocks=[item],
+    )
+
+
+def inspect_stock(
+    query: str, *, market_date: date | datetime | str | None = None,
+    cache_dir: str | Path | None = None, disable_dart: bool = False,
+    naver_collector: Any | None = None, dart_collector: Any | None = None,
+    config: RadarConfig | None = None,
+) -> StockLookupItem:
+    """Return a single live diagnosis with the same fields as the lookup index."""
+    return inspect_stock_snapshot(
+        query, market_date=market_date, cache_dir=cache_dir, disable_dart=disable_dart,
+        naver_collector=naver_collector, dart_collector=dart_collector, config=config,
+    ).stocks[0]
