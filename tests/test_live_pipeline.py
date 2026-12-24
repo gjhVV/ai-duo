@@ -15,6 +15,7 @@ from k_bottom_radar.pipeline import (
     _make_backtest_periods,
     _daily_rows,
     build_live_bundle,
+    build_lookup_snapshot,
     passes_smart_flow_cutoff,
 )
 import k_bottom_radar.pipeline as pipeline_module
@@ -223,7 +224,7 @@ def test_live_cli_passes_options_and_writes_valid_snapshot(tmp_path, monkeypatch
             "run", "--live", "--date", MARKET_DATE.isoformat(), "--markets", "KOSPI,KOSDAQ",
             "--max-stocks", "3", "--cache-dir", str(tmp_path / "cache"), "--disable-dart",
             "--source", "naver", "--workers", "2", "--full-history",
-            "--min-score", "0", "--min-price", "0",
+            "--min-score", "0", "--min-price", "0", "--min-rs", "-12",
             "--output", str(output),
         ]
     )
@@ -236,6 +237,7 @@ def test_live_cli_passes_options_and_writes_valid_snapshot(tmp_path, monkeypatch
     assert observed["full_history"] is True
     assert observed["min_score"] == 0
     assert observed["config"].min_price_won == 0
+    assert observed["config"].min_candidate_rs_20d_pct == -12
     assert observed["cache_dir"] == str(tmp_path / "cache")
     assert observed["source"] == "naver"
     assert observed["disable_dart"] is True
@@ -572,7 +574,11 @@ def test_two_pass_collection_skips_enrichment_for_small_and_low_liquidity_stocks
 
         def get_market_master(self, market_date, markets, *, max_pages=1000):
             return [
-                {"ticker": ticker, "name": name, "market": "KOSPI", "market_cap": cap * WON_PER_EOK}
+                {
+                    "ticker": ticker, "name": name, "market": "KOSPI",
+                    "market_cap": cap * WON_PER_EOK, "current_price": 1_000,
+                    "change_1d_pct": 1.25, "sector": "전자",
+                }
                 for ticker, name, cap, _ in self.rows
             ]
 
@@ -635,6 +641,24 @@ def test_two_pass_collection_skips_enrichment_for_small_and_low_liquidity_stocks
     assert bundle["collection_stats"]["exclusions"]["price_ok"] == 0
     assert bundle["collection_stats"]["exclusions"]["liquidity_ok"] == 1
     assert bundle["collection_stats"]["exclusions"]["normal_listing"] == 1
+
+    lookup_only = {row["ticker"]: row for row in bundle["lookup_only_stocks"]}
+    assert set(lookup_only) == {"005935", "000002", "000003", "000004"}
+    assert lookup_only["005935"]["current_price"] == 1_000
+    assert "보통주 외" in lookup_only["005935"]["stage1_failed_reasons"][0]
+    assert lookup_only["000002"]["market_cap_eok"] == 100
+    assert lookup_only["000003"]["avg_value_20d_eok"] < 5
+    assert lookup_only["000004"]["recent_closes"]
+
+    calls_before_lookup = (len(naver.daily_calls), len(naver.flow_calls), len(naver.profile_calls), len(dart.calls))
+    radar = cli._build_snapshot(bundle, min_score=0, config=RadarConfig(min_market_cap_eok=800))
+    lookup = build_lookup_snapshot(bundle, radar, config=RadarConfig(min_market_cap_eok=800))
+    calls_after_lookup = (len(naver.daily_calls), len(naver.flow_calls), len(naver.profile_calls), len(dart.calls))
+    assert calls_after_lookup == calls_before_lookup
+    assert lookup.meta.total_stocks == 5
+    lookup_rows = {item.ticker: item for item in lookup.stocks}
+    assert set(lookup_rows) == {"000001", "005935", "000002", "000003", "000004"}
+    assert all(lookup_rows[ticker].selection_status == "STAGE1_FAILED" for ticker in lookup_only)
 
 
 def test_industry_code_uses_shared_name_map_then_code_fallback() -> None:
@@ -763,20 +787,22 @@ def test_backtest_periods_apply_final_candidate_cutoffs(monkeypatch) -> None:
     from k_bottom_radar import pipeline as pipeline_module
 
     distances = {
-        "000001": (20.0, -20.0, 60.0, 1.0, -1.0),
-        "000002": (20.0, -20.0, 60.0, -1.0, 1.0),
-        "000003": (20.0, -20.0, 60.0, -1.0, -1.0),
-        "000004": (20.0, -20.0, 49.0, 1.0, 1.0),
-        "000005": (36.0, -20.0, 60.0, 1.0, 1.0),
-        "000006": (20.0, -14.0, 60.0, 1.0, 1.0),
+        "000001": (20.0, -20.0, 60.0, 1.0, -1.0, 0.0),
+        "000002": (20.0, -20.0, 60.0, -1.0, 1.0, 0.0),
+        "000003": (20.0, -20.0, 60.0, -1.0, -1.0, 0.0),
+        "000004": (20.0, -20.0, 49.0, 1.0, 1.0, 0.0),
+        "000005": (36.0, -20.0, 60.0, 1.0, 1.0, 0.0),
+        "000006": (20.0, -14.0, 60.0, 1.0, 1.0, 0.0),
+        "000007": (20.0, -20.0, 60.0, 1.0, 1.0, -16.0),
     }
 
     def fake_features(master, daily, flow_by_day, profile, naver_row, *, end_index=None):
-        low_distance, high_distance, _, flow20, flow5 = distances[master["ticker"]]
+        low_distance, high_distance, _, flow20, flow5, relative_strength = distances[master["ticker"]]
         return {
             "ticker": master["ticker"], "name": master["ticker"], "sector": "전자",
             "market_cap_eok": 1_000, "dist_from_52w_low_pct": low_distance,
             "dist_from_52w_high_pct": high_distance,
+            "relative_strength_20d_pct": relative_strength,
             "flow_20d": {"foreign_eok": flow20, "inst_eok": 0.0},
             "smart_money_5d_eok": flow5,
         }

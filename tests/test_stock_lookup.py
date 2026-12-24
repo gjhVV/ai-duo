@@ -135,6 +135,76 @@ def test_lookup_skips_one_invalid_item_and_keeps_snapshot_invariants(caplog):
     )
 
 
+def test_lookup_merges_lookup_only_stocks_and_deduplicates_tickers():
+    bundle = make_bundle()
+    duplicate = bundle["stocks"][0]
+    bundle["lookup_only_stocks"] = [
+        {
+            "ticker": duplicate["ticker"], "name": "중복 행", "market": "KOSPI",
+            "current_price": 150, "market_cap_eok": 500,
+            "stage1_failed_reasons": ["중복 ticker는 기존 상세 행을 유지"],
+        },
+        {
+            "ticker": "900001", "name": "마이크로캡", "market": "KOSDAQ",
+            "current_price": 120, "market_cap_eok": 90,
+            "stage1_failed_reasons": ["시가총액 기준 미달"],
+        },
+    ]
+    radar = cli._build_snapshot(bundle, config=RadarConfig())
+
+    lookup = build_lookup_snapshot(bundle, radar, config=RadarConfig())
+    by_ticker = {item.ticker: item for item in lookup.stocks}
+
+    assert lookup.meta.total_stocks == len(bundle["stocks"]) + 1
+    assert len(by_ticker) == lookup.meta.total_stocks
+    assert by_ticker["900001"].selection_status == "STAGE1_FAILED"
+    assert by_ticker["900001"].current_price == 120
+    assert by_ticker[duplicate["ticker"]].name == duplicate["name"]
+    assert [(-item.market_cap_eok, item.ticker) for item in lookup.stocks] == sorted(
+        (-item.market_cap_eok, item.ticker) for item in lookup.stocks
+    )
+
+
+def test_rs_cutoff_is_reported_in_lookup_and_excludes_candidate():
+    bundle = make_bundle()
+    bundle["stocks"][0]["relative_strength_20d_pct"] = -15.1
+    config = RadarConfig(require_positive_smart_flow=False, max_candidates_per_sector=0)
+    radar = cli._build_snapshot(bundle, config=config, min_score=0)
+
+    lookup = build_lookup_snapshot(bundle, radar, config=config)
+    item = next(stock for stock in lookup.stocks if stock.ticker == "000001")
+
+    assert "000001" not in {candidate.ticker for candidate in radar.candidates}
+    assert item.selection_status == "CUTOFF_RS"
+    assert "상대강도" in item.selection_summary
+
+
+def test_lookup_uses_compact_json_for_more_than_fifty_stocks(tmp_path):
+    bundle = make_bundle()
+    bundle["lookup_only_stocks"] = [
+        {
+            "ticker": f"7{index:05d}", "name": f"조회전용{index}", "market": "KOSPI",
+            "current_price": 100 + index, "market_cap_eok": 10 + index,
+            "stage1_failed_reasons": ["전 종목 인덱스 회귀 테스트"],
+        }
+        for index in range(60)
+    ]
+    config = RadarConfig()
+    radar = cli._build_snapshot(bundle, config=config)
+    lookup = build_lookup_snapshot(bundle, radar, config=config)
+    output = tmp_path / "stock_lookup.json"
+
+    pipeline.write_lookup_snapshot(lookup, output)
+
+    text = output.read_text(encoding="utf-8")
+    expected = json.dumps(
+        lookup.model_dump(mode="json"), ensure_ascii=False, separators=(",", ":")
+    ) + "\n"
+    assert len(lookup.stocks) > 50
+    assert text == expected
+    assert StockLookupSnapshot.model_validate_json(text).meta.total_stocks == len(lookup.stocks)
+
+
 @pytest.mark.parametrize("mutation", [
     lambda x: x["meta"].update(total_stocks=4),
     lambda x: x["stocks"].reverse(),

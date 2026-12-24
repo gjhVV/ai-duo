@@ -146,6 +146,21 @@ def test_stage2_rejects_small_high_discount_and_new_low(safe_stock: dict) -> Non
     assert any("신저가" in risk for risk in result.risks)
 
 
+@pytest.mark.parametrize(
+    ("relative_strength", "expected", "reason_key"),
+    [(3.0, 2.0, "evidence"), (0.0, 1.0, "evidence"), (-8.0, 0.0, "risk")],
+)
+def test_stage2_scores_relative_strength_within_trend_cap(
+    relative_strength: float, expected: float, reason_key: str,
+) -> None:
+    result = score_stage2({"relative_strength_20d_pct": relative_strength})
+
+    assert result.details["trend_reversal"] == expected
+    assert 0 <= result.details["trend_reversal"] <= 8
+    reasons = result.evidence if reason_key == "evidence" else result.risks
+    assert any("상대강도" in reason for reason in reasons)
+
+
 def test_stage3_normalizes_flow_and_scores_boundary_and_divergence(safe_stock: dict) -> None:
     safe_stock["market_cap_eok"] = 10_000
     safe_stock["flow_20d"] = {"smart_money_mcap_pct": 0.3, "twin_buy_days": 4}
@@ -180,6 +195,27 @@ def test_stage3_detects_price_flow_divergence_from_series(safe_stock: dict) -> N
     assert result.details["flow_price_divergence"] == 8
 
 
+@pytest.mark.parametrize(
+    ("five_day", "expected_score", "expected_momentum"),
+    [(35.0, 5.2, 2.0), (-30.0, 0.2, -3.0)],
+)
+def test_stage3_scores_recent_five_day_flow_momentum(
+    safe_stock: dict, five_day: float, expected_score: float, expected_momentum: float,
+) -> None:
+    safe_stock["flow_20d"] = {
+        "foreign_eok": 80.0, "inst_eok": 20.0, "smart_money_mcap_pct": 0.3,
+        "twin_buy_days": 0,
+    }
+    safe_stock["smart_money_5d_eok"] = five_day
+
+    result = score_stage3(safe_stock)
+
+    assert result.details["short_term_flow_momentum"] == expected_momentum
+    assert result.score == expected_score
+    reasons = result.evidence if expected_momentum > 0 else result.risks
+    assert any("5거래일" in reason for reason in reasons)
+
+
 def test_stage4_scores_sector_earnings_valuation_and_event(safe_stock: dict) -> None:
     safe_stock.update(
         {
@@ -202,6 +238,23 @@ def test_stage4_scores_sector_earnings_valuation_and_event(safe_stock: dict) -> 
         "sector_catchup": 15, "earnings_turnaround": 12, "valuation_and_events": 8
     }
     assert any("키맞추기 갭" in reason for reason in result.evidence)
+
+
+def test_stage4_rewards_profitable_undervaluation_and_limits_value_trap(safe_stock: dict) -> None:
+    profitable = dict(safe_stock, fundamentals={"pbr": 0.8, "per": 10, "roe_pct": 4})
+    profitable_result = score_stage4(profitable)
+    assert profitable_result.details["valuation_and_events"] == 7
+    assert any("수익성 동반 저평가" in reason for reason in profitable_result.evidence)
+
+    value_trap = dict(
+        safe_stock,
+        fundamentals={"pbr": 0.7, "per": None, "roe_pct": -4, "op_margin_pct": -3},
+        earnings_turnaround=False,
+        shareholder_event=False,
+    )
+    trap_result = score_stage4(value_trap)
+    assert trap_result.details["valuation_and_events"] == 2.5
+    assert any("밸류트랩" in reason for reason in trap_result.risks)
 
 
 def test_grade_boundaries() -> None:

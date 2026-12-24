@@ -11,7 +11,7 @@ from .models import ContractModel, Fundamentals, StageScores, normalize_ticker_c
 
 
 SelectionStatus = Literal[
-    "TOP_CANDIDATE", "STAGE1_FAILED", "CUTOFF_LOW_HIGH", "CUTOFF_FLOW",
+    "TOP_CANDIDATE", "STAGE1_FAILED", "CUTOFF_LOW_HIGH", "CUTOFF_RS", "CUTOFF_FLOW",
     "CUTOFF_SCORE", "SECTOR_CAPPED", "RANK_OUTSIDE_TOP20",
 ]
 
