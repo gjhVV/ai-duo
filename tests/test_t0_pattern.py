@@ -8,6 +8,9 @@ import pytest
 from pydantic import ValidationError
 
 from k_bottom_radar.analysis.t0_pattern import (
+    _case_record,
+    _daily,
+    build_t0_phase_metrics,
     build_t0_pattern_snapshot,
     run_t0_walk_forward_backtest,
     score_t0_launch_match,
@@ -169,3 +172,43 @@ def test_run_cli_writes_t0_sample_in_sample_mode(tmp_path, capsys) -> None:
     snapshot = T0PatternSnapshot.model_validate_json(t0_path.read_text(encoding="utf-8"))
     assert snapshot.meta.data_mode == "sample"
     assert "T0 pattern snapshot written" in capsys.readouterr().out
+
+
+def test_t0_metric_rounding_uses_rounded_medians() -> None:
+    winners = [{"metrics": {
+        "pre20_vol_dryup_ratio": 0.0004,
+        "pre20_avg_range_pct": 1.0004,
+    }}]
+    controls = [{"metrics": {
+        "pre20_vol_dryup_ratio": -0.0004,
+        "pre20_avg_range_pct": 0.0006,
+    }}]
+    metrics = {row.id: row for row in build_t0_phase_metrics(winners, controls)}
+    assert metrics["pre20_vol_dryup_ratio"].winner_median == 0.0
+    assert metrics["pre20_vol_dryup_ratio"].control_median == 0.0
+    assert metrics["pre20_vol_dryup_ratio"].diff == 0.0
+    assert metrics["pre20_vol_dryup_ratio"].direction == "neutral"
+    assert metrics["pre20_avg_range_pct"].winner_median == 1.0
+    assert metrics["pre20_avg_range_pct"].control_median == 0.001
+    assert metrics["pre20_avg_range_pct"].diff == 0.999
+
+
+def test_t0_zero_ohlc_is_normalized_and_nonpositive_rounded_case_is_skipped() -> None:
+    bars = _daily({"daily": [{
+        "date": "2026-01-01", "open": 0, "high": 0, "low": 0,
+        "close": 10, "volume": 1,
+    }]})
+    assert bars[0]["open"] == bars[0]["high"] == bars[0]["low"] == 10
+
+    case_bars = [
+        {"date": date(2026, 1, 1) + timedelta(days=index), "open": 1,
+         "high": 1, "low": 1, "close": 1, "volume": 1}
+        for index in range(30)
+    ]
+    case_bars[-1]["close"] = 0.4
+    state = {
+        "_bars": case_bars,
+        "ticker": "000001", "name": "반올림기업", "market": "KOSPI",
+        "sector": "전자", "naver_url": "https://stock.naver.com/domestic/stock/000001/price",
+    }
+    assert _case_record(state, len(case_bars) - 1, {}) is None

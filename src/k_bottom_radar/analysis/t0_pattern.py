@@ -68,12 +68,21 @@ def _daily(entry: Mapping[str, Any]) -> list[dict[str, Any]]:
         close = _num(item.get("close"), 0.0)
         if day is None or close <= 0:
             continue
+        opening = _num(item.get("open"), close)
+        high = _num(item.get("high"), close)
+        low = _num(item.get("low"), close)
+        if opening <= 0:
+            opening = close
+        if high <= 0:
+            high = close
+        if low <= 0:
+            low = close
         rows.append({
             **item,
             "date": day,
-            "open": _num(item.get("open"), close),
-            "high": _num(item.get("high"), close),
-            "low": _num(item.get("low"), close),
+            "open": opening,
+            "high": max(high, opening, close),
+            "low": min(low, opening, close),
             "close": close,
             "volume": max(0.0, _num(item.get("volume"))),
             "trading_value": max(0.0, _num(item.get("trading_value"))),
@@ -404,11 +413,17 @@ def _case_metrics(state: Mapping[str, Any], t0_index: int, index_histories: Mapp
 
 def _case_record(state: Mapping[str, Any], as_of_index: int, index_histories: Mapping[str, Mapping[date, float]]) -> dict[str, Any] | None:
     bars = state["_bars"]
+    if as_of_index < 0 or as_of_index >= len(bars):
+        return None
     t0_index = _find_low_index(bars)
     if t0_index + 20 >= len(bars):
         return None
     t0_price = int(round(float(bars[t0_index]["low"])))
     if t0_price <= 0:
+        return None
+    current_close = _num(bars[as_of_index].get("close"))
+    current_price = int(round(current_close))
+    if current_close <= 0 or current_price <= 0:
         return None
     future60 = t0_index + 60
     return60 = None
@@ -427,7 +442,6 @@ def _case_record(state: Mapping[str, Any], as_of_index: int, index_histories: Ma
         launch_signals.append(f"외인·기관 +{metrics['launch_smart_flow_mcap_pct']:.2f}%")
     if metrics["launch_twin_buy_days"]:
         launch_signals.append(f"쌍끌이 {int(metrics['launch_twin_buy_days'])}일")
-    current_price = int(round(float(bars[as_of_index]["close"])))
     return {
         "ticker": state["ticker"],
         "name": state["name"],
@@ -498,8 +512,8 @@ def build_t0_phase_metrics(
             for case in controls
             if isinstance(case.get("metrics"), Mapping) and case["metrics"].get(metric_id) is not None
         ]
-        winner_median = float(median(winner_values)) if winner_values else 0.0
-        control_median = float(median(control_values)) if control_values else 0.0
+        winner_median = round(float(median(winner_values)), 3) if winner_values else 0.0
+        control_median = round(float(median(control_values)), 3) if control_values else 0.0
         diff = round(winner_median - control_median, 3)
         direction = "higher" if diff > 0 else "lower" if diff < 0 else "neutral"
         if direction == "higher":
@@ -510,8 +524,8 @@ def build_t0_phase_metrics(
             insight = "성공군과 대조군의 중앙값 차이가 거의 없습니다."
         metrics.append(T0PhaseMetric(
             id=metric_id, phase=phase, label=label, unit=unit,
-            winner_median=round(winner_median, 3),
-            control_median=round(control_median, 3),
+            winner_median=winner_median,
+            control_median=control_median,
             diff=diff, direction=direction, insight=insight,
         ))
     return metrics

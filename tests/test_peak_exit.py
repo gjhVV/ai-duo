@@ -8,11 +8,17 @@ import pytest
 from pydantic import ValidationError
 
 from k_bottom_radar.analysis.peak_exit import (
+    _case_study,
+    _daily as peak_daily,
     _entry_index,
+    _metric_rows,
+    _radar_items,
+    _radar_state,
     _sell_stage,
     build_peak_exit_snapshot,
     score_peak_risk,
 )
+import k_bottom_radar.analysis.peak_exit as peak_exit_module
 from k_bottom_radar.cli import main
 from k_bottom_radar.config import RadarConfig
 from k_bottom_radar.peak_models import PeakExitSnapshot
@@ -178,3 +184,63 @@ def test_run_cli_writes_sample_peak_snapshot(tmp_path, capsys) -> None:
     peak = PeakExitSnapshot.model_validate_json(peak_path.read_text(encoding="utf-8"))
     assert peak.meta.data_mode == "sample"
     assert "peak exit snapshot written" in capsys.readouterr().out
+
+
+def test_peak_metric_rounding_uses_rounded_medians() -> None:
+    peaked = [{"metrics": {
+        "peak_ma20_gap_pct": 0.0004,
+        "peak_vol_ratio_20d": 1.0004,
+    }}]
+    continued = [{"metrics": {
+        "peak_ma20_gap_pct": -0.0004,
+        "peak_vol_ratio_20d": 0.0006,
+    }}]
+    metrics = {row.id: row for row in _metric_rows(peaked, continued)}
+    assert metrics["peak_ma20_gap_pct"].peaked_median == 0.0
+    assert metrics["peak_ma20_gap_pct"].continued_median == 0.0
+    assert metrics["peak_ma20_gap_pct"].diff == 0.0
+    assert metrics["peak_ma20_gap_pct"].direction == "neutral"
+    assert metrics["peak_vol_ratio_20d"].peaked_median == 1.0
+    assert metrics["peak_vol_ratio_20d"].continued_median == 0.001
+    assert metrics["peak_vol_ratio_20d"].diff == 0.999
+
+
+def test_peak_zero_ohlc_and_price_rounding_edges_are_safe(monkeypatch) -> None:
+    bars = peak_daily({"daily": [{
+        "date": "2026-01-01", "open": 0, "high": 0, "low": 0,
+        "close": 10, "volume": 1,
+    }]})
+    assert bars[0]["open"] == bars[0]["high"] == bars[0]["low"] == 10
+
+    entry = _bundle()["peak_entries"][1]
+    tiny_entry = {
+        **entry,
+        "daily": [
+            {"date": (date(2026, 1, 1) + timedelta(days=index)).isoformat(),
+             "open": 0, "high": 0, "low": 0, "close": 0.4, "volume": 1}
+            for index in range(25)
+        ],
+    }
+    assert _radar_state(tiny_entry)["current_price"] == 1
+    case = _case_study({
+        "entry": entry,
+        "bars": [{"date": date(2026, 1, 1), "close": 0.4}],
+        "peak_index": 0, "peak_high": 0.4, "t0_index": 0,
+        "metrics": {},
+    }, None)
+    assert case.peak_price == 1
+
+    monkeypatch.setattr(peak_exit_module, "_risk_components", lambda _stock: (49.96, []))
+    rounded = _radar_items([entry], RadarConfig(min_market_cap_eok=800, min_avg_value_20d_eok=5))
+    assert rounded[0].peak_risk_score == 50.0
+    assert rounded[0].sell_stage == "SPLIT_SELL_2"
+
+
+def test_peak_artistic_capture_lookup_normalizes_ticker() -> None:
+    bundle = _bundle()
+    entry = bundle["peak_entries"][0]
+    entry["master"]["ticker"] = "1"
+    entry["stock"]["ticker"] = "1"
+    snapshot = build_peak_exit_snapshot(bundle)
+    first_case = next(case for case in snapshot.peak_cases if case.ticker == "000001")
+    assert first_case.artistic_exit_capture_pct is not None
