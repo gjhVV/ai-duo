@@ -1,0 +1,69 @@
+{
+  "schema_version": "1.0.0",
+  "checked_at": "2026-12-24T17:30:00+09:00",
+  "overall_status": "OK",
+  "summary": "5개 핵심 파이프라인 산출물 정상 (최신 거래일 2026-12-24)",
+  "files": [
+    {
+      "name": "radar_snapshot",
+      "label": "발굴 후보 스냅샷",
+      "path": "data/radar_snapshot.json",
+      "exists": true,
+      "status": "OK",
+      "size_bytes": 42150,
+      "market_date": "2026-12-24",
+      "record_count": 20,
+      "age_hours": 1.0,
+      "note": "live 모드 · 후보 20개"
+    },
+    {
+      "name": "stock_lookup",
+      "label": "전 종목 조회 인덱스",
+      "path": "data/stock_lookup.json",
+      "exists": true,
+      "status": "OK",
+      "size_bytes": 1950400,
+      "market_date": "2026-12-24",
+      "record_count": 4343,
+      "age_hours": 1.0,
+      "note": "4,343종목 인덱싱 정상"
+    },
+    {
+      "name": "exit_snapshot",
+      "label": "매도 시그널 스냅샷",
+      "path": "data/exit_snapshot.json",
+      "exists": true,
+      "status": "OK",
+      "size_bytes": 8726,
+      "market_date": "2026-12-24",
+      "record_count": 3,
+      "age_hours": 1.0,
+      "note": "보유 3종목 점검 완료"
+    },
+    {
+      "name": "ml_snapshot",
+      "label": "ML 자가학습 스냅샷",
+      "path": "data/ml_snapshot.json",
+      "exists": true,
+      "status": "OK",
+      "size_bytes": 3269,
+      "market_date": "2026-12-24",
+      "record_count": 203,
+      "age_hours": 1.0,
+      "note": "ACTIVE · 16피처 앙상블"
+    },
+    {
+      "name": "picks_ledger",
+      "label": "추천 성과 원장",
+      "path": "data/history/picks_ledger.jsonl",
+      "exists": true,
+      "status": "OK",
+      "size_bytes": 96200,
+      "market_date": "2026-12-24",
+      "record_count": 203,
+      "age_hours": 1.0,
+      "note": "60D 채점 203건"
+    }
+  ],
+  "alerts": []
+}

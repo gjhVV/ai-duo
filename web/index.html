@@ -19,7 +19,7 @@
     href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@500;600;700&family=Noto+Sans+KR:wght@400;500;600;700;800&display=swap"
     rel="stylesheet"
   />
-  <link rel="stylesheet" href="./styles.css?v=20261224g" />
+  <link rel="stylesheet" href="./styles.css?v=20261224h" />
 </head>
 <body>
   <div id="mode-banner" class="mode-banner" role="status">
@@ -27,7 +27,10 @@
       <span id="mode-tag" class="mode-tag">LOADING</span>
       <span id="mode-message">스냅샷 데이터를 불러오는 중입니다...</span>
     </div>
-    <span id="mode-meta" class="mode-meta"></span>
+    <div class="mode-banner-right">
+      <span id="health-pill" class="health-pill" hidden></span>
+      <span id="mode-meta" class="mode-meta"></span>
+    </div>
   </div>
 
   <div class="page-shell">
@@ -385,10 +388,13 @@
           <div class="sheet">
             <div class="retro-header">
               <div>
-                <h2>학습된 핵심 팩터 영향도 (L2 로지스틱 회귀 계수)</h2>
+                <h2>학습된 핵심 팩터 영향도 (16피처 L2 로지스틱 · 앙상블)</h2>
                 <p id="ml-validation-subtitle">—</p>
               </div>
-              <span id="ml-brier-pill" class="mono" style="font-size: 12px; color: var(--ink-secondary);"></span>
+              <div class="ml-metric-pills mono">
+                <span id="ml-auc-pill" class="ml-metric-pill" hidden></span>
+                <span id="ml-brier-pill" class="ml-metric-pill"></span>
+              </div>
             </div>
             <div class="table-wrap">
               <table class="radar-table" aria-label="ML 학습 피처 중요도">
@@ -461,6 +467,6 @@
     </footer>
   </div>
 
-  <script src="./app.js?v=20261224g"></script>
+  <script src="./app.js?v=20261224h"></script>
 </body>
 </html>

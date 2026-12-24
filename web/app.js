@@ -14,6 +14,7 @@
     lookupReboundOnly: false,
     selectedLookupTicker: null,
     mlSnapshot: null,
+    healthReport: null,
     search: "",
     market: "ALL",
     grade: "ALL",
@@ -24,6 +25,7 @@
   };
 
   const CUSTOM_EXIT_STORAGE_KEY = "k_bottom_radar_custom_exit_v1";
+  const ROUND_TRIP_COST_PCT = 0.35;
   const EXIT_PRESETS = {
     smallcap: { stop_loss_pct: -10.0, take_profit_1_pct: 20.0, take_profit_2_pct: 45.0, trailing_stop_pct: -13.0 },
     standard: { stop_loss_pct: -8.0, take_profit_1_pct: 18.0, take_profit_2_pct: 35.0, trailing_stop_pct: -10.0 },
@@ -33,6 +35,7 @@
     modeBanner: document.getElementById("mode-banner"),
     modeTag: document.getElementById("mode-tag"),
     modeMessage: document.getElementById("mode-message"),
+    healthPill: document.getElementById("health-pill"),
     modeMeta: document.getElementById("mode-meta"),
     statMarketDate: document.getElementById("stat-market-date"),
     statPassedStage1: document.getElementById("stat-passed-stage1"),
@@ -74,6 +77,7 @@
     mlStatusBar: document.getElementById("ml-status-bar"),
     mlKpis: document.getElementById("ml-kpis"),
     mlValidationSubtitle: document.getElementById("ml-validation-subtitle"),
+    mlAucPill: document.getElementById("ml-auc-pill"),
     mlBrierPill: document.getElementById("ml-brier-pill"),
     mlFeaturesTbody: document.getElementById("ml-features-tbody"),
     mlPredictionsPanel: document.getElementById("ml-predictions-panel"),
@@ -407,6 +411,60 @@
       }
     }
     return null;
+  }
+
+  async function loadPipelineHealth() {
+    const urls = [
+      "./data/pipeline_health.json",
+      "../data/pipeline_health.json",
+      "./data/pipeline_health.sample.json",
+      "../data/pipeline_health.sample.json",
+    ];
+    for (const url of urls) {
+      try {
+        const res = await fetch(url, { cache: "no-store" });
+        if (res.ok) {
+          const data = await res.json();
+          if (data && data.overall_status && Array.isArray(data.files)) {
+            return { data, loadedFrom: url };
+          }
+        }
+      } catch (_) {
+        // Fallback to next URL
+      }
+    }
+    return null;
+  }
+
+  function renderHealthPill(health) {
+    if (!els.healthPill) return;
+    if (!health || !health.overall_status) {
+      els.healthPill.hidden = true;
+      return;
+    }
+    const status = String(health.overall_status).toUpperCase();
+    const alerts = Array.isArray(health.alerts) ? health.alerts : [];
+    const files = Array.isArray(health.files) ? health.files : [];
+    const okCount = files.filter((f) => f.status === "OK").length;
+    const statusMap = {
+      OK: { cls: "is-ok", text: `🟢 시스템 정상 (${okCount}/${files.length})` },
+      WARN: { cls: "is-warn", text: `🟡 점검 ${Math.max(1, alerts.length)}건` },
+      ERROR: { cls: "is-error", text: `🔴 오류 ${Math.max(1, alerts.length)}건` },
+    };
+    const info = statusMap[status] || statusMap.WARN;
+    const fileLines = files.map((f) => {
+      const icon = f.status === "OK" ? "✓" : f.status === "WARN" ? "!" : "✕";
+      const rec = f.record_count != null ? ` (${formatInt(f.record_count)}건)` : "";
+      const note = f.note ? ` — ${f.note}` : "";
+      return `${icon} ${f.label || f.name}${rec}${note}`;
+    });
+    const alertLines = alerts.length ? ["", "[경고]", ...alerts.map((a) => `• ${a}`)] : [];
+    const tooltip = [health.summary || "파이프라인 상태 점검", ...fileLines, ...alertLines].join("\n");
+
+    els.healthPill.className = `health-pill ${info.cls}`;
+    els.healthPill.textContent = info.text;
+    els.healthPill.title = tooltip;
+    els.healthPill.hidden = false;
   }
 
   function renderHeaderAndBanner(snapshot) {
@@ -1106,6 +1164,7 @@
       ["flow_reversal", "외인·기관 수급 반전", "alert"],
       ["climax_volume", "고점 거래량 폭증 음봉", "alert"],
       ["overhang_alert", "유증·CB 오버행 공시", "alert"],
+      ["zombie_stagnant", "20일 좀비 횡보 (<+3%)", "alert"],
       ["time_stop_hit", "시간 손절 도달", "alert"],
       ["take_profit_1_hit", "1차 분할 익절", "profit"],
       ["take_profit_2_hit", "2차 분할 익절", "profit"],
@@ -1122,6 +1181,15 @@
       .join("");
 
     const reasonsHtml = (p.reasons || []).map((r) => `<li>${escapeHtml(r)}</li>`).join("");
+    const netRet =
+      p.net_return_pct != null && Number.isFinite(Number(p.net_return_pct))
+        ? Number(p.net_return_pct)
+        : Number(p.return_pct || 0) - ROUND_TRIP_COST_PCT;
+    const netRetClass = netRet > 0 ? "is-up" : netRet < 0 ? "is-down" : "";
+    const atrInfo =
+      p.atr_20d_pct != null && Number.isFinite(Number(p.atr_20d_pct))
+        ? `ATR ${Number(p.atr_20d_pct).toFixed(1)}% · 동적 ${p.dynamic_trailing_stop_pct != null ? `${Number(p.dynamic_trailing_stop_pct).toFixed(1)}%` : "—"}`
+        : "ATR 계산 대기";
 
     els.exitInspector.innerHTML = `
       <div class="inspector-head">
@@ -1144,7 +1212,10 @@
       <div class="section-block no-border" style="margin-top: 14px;">
         <div class="section-kicker">
           <span>권고 액션</span>
-          <span class="mono ${retClass}" style="font-size:14px; font-weight:700;">${formatSignedPct(p.return_pct, 2)}</span>
+          <span class="mono" style="font-size:13px;">
+            <strong class="${retClass}" style="font-size:14px;">${formatSignedPct(p.return_pct, 2)}</strong>
+            <span class="${netRetClass}" style="font-size:11.5px; opacity:0.88; margin-left:6px;" title="수수료·세금·슬리피지 왕복 0.35% 차감">(순 ${formatSignedPct(netRet, 2)})</span>
+          </span>
         </div>
         <div style="font-weight:700; font-size:14.5px; color: var(--ink);">${escapeHtml(p.action_label)}</div>
         <div class="kv-grid" style="margin-top: 10px;">
@@ -1152,6 +1223,7 @@
           <div class="kv-cell"><span class="kv-label">현재가 (20일선)</span><span class="kv-val">${formatInt(p.current_price)} (${formatInt(Math.round(p.ma20))})</span></div>
           <div class="kv-cell"><span class="kv-label">자동 방어 손절가</span><span class="kv-val is-up">${formatInt(p.suggested_stop_price)}원</span></div>
         </div>
+        <div class="stock-sub mono" style="margin-top: 6px;">${escapeHtml(atrInfo)} · 왕복비용 0.35% 반영</div>
       </div>
 
       <div class="section-block">
@@ -1174,7 +1246,7 @@
       </div>
 
       <div class="section-block">
-        <div class="section-kicker"><span>매도 시그널 점검 (10개 항목)</span></div>
+        <div class="section-kicker"><span>매도 시그널 점검 (11개 항목)</span></div>
         <div class="signal-grid">${signalHtml}</div>
       </div>
 
@@ -1373,10 +1445,26 @@
     const flowReversal = flow5Eok < 0 && flow5McapPct <= -0.3;
     const climaxVolume = volRatio >= 3.0 && chg1d <= -2.0;
     const overhangAlert = known.source === "exit" ? Boolean(d.signals?.overhang_alert) : false;
+    const zombieStagnant = daysElapsed >= 20 && returnPct < 3.0;
     const timeStopHit = daysElapsed >= 25 && returnPct < 3.0 && flow20Eok <= 0;
     const tp1Hit = returnPct >= tp1Pct;
     const tp2Hit = returnPct >= tp2Pct || (returnPct >= 20.0 && distHighPct >= -8.0);
     const overheatedMa20 = ma20 > 0 && ((currentPrice / ma20) - 1) * 100 >= 25.0;
+    const netReturnPct = returnPct - ROUND_TRIP_COST_PCT;
+
+    let estAtrPct = d.atr_20d_pct != null ? Number(d.atr_20d_pct) : null;
+    if (estAtrPct === null && closes.length >= 2 && currentPrice > 0) {
+      let sumAbsDiff = 0;
+      for (let i = 1; i < closes.length; i += 1) {
+        sumAbsDiff += Math.abs(closes[i] - closes[i - 1]);
+      }
+      estAtrPct = Number(((sumAbsDiff / (closes.length - 1) / currentPrice) * 100).toFixed(2));
+    }
+    let dynTrailPct = d.dynamic_trailing_stop_pct != null ? Number(d.dynamic_trailing_stop_pct) : null;
+    if (dynTrailPct === null && estAtrPct !== null) {
+      const baseDyn = -Math.min(11.0, Math.max(4.0, estAtrPct * 2.5));
+      dynTrailPct = Number((regime === "BEAR" ? Math.min(-3.0, baseDyn + 2.0) : baseDyn).toFixed(2));
+    }
 
     const signals = {
       stop_loss_hit: stopLossHit,
@@ -1385,6 +1473,7 @@
       flow_reversal: flowReversal,
       climax_volume: climaxVolume,
       overhang_alert: overhangAlert,
+      zombie_stagnant: zombieStagnant,
       time_stop_hit: timeStopHit,
       take_profit_1_hit: tp1Hit,
       take_profit_2_hit: tp2Hit,
@@ -1398,6 +1487,7 @@
       ["flow_reversal", "수급 반전"],
       ["climax_volume", "거래량 폭증 음봉"],
       ["overhang_alert", "오버행 공시"],
+      ["zombie_stagnant", "20일 좀비 횡보"],
       ["time_stop_hit", "시간 손절"],
     ];
     const activeAlerts = alertLabels.filter(([k]) => signals[k]).map(([, lbl]) => lbl);
@@ -1449,7 +1539,7 @@
       reasons.push(`하락장(BEAR) 국면이 반영되어 트레일링 폭이 ${effectiveTrailingPct.toFixed(1)}%로 자동 축소되었습니다.`);
     }
     if (reasons.length === 0) {
-      reasons.push(`현재 수익률 ${formatSignedPct(returnPct, 2)}, 20일선 ${formatInt(Math.round(ma20))}원, 자동 방어 손절가 ${formatInt(stopPrice)}원으로 정상 보유 구간입니다.`);
+      reasons.push(`현재 수익률 ${formatSignedPct(returnPct, 2)} (순 ${formatSignedPct(netReturnPct, 2)}), 20일선 ${formatInt(Math.round(ma20))}원, 자동 방어 손절가 ${formatInt(stopPrice)}원으로 정상 보유 구간입니다.`);
     }
 
     const exitSeries = rawSeries.map((pt, idx) => {
@@ -1474,6 +1564,9 @@
       current_price: Math.round(currentPrice),
       change_1d_pct: chg1d,
       return_pct: Number(returnPct.toFixed(2)),
+      net_return_pct: Number(netReturnPct.toFixed(2)),
+      atr_20d_pct: estAtrPct,
+      dynamic_trailing_stop_pct: dynTrailPct,
       peak_price_since_buy: Math.round(peakPrice),
       drawdown_from_peak_pct: Number(drawdownPct.toFixed(2)),
       dist_from_52w_high_pct: distHighPct,
@@ -1517,7 +1610,7 @@
     }
 
     if (customPositions.length > 0 && !isLive) {
-      els.exitModeBar.innerHTML = `<span><strong>내 보유 종목 즉시 분석 모드</strong> (${escapeHtml(marketDate)} 스냅샷 기준 · ${customPositions.length}종목 저장됨) — 매일 자동 감시하려면 <code>watchlist.json 복사</code>로 저장소에 등록하세요.</span><span class="mono">Exit v2</span>`;
+      els.exitModeBar.innerHTML = `<span><strong>내 보유 종목 즉시 분석 모드</strong> (${escapeHtml(marketDate)} 스냅샷 기준 · ${customPositions.length}종목 저장됨) — 매일 자동 감시하려면 <code>watchlist.json 복사</code>로 저장소에 등록하세요.</span><span class="mono">Exit v3 · ATR/좀비</span>`;
     } else if (isLive) {
       els.exitModeBar.innerHTML = `<span><strong>LIVE 매도 레이더</strong> (${escapeHtml(marketDate)} 기준) — <code>data/watchlist.json</code> 보유 종목 자동 점검 결과입니다.</span><span class="mono">Sources: ${(exitSnap.meta.data_sources || []).join(" · ")}</span>`;
     } else {
@@ -1526,7 +1619,7 @@
 
     const kpis = [
       { label: "전체 보유 종목", value: `${positions.length}개`, sub: `${marketDate} 종가 기준`, cls: "" },
-      { label: "🔴 청산·방어 경보", value: `${exitAlertCount}개`, sub: "20일선(-2%/2일)·손절·수급·오버행", cls: "is-up" },
+      { label: "🔴 청산·방어 경보", value: `${exitAlertCount}개`, sub: "20일선·ATR·좀비·수급·오버행", cls: "is-up" },
       { label: "🟡 분할 익절 구간", value: `${takeProfitCount}개`, sub: "1·2차 익절 · MA20 +25% 과열", cls: "" },
       { label: "🟢 보유 유지", value: `${holdCount}개`, sub: "추세·수급 정상 유지", cls: "is-pass" },
     ];
@@ -1559,6 +1652,10 @@
         const rowKey = selectedKey(p);
         const isSelected = rowKey === state.selectedExitTicker || p.ticker === state.selectedExitTicker;
         const retClass = p.return_pct > 0 ? "is-up" : p.return_pct < 0 ? "is-down" : "";
+        const netRet =
+          p.net_return_pct != null && Number.isFinite(Number(p.net_return_pct))
+            ? Number(p.net_return_pct)
+            : Number(p.return_pct || 0) - ROUND_TRIP_COST_PCT;
         const flow5Class = p.flow_5d_eok > 0 ? "is-up" : p.flow_5d_eok < 0 ? "is-down" : "";
         const removeBtn = p._isCustom
           ? `<button type="button" class="exit-remove-btn" data-remove-custom="${escapeHtml(p._customId)}" title="목록에서 제거">✕</button>`
@@ -1580,7 +1677,7 @@
             </td>
             <td class="align-right">
               <div class="price-main ${retClass}">${formatSignedPct(p.return_pct, 2)}</div>
-              <div class="flow-sub">고점 ${formatSignedPct(p.drawdown_from_peak_pct, 1)}</div>
+              <div class="flow-sub">순 ${formatSignedPct(netRet, 2)} · 고점 ${formatSignedPct(p.drawdown_from_peak_pct, 1)}</div>
             </td>
             <td class="align-right">
               <div class="price-main ${flow5Class}">${formatEok(p.flow_5d_eok)}</div>
@@ -1665,8 +1762,23 @@
       )
       .join("");
 
-    els.mlValidationSubtitle.textContent = `학습 ${val.train_samples}건 → 시간순 미학습(OOS) ${val.oos_samples}건 검증 · 원장 기간 ${ls.first_logged_date || "—"} ~ ${ls.latest_logged_date || "—"}`;
-    els.mlBrierPill.textContent = `Brier Score: ${Number(val.brier_score).toFixed(3)} (낮을수록 정확)`;
+    const blendText =
+      val.ensemble_blend_weight != null && Number(val.ensemble_blend_weight) > 0
+        ? ` · 앙상블(스텀프 ${Math.round(Number(val.ensemble_blend_weight) * 100)}%)`
+        : "";
+    els.mlValidationSubtitle.textContent = `학습 ${val.train_samples}건 → 시간순 미학습(OOS) ${val.oos_samples}건 검증${blendText} · 원장 기간 ${ls.first_logged_date || "—"} ~ ${ls.latest_logged_date || "—"}`;
+    if (els.mlAucPill) {
+      if (val.oos_auc != null && Number.isFinite(Number(val.oos_auc))) {
+        const aucVal = Number(val.oos_auc);
+        els.mlAucPill.textContent = `OOS AUC: ${aucVal.toFixed(3)}`;
+        els.mlAucPill.classList.toggle("is-strong", aucVal >= 0.62);
+        els.mlAucPill.title = "ROC-AUC (0.5=무작위, 0.60+ 유의미한 변별력)";
+        els.mlAucPill.hidden = false;
+      } else {
+        els.mlAucPill.hidden = true;
+      }
+    }
+    els.mlBrierPill.textContent = `Brier: ${Number(val.brier_score).toFixed(3)} (≤0.25 권장)`;
 
     const maxAbs = Math.max(0.1, ...(feats || []).map((f) => Math.abs(Number(f.weight) || 0)));
     els.mlFeaturesTbody.innerHTML = (feats || []).length
@@ -2338,20 +2450,23 @@
     }
     bindEvents();
     try {
-      const [{ data }, exitLoaded, mlLoaded, lookupLoaded] = await Promise.all([
+      const [{ data }, exitLoaded, mlLoaded, lookupLoaded, healthLoaded] = await Promise.all([
         loadSnapshot(),
         loadExitSnapshot(),
         loadMLSnapshot(),
         loadLookupSnapshot(),
+        loadPipelineHealth(),
       ]);
       state.snapshot = data;
       state.exitSnapshot = exitLoaded?.data || null;
       state.mlSnapshot = mlLoaded?.data || null;
       state.lookupSnapshot = lookupLoaded?.data || null;
+      state.healthReport = healthLoaded?.data || null;
       if (els.exitBuyDateInput && data?.meta?.market_date) {
         els.exitBuyDateInput.value = data.meta.market_date;
       }
       renderHeaderAndBanner(data);
+      renderHealthPill(state.healthReport);
       renderFunnel(data);
       renderCandidatesTable();
       renderLookupPanel();
