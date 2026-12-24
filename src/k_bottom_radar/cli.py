@@ -15,9 +15,11 @@ from pydantic import ValidationError
 
 from .analysis.backtest import run_backtest
 from .analysis.retrospective import analyze_retrospective, classify_reference_groups
+from .collectors.cache import JsonCache
+from .collectors.naver import NaverCollector
 from .config import RadarConfig
-from .exit_models import ExitSnapshot, Watchlist
-from .exit_monitor import build_exit_snapshot
+from .exit_models import ExitSnapshot, Watchlist, WatchlistPosition
+from .exit_monitor import build_exit_snapshot, resolve_ticker_query
 from .ml.ledger import (
     append_snapshot_to_ledger,
     evaluate_ledger_outcomes,
@@ -346,6 +348,64 @@ def validate_exit_command(input_path: Path) -> ExitSnapshot:
     return ExitSnapshot.model_validate_json(input_path.read_text(encoding="utf-8"))
 
 
+def exit_check_command(
+    query: str,
+    buy_price: int,
+    buy_date: date,
+    *,
+    preset: str = "smallcap",
+    shares: int = 0,
+    output_path: Path | None = None,
+    market_date: date | None = None,
+    cache_dir: Path | None = None,
+    disable_dart: bool = False,
+) -> ExitSnapshot:
+    """Resolve one Naver listing, analyze it, and optionally save the snapshot."""
+    if preset not in {"smallcap", "standard"}:
+        raise ValueError("preset must be 'smallcap' or 'standard'")
+    presets = {
+        "standard": (-8.0, 18.0, 35.0, -10.0),
+        "smallcap": (-10.0, 20.0, 45.0, -13.0),
+    }
+    stop_loss, take_profit_1, take_profit_2, trailing_stop = presets[preset]
+    active_config = RadarConfig.from_env()
+    as_of = market_date or date.today()
+    cache = JsonCache(cache_dir or active_config.cache_dir)
+    naver = NaverCollector(cache=cache)
+    listings = naver.get_market_master(as_of, ("KOSPI", "KOSDAQ"))
+    ticker, name = resolve_ticker_query(query, listings)
+    watchlist = Watchlist(
+        schema_version="1.0.0",
+        positions=[
+            WatchlistPosition(
+                ticker=ticker,
+                name=name,
+                avg_buy_price=buy_price,
+                buy_date=buy_date,
+                shares=shares,
+                stop_loss_pct=stop_loss,
+                take_profit_1_pct=take_profit_1,
+                take_profit_2_pct=take_profit_2,
+                trailing_stop_pct=trailing_stop,
+            )
+        ],
+    )
+    snapshot = build_exit_snapshot(
+        watchlist,
+        market_date=as_of,
+        naver_collector=naver,
+        config=active_config,
+        cache_dir=cache_dir,
+        disable_dart=disable_dart,
+    )
+    if output_path is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = output_path.with_name(f".{output_path.name}.tmp")
+        temporary.write_text(snapshot.model_dump_json(indent=2) + "\n", encoding="utf-8")
+        temporary.replace(output_path)
+    return snapshot
+
+
 def track_command(
     snapshot_path: Path,
     ledger_path: Path,
@@ -467,6 +527,25 @@ def build_parser() -> argparse.ArgumentParser:
     exit_parser.add_argument("--disable-dart", action="store_true", help="skip OpenDART disclosure checks")
     validate_exit_parser = subparsers.add_parser("validate-exit", help="validate an Exit Monitor snapshot")
     validate_exit_parser.add_argument("--input", type=Path, required=True, help="Exit Monitor JSON path")
+    exit_check_parser = subparsers.add_parser(
+        "exit-check", help="analyze one stock by its name or six-digit ticker"
+    )
+    exit_check_parser.add_argument("--query", required=True, help="Korean listing name or six-digit ticker")
+    exit_check_parser.add_argument("--buy-price", type=int, required=True, help="average purchase price in won")
+    exit_check_parser.add_argument(
+        "--buy-date", type=date.fromisoformat, required=True, help="purchase date in YYYY-MM-DD format"
+    )
+    exit_check_parser.add_argument(
+        "--preset", choices=("smallcap", "standard"), default="smallcap",
+        help="risk preset (default: smallcap)",
+    )
+    exit_check_parser.add_argument("--shares", type=int, default=0, help="held share count (default: 0)")
+    exit_check_parser.add_argument("--output", type=Path, help="optional ExitSnapshot JSON output path")
+    exit_check_parser.add_argument(
+        "--date", type=date.fromisoformat, help="market date in YYYY-MM-DD format (default: latest trading day)"
+    )
+    exit_check_parser.add_argument("--cache-dir", type=Path, help="live response cache directory")
+    exit_check_parser.add_argument("--disable-dart", action="store_true", help="skip OpenDART disclosure checks")
     track_parser = subparsers.add_parser("track", help="append a radar snapshot to the recommendation ledger")
     track_parser.add_argument(
         "--snapshot", type=Path, default=Path("data/radar_snapshot.json"),
@@ -576,6 +655,28 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"exit snapshot valid: {args.input} "
                 f"(schema={snapshot.schema_version}, positions={len(snapshot.positions)})"
             )
+        elif args.command == "exit-check":
+            snapshot = exit_check_command(
+                args.query,
+                args.buy_price,
+                args.buy_date,
+                preset=args.preset,
+                shares=args.shares,
+                output_path=args.output,
+                market_date=args.date,
+                cache_dir=args.cache_dir,
+                disable_dart=args.disable_dart,
+            )
+            position = snapshot.positions[0]
+            print(
+                f"{position.name} ({position.ticker}) | {position.status} | "
+                f"수익률 {position.return_pct:+.2f}% | 방어 손절가 {position.suggested_stop_price:,}원"
+            )
+            print(position.action_label)
+            for reason in position.reasons:
+                print(f"- {reason}")
+            if args.output is not None:
+                print(f"exit snapshot written: {args.output}")
         elif args.command == "track":
             inserted, evaluated = track_command(
                 args.snapshot,

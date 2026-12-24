@@ -78,9 +78,13 @@ def _evaluate(
     avg_buy_price: int = 100,
     market_cap_eok: float = 1_000,
     overhang_event_count: int = 0,
+    trailing_stop_pct: float = -11.0,
+    market_regime: str | None = None,
 ):
+    position = _position(buy_date=buy_date, avg_buy_price=avg_buy_price)
+    position["trailing_stop_pct"] = trailing_stop_pct
     return evaluate_position(
-        _position(buy_date=buy_date, avg_buy_price=avg_buy_price),
+        position,
         _daily(closes, volumes=volumes, opens=opens, highs=highs),
         flows or [],
         market="KOSPI",
@@ -88,6 +92,7 @@ def _evaluate(
         as_of_date=AS_OF,
         market_cap_eok=market_cap_eok,
         overhang_event_count=overhang_event_count,
+        market_regime=market_regime,
     )
 
 
@@ -104,6 +109,8 @@ def test_sample_watchlist_and_exit_snapshot_match_contract() -> None:
     assert [position.status for position in snapshot.positions] == [
         "EXIT_ALERT", "TAKE_PROFIT", "HOLD"
     ]
+    assert snapshot.meta.market_regime is None
+    assert all(position.signals.overheated_ma20 is False for position in snapshot.positions)
 
 
 def test_snapshot_contract_rejects_broken_counts_order_and_state_signals() -> None:
@@ -153,14 +160,18 @@ def test_trailing_stop_requires_peak_gain_then_applies_drawdown() -> None:
 
 
 def test_below_ma20_and_flow_reversal_conditions() -> None:
-    below = _evaluate([100.0] * 39 + [99.0])
+    slight_single_day = _evaluate([100.0] * 39 + [99.0])
+    two_day_confirmation = _evaluate([100.0] * 38 + [99.5, 99.0])
+    decisive_break = _evaluate([100.0] * 39 + [97.8])
     flow_rows = [
         {"date": day.isoformat(), "foreign": -100_000_000, "institutional": 0}
         for day in _trading_days(AS_OF, 5)
     ]
     reversal = _evaluate([100.0] * 40, flows=flow_rows)
 
-    assert below.signals.below_ma20 is True
+    assert slight_single_day.signals.below_ma20 is False
+    assert two_day_confirmation.signals.below_ma20 is True
+    assert decisive_break.signals.below_ma20 is True
     assert reversal.signals.flow_reversal is True
     assert reversal.flow_5d_eok == -5.0
     assert reversal.flow_20d_eok == -5.0
@@ -172,6 +183,48 @@ def test_climax_volume_requires_three_x_volume_and_bearish_close() -> None:
 
     assert result.volume_ratio_20d == 4.0
     assert result.signals.climax_volume is True
+
+
+def test_climax_volume_does_not_fire_for_a_large_bullish_candle() -> None:
+    result = _evaluate(
+        [100.0] * 39 + [105.0],
+        volumes=[100.0] * 39 + [400.0],
+        opens=[100.0] * 40,
+    )
+
+    assert result.signals.climax_volume is False
+
+
+def test_breakeven_lock_raises_stop_one_percent_above_cost_and_explains_it() -> None:
+    highs = [100.0] * 39 + [112.0]
+    result = _evaluate([100.0] * 39 + [105.0], highs=highs, avg_buy_price=100)
+
+    assert result.suggested_stop_price >= 101
+    assert any("본전 보호 잠금" in reason for reason in result.reasons)
+
+
+def test_overheated_ma20_is_take_profit_with_specific_action_label() -> None:
+    result = _evaluate([100.0] * 39 + [130.0], avg_buy_price=130)
+
+    assert result.signals.overheated_ma20 is True
+    assert result.status == "TAKE_PROFIT"
+    assert result.action_label == "🟡 단기 과열 분할 익절 (MA20 +25%↑)"
+
+
+def test_bear_regime_tightens_trailing_stop_by_two_percentage_points() -> None:
+    closes = [100.0] * 38 + [120.0, 109.2]
+    highs = [100.0] * 38 + [120.0, 109.2]
+    neutral = _evaluate(
+        closes, highs=highs, avg_buy_price=100, trailing_stop_pct=-10.0
+    )
+    bear = _evaluate(
+        closes, highs=highs, avg_buy_price=100, trailing_stop_pct=-10.0,
+        market_regime="BEAR",
+    )
+
+    assert neutral.signals.trailing_stop_hit is False
+    assert bear.signals.trailing_stop_hit is True
+    assert bear.suggested_stop_price > neutral.suggested_stop_price
 
 
 def test_overhang_alert_and_time_stop_are_independent_exit_signals() -> None:
@@ -258,6 +311,15 @@ def test_exit_cli_live_and_validate_use_mock_naver_and_dart(tmp_path: Path, monk
                 for day in days[-20:]
             ]
 
+        def get_index_daily_market_data(
+            self, market: str, start_date: date, end_date: date
+        ) -> list[dict[str, Any]]:
+            index_days = _trading_days(end_date, 60)
+            return [
+                {"date": day.isoformat(), "close": 2_000.0 - index}
+                for index, day in enumerate(index_days)
+            ]
+
     class MockDart:
         calls: list[dict[str, Any]] = []
 
@@ -292,6 +354,7 @@ def test_exit_cli_live_and_validate_use_mock_naver_and_dart(tmp_path: Path, monk
     assert result == 0, capsys.readouterr().err
     snapshot = ExitSnapshot.model_validate_json(output_path.read_text(encoding="utf-8"))
     position = snapshot.positions[0]
+    assert snapshot.meta.market_regime == "BEAR"
     assert position.market == "KOSDAQ"
     assert position.sector == "생물공학"
     assert position.signals.overhang_alert is True
@@ -319,6 +382,68 @@ def test_exit_cli_without_live_writes_sample_fixture(tmp_path: Path) -> None:
     assert cli.main(["exit", "--output", str(output_path)]) == 0
     written = ExitSnapshot.model_validate_json(output_path.read_text(encoding="utf-8"))
     assert written.meta.data_mode == "sample"
+
+
+def test_resolve_ticker_query_prefers_exact_then_partial_name() -> None:
+    listings = [
+        {"ticker": "000001", "name": "삼성전자우"},
+        {"ticker": "000002", "name": "삼성전자"},
+    ]
+
+    assert exit_monitor.resolve_ticker_query("000002", listings) == ("000002", "삼성전자")
+    assert exit_monitor.resolve_ticker_query("삼성전자", listings) == ("000002", "삼성전자")
+    assert exit_monitor.resolve_ticker_query("삼성", listings) == ("000001", "삼성전자우")
+    assert exit_monitor.resolve_ticker_query("테스트 (123456)", listings) == ("123456", "테스트 (123456)")
+    with pytest.raises(ValueError, match="찾을 수 없습니다"):
+        exit_monitor.resolve_ticker_query("존재하지 않는 종목", listings)
+
+
+def test_exit_check_cli_resolves_name_and_writes_snapshot(tmp_path: Path, monkeypatch, capsys) -> None:
+    buy_date = _trading_days(AS_OF, 40)[-10]
+
+    class MockNaver:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def get_market_master(self, market_date: date, markets: tuple[str, ...]) -> list[dict[str, Any]]:
+            return [{
+                "ticker": "123456", "name": "테스트종목", "market": "KOSDAQ",
+                "market_cap": 100_000_000_000,
+            }]
+
+        def get_industry_map(self, market_date: date) -> dict[str, str]:
+            return {}
+
+        def get_stock_profile(self, ticker: str, *, cache_date: date) -> dict[str, Any]:
+            return {"name": "테스트종목", "sector": "테스트업종", "market": "KOSDAQ"}
+
+        def get_daily_market_data(self, ticker: str, start_date: date, end_date: date) -> list[dict[str, Any]]:
+            return _daily([100.0] * 39 + [119.0], end_day=end_date)
+
+        def get_investor_trading_value(
+            self, ticker: str, start_date: date, end_date: date, *, max_pages: int
+        ) -> list[dict[str, Any]]:
+            return []
+
+    monkeypatch.setattr(cli, "NaverCollector", MockNaver)
+    output = tmp_path / "exit-check.json"
+    result = cli.main([
+        "exit-check", "--query", "테스트", "--buy-price", "100", "--buy-date", buy_date.isoformat(),
+        "--date", AS_OF.isoformat(), "--output", str(output), "--disable-dart",
+    ])
+
+    captured = capsys.readouterr()
+    assert result == 0, captured.err
+    snapshot = ExitSnapshot.model_validate_json(output.read_text(encoding="utf-8"))
+    assert snapshot.positions[0].ticker == "123456"
+    assert snapshot.positions[0].name == "테스트종목"
+    assert snapshot.positions[0].status == "HOLD"
+    assert "테스트종목 (123456)" in captured.out
+
+    standard = cli.exit_check_command(
+        "123456", 100, buy_date, preset="standard", market_date=AS_OF, disable_dart=True
+    )
+    assert standard.positions[0].status == "TAKE_PROFIT"
 
 
 def test_naver_static_wics_fallback_provides_korean_names_when_network_fails() -> None:

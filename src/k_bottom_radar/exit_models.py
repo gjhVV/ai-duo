@@ -20,7 +20,7 @@ EXIT_ALERT_SIGNALS = (
     "overhang_alert",
     "time_stop_hit",
 )
-TAKE_PROFIT_SIGNALS = ("take_profit_1_hit", "take_profit_2_hit")
+TAKE_PROFIT_SIGNALS = ("take_profit_1_hit", "take_profit_2_hit", "overheated_ma20")
 EXIT_URGENCY = {"EXIT_ALERT": 0, "TAKE_PROFIT": 1, "HOLD": 2}
 
 
@@ -58,6 +58,7 @@ class ExitSignals(ExitContractModel):
     time_stop_hit: bool = False
     take_profit_1_hit: bool = False
     take_profit_2_hit: bool = False
+    overheated_ma20: bool = False
 
 
 class ExitPricePoint(ExitContractModel):
@@ -116,6 +117,7 @@ class ExitSnapshotMeta(ExitContractModel):
     take_profit_count: int = Field(ge=0)
     exit_alert_count: int = Field(ge=0)
     data_sources: list[str]
+    market_regime: Literal["BULL", "NEUTRAL", "BEAR"] | None = None
 
     @model_validator(mode="after")
     def status_counts_sum(self) -> ExitSnapshotMeta:
