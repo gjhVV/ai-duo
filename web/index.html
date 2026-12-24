@@ -19,7 +19,7 @@
     href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@500;600;700&family=Noto+Sans+KR:wght@400;500;600;700;800&display=swap"
     rel="stylesheet"
   />
-  <link rel="stylesheet" href="./styles.css?v=20261224d" />
+  <link rel="stylesheet" href="./styles.css?v=20261224e" />
 </head>
 <body>
   <div id="mode-banner" class="mode-banner" role="status">
@@ -141,6 +141,10 @@
               <option value="A">A등급 (68~79점)</option>
               <option value="B">B등급 (67점↓)</option>
             </select>
+            <label class="check-pill" for="rebound-only-toggle">
+              <input id="rebound-only-toggle" type="checkbox" />
+              <span>🔥 반등 신호 확인만 보기</span>
+            </label>
             <label class="check-pill" for="twin-only-toggle">
               <input id="twin-only-toggle" type="checkbox" />
               <span>쌍끌이 5일↑만 보기</span>
@@ -214,6 +218,10 @@
               <option value="smart_money">20D 외인·기관 수급순</option>
               <option value="low_dist">52주 저점 근접순</option>
             </select>
+            <label class="check-pill" for="lookup-rebound-only-toggle">
+              <input id="lookup-rebound-only-toggle" type="checkbox" />
+              <span>🔥 반등확인만</span>
+            </label>
           </div>
           <div class="toolbar-right">
             <span id="lookup-result-counter" class="result-counter">0개 종목</span>
@@ -451,6 +459,6 @@
     </footer>
   </div>
 
-  <script src="./app.js?v=20261224d"></script>
+  <script src="./app.js?v=20261224e"></script>
 </body>
 </html>
