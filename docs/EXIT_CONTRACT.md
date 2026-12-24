@@ -118,4 +118,29 @@
 1. `positions`는 긴급도 순(`EXIT_ALERT` → `TAKE_PROFIT` → `HOLD`), 동일 상태 내에서는 `return_pct` 내림차순으로 정렬합니다.
 2. `meta.total_positions == len(positions)` 및 상태별 합계(`hold_count + take_profit_count + exit_alert_count == total_positions`)가 일치해야 합니다.
 3. `status == "EXIT_ALERT"`이면 7개 경보 시그널 중 최소 1개가 `true`여야 합니다.
-4. `status == "TAKE_PROFIT"`이면 경보 시그널은 모두 `false`이고 `take_profit_1_hit` 또는 `take_profit_2_hit`이 `true`여야 합니다.
+4. `status == "TAKE_PROFIT"`이면 경보 시그널은 모두 `false`이고 `take_profit_1_hit`, `take_profit_2_hit`, 또는 `overheated_ma20` 중 최소 1개가 `true`여야 합니다.
+
+---
+
+## 4. Phase 8: Exit Monitor v2 최적화 및 종목 검색 즉시 분석 (`exit-check`)
+
+옵션 C(전 종목 + 시총 300억↑ 스몰캡) 운용에 맞춰 매도 시그널의 오발을 줄이고 수익 보호력을 높이기 위한 하위 호환 업그레이드입니다.
+
+### 4.1 핵심 버그 수정 및 4대 매도 최적화
+1. **`climax_volume` 음봉 부호 교정**:
+   - `bearish_body_pct = (open - close) / open * 100`은 음봉일 때 양수이므로 `volume_ratio_20d >= 3.0` AND (`change_1d_pct <= -2.0` OR `bearish_body_pct >= 3.0`)으로 판정합니다. (장대양봉 돌파 오발 차단)
+2. **20일선 이탈 노이즈 필터 (`below_ma20`)**:
+   - 스몰캡 하루 소폭 이탈(털기) 오발을 줄이기 위해 `ma20 > 0` AND (`(당일 종가 < 당일 ma20 AND 직전 거래일 종가 < 직전 ma20)` **OR** `당일 종가 <= ma20 * 0.98`)일 때만 `below_ma20 = True`로 판정합니다.
+3. **본전 보호 자동 잠금 (Breakeven Lock)**:
+   - 매수 이후 최고 수익률 `peak_return_pct >= 12.0` (또는 `return_pct >= 12.0`) 달성 시, `suggested_stop_price`를 최소 `round(avg_buy_price * 1.01)` 이상으로 자동 상향해 수익 종목의 손실 전환을 방어합니다.
+4. **단기 과열 이격 익절 (`overheated_ma20`) + 하락장(`BEAR`) 트레일링 축소**:
+   - `ExitSignals`에 선택 필드 `overheated_ma20: bool = False` 추가 (기존 v1.0.0 완전 호환): `ma20 > 0` AND `(current_price / ma20 - 1) * 100 >= 25.0`이면 `True` → `TAKE_PROFIT` (`🟡 단기 과열 분할 익절 (MA20 +25%↑)`).
+   - `ExitSnapshotMeta`에 선택 필드 `market_regime: Literal["BULL", "NEUTRAL", "BEAR"] | None = None` 추가: 시장 국면이 `BEAR`일 때 실효 트레일링 폭을 `effective_trailing = min(-3.0, trailing_stop_pct + 2.0)`으로 `2.0%p` 축소 적용합니다.
+
+### 4.2 종목명/코드 기반 단일 종목 즉시 분석 CLI (`exit-check`)
+- 명령어: `python -m k_bottom_radar exit-check --query "<종목명 또는 6자리 코드>" --buy-price <평균매수가> --buy-date <YYYY-MM-DD> [--preset standard|smallcap] [--output <경로>]`
+- 체급 프리셋:
+  - `standard` (중대형주): `stop_loss=-8.0`, `tp1=+18.0`, `tp2=+35.0`, `trailing=-10.0`
+  - `smallcap` (옵션 C 스몰캡): `stop_loss=-10.0`, `tp1=+20.0`, `tp2=+45.0`, `trailing=-13.0`
+- 종목명 입력 시 네이버 종목 마스터에서 정확 일치 → 부분 일치 순으로 6자리 코드를 탐색해 실시간 네이버 시세·수급·OpenDART 공시 기반으로 `ExitSnapshot`을 생성·검증합니다.
+

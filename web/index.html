@@ -180,6 +180,65 @@
       <!-- TAB 2: Exit Monitor -->
       <section id="panel-exit" class="tab-panel" aria-labelledby="tab-btn-exit">
         <div id="exit-mode-bar" class="exit-notice"></div>
+
+        <form id="exit-analyzer-form" class="exit-analyzer-card" autocomplete="off">
+          <div class="exit-analyzer-head">
+            <div>
+              <strong>보유 종목 검색 · 즉시 매도 시그널 분석</strong>
+              <span class="exit-analyzer-sub">종목명 또는 6자리 코드 · 평균 매수가 · 매수일을 입력하면 즉시 분석하고 <code>watchlist.json</code>으로도 복사할 수 있습니다.</span>
+            </div>
+            <div class="exit-analyzer-actions">
+              <button type="button" id="exit-copy-watchlist-btn" class="btn-secondary">watchlist.json 복사</button>
+              <a
+                class="btn-secondary"
+                href="https://github.com/gjhVV/ai-duo/actions/workflows/exit-check.yml"
+                target="_blank"
+                rel="noopener noreferrer"
+                title="전 종목(4,344개) 실시간 네이버·OpenDART 정밀 분석 실행"
+              >전 종목 정밀 분석 ↗</a>
+            </div>
+          </div>
+          <div class="exit-analyzer-grid">
+            <label class="field-group">
+              <span>종목명 또는 코드</span>
+              <input
+                id="exit-query-input"
+                class="input-control"
+                type="text"
+                list="exit-stock-datalist"
+                placeholder="예: 동원개발, 이마트, 013120"
+                required
+              />
+              <datalist id="exit-stock-datalist"></datalist>
+            </label>
+            <label class="field-group">
+              <span>평균 매수가 (원)</span>
+              <input
+                id="exit-buy-price-input"
+                class="input-control mono"
+                type="number"
+                min="1"
+                step="1"
+                placeholder="예: 2155"
+                required
+              />
+            </label>
+            <label class="field-group">
+              <span>매수일</span>
+              <input id="exit-buy-date-input" class="input-control mono" type="date" required />
+            </label>
+            <label class="field-group">
+              <span>체급 프리셋</span>
+              <select id="exit-preset-select" class="select-control">
+                <option value="smallcap">옵션 C 스몰캡 (-10% / +20% / +45% / -13%)</option>
+                <option value="standard">중대형주 (-8% / +18% / +35% / -10%)</option>
+              </select>
+            </label>
+            <button type="submit" class="btn-primary">즉시 분석 · 추가</button>
+          </div>
+          <div id="exit-analyzer-feedback" class="exit-analyzer-feedback" hidden></div>
+        </form>
+
         <div id="exit-kpis" class="kpi-row kpi-row-4"></div>
 
         <div class="radar-layout">
