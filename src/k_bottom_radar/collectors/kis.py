@@ -1,0 +1,267 @@
+"""Read-only Korea Investment & Securities balance synchronization.
+
+This module intentionally exposes only token issuance and balance inquiry.
+It contains no order URL, order TR identifier, or order submission method.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from datetime import date
+import math
+import os
+from typing import Any
+
+from ..exit_models import Watchlist, WatchlistPosition
+from ..models import normalize_ticker_code
+
+
+REAL_BASE_URL = "https://openapi.koreainvestment.com:9443"
+VTS_BASE_URL = "https://openapivts.koreainvestment.com:29443"
+TOKEN_PATH = "/oauth2/tokenP"
+BALANCE_PATH = "/uapi/domestic-stock/v1/trading/inquire-balance"
+REAL_BALANCE_TR = "TTTC8434R"
+VTS_BALANCE_TR = "VTTC8434R"
+REAL_CONFIRMATION = "YES_I_UNDERSTAND"
+
+
+def has_kis_credentials(environ: Mapping[str, str] | None = None) -> bool:
+    env = os.environ if environ is None else environ
+    return all(str(env.get(key, "")).strip() for key in ("KIS_APP_KEY", "KIS_APP_SECRET", "KIS_ACCOUNT_NO"))
+
+
+def _parse_account(value: str) -> tuple[str, str]:
+    digits = str(value).strip()
+    if not digits.isdigit() or len(digits) not in {8, 10}:
+        raise ValueError("KIS_ACCOUNT_NO must contain 8 or 10 digits")
+    return (digits[:8], digits[8:] if len(digits) == 10 else "01")
+
+
+def _number(value: Any, default: float = 0.0) -> float:
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return default
+    return result if math.isfinite(result) else default
+
+
+class KISCollector:
+    """Fetch account holdings over the documented read-only KIS endpoints."""
+
+    def __init__(
+        self,
+        app_key: str,
+        app_secret: str,
+        account_no: str,
+        *,
+        environment: str = "VTS",
+        confirm_real: str | None = None,
+        session: Any | None = None,
+    ) -> None:
+        self.app_key = app_key
+        self.app_secret = app_secret
+        self.cano, self.product_code = _parse_account(account_no)
+        self.environment = environment.upper()
+        if self.environment not in {"VTS", "REAL"}:
+            raise ValueError("KIS environment must be VTS or REAL")
+        if self.environment == "REAL" and confirm_real != REAL_CONFIRMATION:
+            raise PermissionError("KIS REAL mode is blocked without explicit confirmation")
+        self.base_url = REAL_BASE_URL if self.environment == "REAL" else VTS_BASE_URL
+        self.balance_tr = REAL_BALANCE_TR if self.environment == "REAL" else VTS_BALANCE_TR
+        if session is None:
+            import requests
+
+            session = requests.Session()
+        self.session = session
+
+    @classmethod
+    def from_env(
+        cls,
+        *,
+        environ: Mapping[str, str] | None = None,
+        session: Any | None = None,
+    ) -> KISCollector | None:
+        env = os.environ if environ is None else environ
+        if not has_kis_credentials(env):
+            return None
+        environment = str(env.get("KIS_ENV", "VTS")).strip().upper() or "VTS"
+        if environment == "REAL" and env.get("KIS_CONFIRM_REAL") != REAL_CONFIRMATION:
+            raise PermissionError("KIS REAL mode is blocked without explicit confirmation")
+        return cls(
+            str(env["KIS_APP_KEY"]),
+            str(env["KIS_APP_SECRET"]),
+            str(env["KIS_ACCOUNT_NO"]),
+            environment=environment,
+            confirm_real=env.get("KIS_CONFIRM_REAL"),
+            session=session,
+        )
+
+    def _request_json(self, method: str, url: str, **kwargs: Any) -> dict[str, Any]:
+        try:
+            response = getattr(self.session, method)(url, timeout=15, **kwargs)
+            if hasattr(response, "raise_for_status"):
+                response.raise_for_status()
+            payload = response.json()
+        except Exception as exc:
+            # Do not include transport exception text: some HTTP clients attach
+            # request headers or query parameters to their messages.
+            raise RuntimeError("KIS API request failed") from None
+        if not isinstance(payload, dict):
+            raise RuntimeError("KIS API returned an invalid response")
+        return payload
+
+    def _access_token(self) -> str:
+        payload = self._request_json(
+            "post",
+            f"{self.base_url}{TOKEN_PATH}",
+            json={
+                "grant_type": "client_credentials",
+                "appkey": self.app_key,
+                "appsecret": self.app_secret,
+            },
+            headers={"content-type": "application/json"},
+        )
+        token = payload.get("access_token")
+        if not isinstance(token, str) or not token:
+            raise RuntimeError("KIS token issuance failed")
+        return token
+
+    def get_holdings(self) -> list[dict[str, Any]]:
+        token = self._access_token()
+        headers = {
+            "authorization": f"Bearer {token}",
+            "appkey": self.app_key,
+            "appsecret": self.app_secret,
+            "tr_id": self.balance_tr,
+            "custtype": "P",
+        }
+        params = {
+            "CANO": self.cano,
+            "ACNT_PRDT_CD": self.product_code,
+            "AFHR_FLPR_YN": "N",
+            "OFL_YN": "",
+            "INQR_DVSN": "02",
+            "UNPR_DVSN": "01",
+            "FUND_STTL_ICLD_YN": "N",
+            "FNCG_AMT_AUTO_RDPT_YN": "N",
+            "PRCS_DVSN": "00",
+            "CTX_AREA_FK100": "",
+            "CTX_AREA_NK100": "",
+        }
+        payload: dict[str, Any] | None = None
+        for attempt in range(2):
+            payload = self._request_json(
+                "get", f"{self.base_url}{BALANCE_PATH}", params=params, headers=headers
+            )
+            if str(payload.get("rt_cd", "0")) == "0":
+                break
+            if payload.get("msg_cd") == "OPSQ0008" and attempt == 0:
+                continue
+            raise RuntimeError("KIS balance inquiry failed")
+        if payload is None or str(payload.get("rt_cd", "0")) != "0":
+            raise RuntimeError("KIS balance inquiry failed")
+        rows = payload.get("output1", [])
+        if not isinstance(rows, list):
+            raise RuntimeError("KIS balance response has invalid holdings")
+        holdings: list[dict[str, Any]] = []
+        for row in rows:
+            if not isinstance(row, Mapping):
+                continue
+            shares = int(max(0, _number(row.get("hldg_qty"))))
+            if shares <= 0:
+                continue
+            ticker = normalize_ticker_code(row.get("pdno", row.get("ticker")))
+            try:
+                ticker = str(ticker)
+                if len(ticker) != 6 or not ticker.isalnum():
+                    continue
+            except Exception:
+                continue
+            price = int(round(_number(row.get("pchs_avg_pric", row.get("avg_buy_price")))))
+            if price <= 0:
+                continue
+            holdings.append(
+                {
+                    "ticker": ticker,
+                    "name": str(row.get("prdt_name", row.get("name", ticker)) or ticker),
+                    "shares": shares,
+                    "avg_buy_price": price,
+                }
+            )
+        return holdings
+
+
+def sync_watchlist(
+    watchlist: Watchlist,
+    holdings: Sequence[Mapping[str, Any]],
+    *,
+    market_date: date,
+    preset: str,
+    replace_all: bool = False,
+) -> tuple[Watchlist, dict[str, int]]:
+    """Merge current positive balances while retaining manual trade settings."""
+    if preset not in {"smallcap", "standard"}:
+        raise ValueError("preset must be 'smallcap' or 'standard'")
+    rules = {
+        "smallcap": (-10.0, 20.0, 45.0, -13.0),
+        "standard": (-8.0, 18.0, 35.0, -10.0),
+    }[preset]
+    held: dict[str, dict[str, Any]] = {}
+    for raw in holdings:
+        ticker = str(normalize_ticker_code(raw.get("ticker")))
+        shares = int(max(0, _number(raw.get("shares"))))
+        price = int(round(_number(raw.get("avg_buy_price"))))
+        if shares > 0 and price > 0:
+            held[ticker] = {
+                "ticker": ticker,
+                "name": str(raw.get("name") or ticker),
+                "shares": shares,
+                "avg_buy_price": price,
+            }
+    old_by_ticker = {position.ticker: position for position in watchlist.positions}
+    merged: list[WatchlistPosition] = []
+    added = updated = removed = 0
+    if not replace_all:
+        for position in watchlist.positions:
+            current = held.get(position.ticker)
+            if current is not None:
+                merged.append(
+                    position.model_copy(
+                        update={
+                            "name": current["name"],
+                            "avg_buy_price": current["avg_buy_price"],
+                            "shares": current["shares"],
+                        }
+                    )
+                )
+                updated += 1
+            elif "[KIS:" not in position.notes.upper():
+                merged.append(position)
+            else:
+                removed += 1
+    for ticker, current in held.items():
+        if ticker in old_by_ticker and not replace_all:
+            continue
+        stop_loss, take_profit_1, take_profit_2, trailing_stop = rules
+        merged.append(
+            WatchlistPosition(
+                ticker=ticker,
+                name=current["name"],
+                avg_buy_price=current["avg_buy_price"],
+                buy_date=market_date,
+                shares=current["shares"],
+                stop_loss_pct=stop_loss,
+                take_profit_1_pct=take_profit_1,
+                take_profit_2_pct=take_profit_2,
+                trailing_stop_pct=trailing_stop,
+                use_atr_trailing=True,
+                notes="[KIS: synced holding]",
+            )
+        )
+        added += 1
+    merged.sort(key=lambda position: position.ticker)
+    return Watchlist(schema_version=watchlist.schema_version, positions=merged), {
+        "added": added,
+        "updated": updated,
+        "removed": removed,
+    }

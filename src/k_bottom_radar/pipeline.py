@@ -21,6 +21,7 @@ from .collectors.krx import KRXCollector
 from .collectors.naver import NaverCollector, WICS_UPJONG_NAMES
 from .config import RadarConfig
 from .models import RadarSnapshot, StageScores, normalize_ticker_code
+from .pullback_models import PullbackSnapshot
 from .lookup_models import (
     LookupFlowSummary, LookupSectorContext, SelectionStatus, StockLookupItem, StockLookupSnapshot,
 )
@@ -30,6 +31,7 @@ from .screener import (
 )
 from .screener.stage3_flow import flow_price_divergence_detected
 from .screener.stage1_filter import evaluate_stage1, filter_stage1
+from .screener.pullback import score_pullback
 
 
 WON_PER_EOK = 100_000_000
@@ -1503,6 +1505,100 @@ def build_live_bundle(
         },
         "reference_groups": {"winners": len(winners), "controls": len(controls)},
     }
+
+
+def build_pullback_snapshot(
+    bundle: Mapping[str, Any], *, allow_negative_flow: bool = False,
+    config: RadarConfig | None = None,
+) -> PullbackSnapshot:
+    """Build Track B from the already collected bundle without extra requests."""
+    stocks = bundle.get("stocks")
+    if not isinstance(stocks, list):
+        raise ValueError("pullback input must contain a stocks array")
+    candidates: list[dict[str, Any]] = []
+    stage1_passed = 0
+    qualified = 0
+    active_config = config or RadarConfig.from_env()
+    for stock in stocks:
+        if not isinstance(stock, Mapping):
+            continue
+        gate = evaluate_stage1(stock, active_config)
+        stage1_passed += int(gate.passed)
+        result = score_pullback(
+            stock,
+            stage1_passed=gate.passed,
+            allow_negative_flow=allow_negative_flow,
+            config=active_config,
+        )
+        if result["gate_failures"]:
+            continue
+        qualified += 1
+        if result["total_score"] < 50 or result["pullback_tier"] is None:
+            continue
+        flow = stock.get("flow_20d")
+        flow = dict(flow) if isinstance(flow, Mapping) else {}
+        flow.setdefault("foreign_eok", 0.0)
+        flow.setdefault("inst_eok", 0.0)
+        flow.setdefault("retail_eok", 0.0)
+        flow.setdefault("smart_money_mcap_pct", 0.0)
+        flow.setdefault("twin_buy_days", 0)
+        flow.setdefault("divergence_detected", False)
+        value = {
+            "ticker": stock.get("ticker"),
+            "name": stock.get("name") or stock.get("ticker"),
+            "market": str(stock.get("market") or "KOSPI").upper(),
+            "sector": stock.get("sector") or "업종 미분류",
+            "current_price": stock.get("current_price"),
+            "change_1d_pct": stock.get("change_1d_pct", 0.0),
+            "market_cap_eok": stock.get("market_cap_eok", 0),
+            "avg_value_20d_eok": stock.get("avg_value_20d_eok", 0.0),
+            "dist_from_52w_high_pct": stock.get("dist_from_52w_high_pct", 0.0),
+            "dist_from_52w_low_pct": stock.get("dist_from_52w_low_pct", 0.0),
+            "ma20": stock.get("ma20", 0.0),
+            "ma60": stock.get("ma60", 0.0),
+            "volume_ratio_20d": stock.get("volume_ratio_20d", 0.0),
+            "vol_dryup_10_60_ratio": stock.get("vol_dryup_10_60_ratio"),
+            "relative_strength_20d_pct": stock.get("relative_strength_20d_pct"),
+            "total_score": result["total_score"],
+            "grade": result["grade"],
+            "pullback_tier": result["pullback_tier"],
+            "scores": result["scores"],
+            "flow_20d": flow,
+            "smart_money_5d_eok": stock.get("smart_money_5d_eok", 0.0),
+            "fundamentals": stock.get("fundamentals") or {
+                "per": None, "pbr": None, "roe_pct": None,
+                "debt_ratio_pct": None, "op_margin_pct": None,
+                "turnaround_label": "자료 부족",
+            },
+            "rebound_confirmed": result["rebound_confirmed"],
+            "rebound_signals": result["rebound_signals"],
+            "price_series": stock.get("price_series") or [],
+            "evidence_reasons": result["evidence_reasons"],
+            "risk_notes": result["risk_notes"],
+            "quarterly_trend": list(stock.get("quarterly_trend") or [])[-4:],
+            "recent_disclosures": list(stock.get("recent_disclosures") or [])[:5],
+            "naver_url": stock.get("naver_url") or (
+                f"https://stock.naver.com/domestic/stock/{normalize_ticker_code(stock.get('ticker'))}/price"
+            ),
+        }
+        candidates.append(value)
+    candidates.sort(key=lambda row: row["total_score"], reverse=True)
+    final = candidates[:20]
+    for index, candidate in enumerate(final, start=1):
+        candidate["rank"] = index
+    market_date = _as_date(bundle.get("market_date") or date.today())
+    meta = {
+        "generated_at": datetime.now().astimezone(),
+        "market_date": market_date,
+        "data_mode": bundle.get("data_mode", "live"),
+        "market_regime": bundle.get("market_regime"),
+        "universe_count": int(_finite(bundle.get("universe_count"), len(stocks)) or 0),
+        "stage1_passed_count": stage1_passed,
+        "pullback_qualified_count": qualified,
+        "final_candidate_count": len(final),
+        "data_sources": list(bundle.get("data_sources") or []),
+    }
+    return PullbackSnapshot.model_validate({"meta": meta, "candidates": final})
 
 
 def calibrated_scores(
