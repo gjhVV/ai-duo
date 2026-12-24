@@ -17,6 +17,7 @@
     healthReport: null,
     pullbackSnapshot: null,
     t0PatternSnapshot: null,
+    peakExitSnapshot: null,
     pullbackQuery: "",
     pullbackTierFilter: "ALL",
     pullbackReboundOnly: false,
@@ -89,6 +90,12 @@
     exitKpis: document.getElementById("exit-kpis"),
     exitTbody: document.getElementById("exit-tbody"),
     exitInspector: document.getElementById("exit-inspector"),
+    peakLabBar: document.getElementById("peak-lab-bar"),
+    peakStrategiesTbody: document.getElementById("peak-strategies-tbody"),
+    peakRadarCountPill: document.getElementById("peak-radar-count-pill"),
+    peakRadarTbody: document.getElementById("peak-radar-tbody"),
+    peakMetricsTbody: document.getElementById("peak-metrics-tbody"),
+    peakCasesTbody: document.getElementById("peak-cases-tbody"),
     mlStatusBar: document.getElementById("ml-status-bar"),
     mlKpis: document.getElementById("ml-kpis"),
     mlValidationSubtitle: document.getElementById("ml-validation-subtitle"),
@@ -493,6 +500,29 @@
         if (res.ok) {
           const data = await res.json();
           if (data && data.meta && Array.isArray(data.phase_metrics)) {
+            return { data, loadedFrom: url };
+          }
+        }
+      } catch (_) {
+        // Fallback to next URL
+      }
+    }
+    return null;
+  }
+
+  async function loadPeakExitSnapshot() {
+    const urls = [
+      "./data/peak_exit_snapshot.json",
+      "../data/peak_exit_snapshot.json",
+      "./data/peak_exit_snapshot.sample.json",
+      "../data/peak_exit_snapshot.sample.json",
+    ];
+    for (const url of urls) {
+      try {
+        const res = await fetch(url, { cache: "no-store" });
+        if (res.ok) {
+          const data = await res.json();
+          if (data && data.meta && Array.isArray(data.strategy_backtests)) {
             return { data, loadedFrom: url };
           }
         }
@@ -1958,6 +1988,171 @@
     renderExitInspector(selected);
   }
 
+  function renderPeakExitLab(peakSnap) {
+    if (!els.peakLabBar) return;
+    if (!peakSnap || !peakSnap.meta) {
+      els.peakLabBar.innerHTML = `<span><strong>🎨 52주 고가 전후 검증 · 예술적 매도 백테스트 랩</strong> 데이터를 대기 중입니다.</span>`;
+      return;
+    }
+    const meta = peakSnap.meta;
+    const isLive = meta.data_mode === "live";
+    const modeTxt = isLive ? "LIVE 52주 고가 분배 검증 · 예술적 매도 랩" : "SAMPLE 예술적 매도 백테스트 미리보기";
+    els.peakLabBar.innerHTML = `<span><strong>${modeTxt}</strong> (${escapeHtml(meta.market_date || "-")}) — 52주 천장 하락군 <strong>${formatInt(meta.peaked_sample_count || 0)}</strong>종목 vs 추세 유지군 <strong>${formatInt(meta.continued_sample_count || 0)}</strong>종목 분석 · <strong>${formatInt(meta.backtest_trade_count || 0)}건</strong> 랠리 매도 백테스트 검증 완료</span><span class="mono">peak schema v${escapeHtml(peakSnap.schema_version || "1.0.0")}</span>`;
+
+    // 1) 5-Strategy Backtest Comparison
+    const strategies = peakSnap.strategy_backtests || [];
+    if (els.peakStrategiesTbody) {
+      els.peakStrategiesTbody.innerHTML = strategies.length
+        ? strategies
+            .map((s) => {
+              const recBadge = s.is_recommended ? `<span class="rebound-badge is-confirmed" style="margin-left:6px;">★ 최적</span>` : "";
+              const retCls = s.avg_net_return_pct >= 0 ? "is-up" : "is-down";
+              return `
+                <tr class="${s.is_recommended ? "is-recommended-row" : ""}">
+                  <td style="font-weight:700;">${escapeHtml(s.label)}${recBadge}<div class="stock-sub mono">표본 ${s.trade_count}건</div></td>
+                  <td class="align-right mono" style="font-weight:700;">${Number(s.win_rate_pct).toFixed(1)}%</td>
+                  <td class="align-right mono ${retCls}" style="font-weight:700;">${formatSignedPct(s.avg_net_return_pct, 1)}</td>
+                  <td class="align-right mono is-pass" style="font-weight:700;">${Number(s.avg_peak_capture_pct).toFixed(1)}%</td>
+                  <td class="align-right mono is-up">${formatSignedPct(s.avoided_crash_pct, 1)}</td>
+                  <td class="align-right mono"><div class="is-down">${Number(s.max_drawdown_pct).toFixed(1)}%</div><div class="flow-sub">${Number(s.avg_holding_days).toFixed(1)}일</div></td>
+                  <td style="font-size:12.5px; color:var(--ink-secondary); max-width:260px;">${escapeHtml(s.verdict)}</td>
+                </tr>
+              `;
+            })
+            .join("")
+        : `<tr><td colspan="7" class="empty-state">매도 전략 백테스트 결과가 아직 없습니다.</td></tr>`;
+    }
+
+    // 2) Live Peak Risk Radar
+    const radarItems = peakSnap.peak_radar_items || [];
+    if (els.peakRadarCountPill) {
+      els.peakRadarCountPill.textContent = `고점권 점검 ${radarItems.length}종목`;
+    }
+    const stageLabels = {
+      EXIT_TOP_ALERT: "🔴 천장 경보",
+      SPLIT_SELL_2: "🟠 2차 분할",
+      SPLIT_SELL_1: "🟡 1차 익절",
+      HOLD_TREND: "🟢 추세 유지",
+    };
+    if (els.peakRadarTbody) {
+      els.peakRadarTbody.innerHTML = radarItems.length
+        ? radarItems
+            .map((item) => {
+              const chgCls = item.change_1d_pct > 0 ? "is-up" : item.change_1d_pct < 0 ? "is-down" : "";
+              const f5Cls = item.flow_5d_eok > 0 ? "is-up" : item.flow_5d_eok < 0 ? "is-down" : "";
+              const sigChips = (item.triggered_signals || [])
+                .slice(0, 3)
+                .map((s) => `<span class="t0-sig-chip">${escapeHtml(s)}</span>`)
+                .join("");
+              return `
+                <tr data-peak-ticker="${escapeHtml(item.ticker)}" data-peak-name="${escapeHtml(item.name)}" style="cursor:pointer;" title="클릭하면 🔍 종목 조회·진단으로 이동합니다">
+                  <td class="rank-cell">${item.rank}</td>
+                  <td><span class="tier-chip peak-stage-${escapeHtml(item.sell_stage)}">${stageLabels[item.sell_stage] || escapeHtml(item.sell_stage)}</span></td>
+                  <td>
+                    <div class="stock-title"><span>${escapeHtml(item.name)}</span></div>
+                    <div class="stock-sub">
+                      <span class="market-badge">${escapeHtml(item.market)}</span>
+                      <span class="mono">${escapeHtml(item.ticker)}</span>
+                      <span>· ${escapeHtml(item.sector)}</span>
+                    </div>
+                  </td>
+                  <td class="mini-spark-cell">${buildMiniSparklineSvg(item.price_series)}</td>
+                  <td class="align-right">
+                    <div class="price-main">${formatInt(item.current_price)}원 <span class="${chgCls}" style="font-size:11.5px;">(${formatSignedPct(item.change_1d_pct, 1)})</span></div>
+                    <div class="flow-sub mono">고점 ${formatSignedPct(item.dist_from_52w_high_pct, 1)}</div>
+                  </td>
+                  <td class="align-right mono" style="font-size:12px;">
+                    <div class="${item.ma20_gap_pct >= 20 ? "is-up" : ""}">MA20 ${formatSignedPct(item.ma20_gap_pct, 1)}</div>
+                    <div class="flow-sub ${f5Cls}">5D ${formatEok(item.flow_5d_eok)}</div>
+                  </td>
+                  <td style="max-width:260px;">
+                    <div class="t0-sig-list">${sigChips}</div>
+                    <div class="flow-sub" style="margin-top:3px;">${escapeHtml(item.recommended_action)}</div>
+                  </td>
+                  <td class="align-right">
+                    <span class="score-pill">
+                      <span class="score-val">${Number(item.peak_risk_score).toFixed(0)}</span>
+                      <span class="mono" style="font-size:11px; color:var(--muted);">/100</span>
+                    </span>
+                  </td>
+                </tr>
+              `;
+            })
+            .join("")
+        : `<tr><td colspan="8" class="empty-state">현재 52주 고점권 점검 대상 종목이 없습니다.</td></tr>`;
+    }
+
+    // 3) Pre-Peak vs Post-Peak 8 Distribution Metrics
+    const metrics = peakSnap.peak_metrics || [];
+    if (els.peakMetricsTbody) {
+      els.peakMetricsTbody.innerHTML = metrics.length
+        ? metrics
+            .map((m) => {
+              const phaseLabel = m.phase === "pre_peak" ? "고점 직전 (-10D~0)" : "천장 직후 (0~+20D)";
+              const chipCls = m.phase === "pre_peak" ? "phase-launch" : "phase-pre_t0";
+              const sign = m.diff > 0 ? "+" : "";
+              return `
+                <tr>
+                  <td><span class="phase-chip ${chipCls}">${phaseLabel}</span></td>
+                  <td style="font-weight:700;">${escapeHtml(m.label)}</td>
+                  <td class="align-right mono is-up" style="font-weight:700;">${Number(m.peaked_median).toFixed(2)}${escapeHtml(m.unit)}</td>
+                  <td class="align-right mono" style="color:var(--muted);">${Number(m.continued_median).toFixed(2)}${escapeHtml(m.unit)}</td>
+                  <td class="align-right mono" style="font-weight:700;">${sign}${Number(m.diff).toFixed(2)}${escapeHtml(m.unit)}</td>
+                  <td style="font-size:12.5px; color:var(--ink-secondary); max-width:340px;">${escapeHtml(m.insight)}</td>
+                </tr>
+              `;
+            })
+            .join("")
+        : `<tr><td colspan="6" class="empty-state">고점 전후 분배 지표 데이터가 아직 없습니다.</td></tr>`;
+    }
+
+    // 4) Real 52w Peak Case Studies
+    const cases = peakSnap.peak_cases || [];
+    if (els.peakCasesTbody) {
+      els.peakCasesTbody.innerHTML = cases.length
+        ? cases
+            .map((c) => {
+              const d20 = c.days_to_ma20_break != null ? `${c.days_to_ma20_break}일차 이탈` : "유지";
+              const dd20 = c.drawdown_20d_pct != null ? `${Number(c.drawdown_20d_pct).toFixed(1)}%` : "—";
+              const dd60 = c.drawdown_60d_pct != null ? `${Number(c.drawdown_60d_pct).toFixed(1)}%` : "—";
+              const cap = c.artistic_exit_capture_pct != null ? `${Number(c.artistic_exit_capture_pct).toFixed(1)}%` : "—";
+              const sigs = (c.top_signals || [])
+                .map((s) => `<span class="t0-sig-chip">${escapeHtml(s)}</span>`)
+                .join("");
+              return `
+                <tr>
+                  <td>
+                    <div class="stock-title">
+                      <a href="${escapeHtml(c.naver_url)}" target="_blank" rel="noopener noreferrer" style="color:inherit; text-decoration:none;">${escapeHtml(c.name)} ↗</a>
+                    </div>
+                    <div class="stock-sub">
+                      <span class="market-badge">${escapeHtml(c.market)}</span>
+                      <span class="mono">${escapeHtml(c.ticker)}</span>
+                      <span>· ${escapeHtml(c.sector)}</span>
+                    </div>
+                  </td>
+                  <td class="align-right mono">
+                    <div>${escapeHtml(c.peak_date)}</div>
+                    <div class="flow-sub">${formatInt(c.peak_price)}원</div>
+                  </td>
+                  <td class="align-right mono">
+                    <div class="is-up">MA20 ${formatSignedPct(c.ma20_gap_at_peak_pct, 1)}</div>
+                    <div class="flow-sub">${d20}</div>
+                  </td>
+                  <td class="align-right mono is-down">
+                    <div>20D ${dd20}</div>
+                    <div class="flow-sub">60D ${dd60}</div>
+                  </td>
+                  <td class="align-right mono is-pass" style="font-weight:700;">${cap}</td>
+                  <td><div class="t0-sig-list">${sigs}</div></td>
+                </tr>
+              `;
+            })
+            .join("")
+        : `<tr><td colspan="6" class="empty-state">실제 52주 고점 하락 전환 사례를 수집 중입니다.</td></tr>`;
+    }
+  }
+
   function renderMLPanel(mlSnap) {
     if (!mlSnap) {
       els.mlStatusBar.innerHTML = `<span>ML 자가학습 스냅샷이 아직 없습니다. 매일 추천 기록이 누적되면 자동으로 활성화됩니다.</span>`;
@@ -2402,6 +2597,14 @@
         const row = e.target.closest("tr[data-t0-ticker]");
         if (!row) return;
         openStockInLookup(row.dataset.t0Ticker, row.dataset.t0Name || row.dataset.t0Ticker);
+      });
+    }
+
+    if (els.peakRadarTbody) {
+      els.peakRadarTbody.addEventListener("click", (e) => {
+        const row = e.target.closest("tr[data-peak-ticker]");
+        if (!row) return;
+        openStockInLookup(row.dataset.peakTicker, row.dataset.peakName || row.dataset.peakTicker);
       });
     }
 
@@ -3006,7 +3209,7 @@
     }
     bindEvents();
     try {
-      const [{ data }, exitLoaded, mlLoaded, lookupLoaded, healthLoaded, pullbackLoaded, t0Loaded] = await Promise.all([
+      const [{ data }, exitLoaded, mlLoaded, lookupLoaded, healthLoaded, pullbackLoaded, t0Loaded, peakLoaded] = await Promise.all([
         loadSnapshot(),
         loadExitSnapshot(),
         loadMLSnapshot(),
@@ -3014,6 +3217,7 @@
         loadPipelineHealth(),
         loadPullbackSnapshot(),
         loadT0PatternSnapshot(),
+        loadPeakExitSnapshot(),
       ]);
       state.snapshot = data;
       state.exitSnapshot = exitLoaded?.data || null;
@@ -3022,6 +3226,7 @@
       state.healthReport = healthLoaded?.data || null;
       state.pullbackSnapshot = pullbackLoaded?.data || null;
       state.t0PatternSnapshot = t0Loaded?.data || null;
+      state.peakExitSnapshot = peakLoaded?.data || null;
       if (els.exitBuyDateInput && data?.meta?.market_date) {
         els.exitBuyDateInput.value = data.meta.market_date;
       }
@@ -3033,6 +3238,7 @@
       renderLookupPanel();
       renderRetrospective(data, state.t0PatternSnapshot);
       renderExitMonitor(state.exitSnapshot);
+      renderPeakExitLab(state.peakExitSnapshot);
       renderMLPanel(state.mlSnapshot);
     } catch (err) {
       els.modeTag.textContent = "LOAD ERROR";

@@ -1,0 +1,269 @@
+{
+  "schema_version": "1.0.0",
+  "meta": {
+    "generated_at": "2026-12-24T19:15:00+09:00",
+    "market_date": "2026-12-24",
+    "data_mode": "sample",
+    "market_regime": "NEUTRAL",
+    "peaked_sample_count": 46,
+    "continued_sample_count": 29,
+    "backtest_trade_count": 64,
+    "radar_item_count": 2,
+    "recommended_strategy_id": "artistic_split_exit",
+    "data_sources": [
+      "sample_fixture (peak_exit schema v1.0.0)",
+      "target: naver_stock_api + opendart"
+    ]
+  },
+  "peak_metrics": [
+    {
+      "id": "peak_ma20_gap_pct",
+      "phase": "pre_peak",
+      "label": "고점 당일 20일선 과열 이격",
+      "unit": "%",
+      "peaked_median": 24.8,
+      "continued_median": 12.6,
+      "diff": 12.2,
+      "direction": "higher",
+      "insight": "고점 후 급락한 종목은 20일선 대비 +24.8% 과열 상태에서 1차 천장을 형성했습니다."
+    },
+    {
+      "id": "peak_vol_ratio_20d",
+      "phase": "pre_peak",
+      "label": "고점 부근 최대 거래량 배수",
+      "unit": "배",
+      "peaked_median": 3.45,
+      "continued_median": 1.85,
+      "diff": 1.6,
+      "direction": "higher",
+      "insight": "천장 종목은 20일 평균의 3.45배 거래량 폭증(클라이맥스 분배)이 동반됐습니다."
+    },
+    {
+      "id": "peak_upper_wick_rate_pct",
+      "phase": "pre_peak",
+      "label": "고점 부근 긴 윗꼬리·장대음봉 출현율",
+      "unit": "%",
+      "peaked_median": 73.9,
+      "continued_median": 31.0,
+      "diff": 42.9,
+      "direction": "higher",
+      "insight": "천장 종목의 73.9%가 고점 ±3일 내 3% 이상 긴 윗꼬리 또는 장대음봉을 남겼습니다."
+    },
+    {
+      "id": "pre_peak_smart_flow_mcap_pct",
+      "phase": "pre_peak",
+      "label": "고점 직전 10D 외인·기관 수급",
+      "unit": "%",
+      "peaked_median": -0.22,
+      "continued_median": 0.64,
+      "diff": -0.86,
+      "direction": "lower",
+      "insight": "천장 종목은 최고가 도달 직전부터 외인·기관이 분할 차익실현(-0.22%)에 나섰습니다."
+    },
+    {
+      "id": "post_peak_days_to_ma20_break",
+      "phase": "post_peak",
+      "label": "고점 후 20일선 첫 이탈 소요일",
+      "unit": "일",
+      "peaked_median": 6.0,
+      "continued_median": 19.0,
+      "diff": -13.0,
+      "direction": "lower",
+      "insight": "천장 확정 종목은 고점 후 중앙값 6거래일 만에 20일 이동평균선을 하향 이탈했습니다."
+    },
+    {
+      "id": "post_peak_flow_reversal_rate_pct",
+      "phase": "post_peak",
+      "label": "고점 후 10D 외인·기관 매도 전환율",
+      "unit": "%",
+      "peaked_median": 78.3,
+      "continued_median": 34.5,
+      "diff": 43.8,
+      "direction": "higher",
+      "insight": "천장 직후 10거래일 내 외인·기관 순매도 전환이 78.3%에서 확인됐습니다."
+    },
+    {
+      "id": "post_peak_drawdown_20d_pct",
+      "phase": "post_peak",
+      "label": "고점 후 20거래일 평균 낙폭",
+      "unit": "%",
+      "peaked_median": -18.4,
+      "continued_median": -4.2,
+      "diff": -14.2,
+      "direction": "lower",
+      "insight": "고점 신호를 놓치면 불과 20거래일 만에 최고가 대비 -18.4% 수익이 반납됐습니다."
+    },
+    {
+      "id": "post_peak_drawdown_60d_pct",
+      "phase": "post_peak",
+      "label": "고점 후 60거래일 평균 낙폭",
+      "unit": "%",
+      "peaked_median": -31.6,
+      "continued_median": -6.8,
+      "diff": -24.8,
+      "direction": "lower",
+      "insight": "매도 시점을 놓치고 장기 보유할 경우 60거래일 뒤 평균 -31.6% 급락했습니다."
+    }
+  ],
+  "strategy_backtests": [
+    {
+      "strategy_id": "artistic_split_exit",
+      "label": "🎨 예술적 3단 분할 매도 (과열+분배+ATR)",
+      "is_recommended": true,
+      "trade_count": 64,
+      "win_rate_pct": 81.3,
+      "avg_net_return_pct": 24.8,
+      "avg_peak_capture_pct": 85.4,
+      "avg_holding_days": 34.2,
+      "max_drawdown_pct": -9.4,
+      "avoided_crash_pct": 11.2,
+      "verdict": "최고가 포착률(85.4%)과 순수익률(+24.8%) 균형 최우수"
+    },
+    {
+      "strategy_id": "atr_trailing_exit",
+      "label": "ATR 동적 트레일링 (2.5×ATR + 본전잠금)",
+      "is_recommended": false,
+      "trade_count": 64,
+      "win_rate_pct": 76.6,
+      "avg_net_return_pct": 21.4,
+      "avg_peak_capture_pct": 81.9,
+      "avg_holding_days": 31.8,
+      "max_drawdown_pct": -10.8,
+      "avoided_crash_pct": 9.8,
+      "verdict": "추세 추종 방어력 우수 · 과열 분할 미포함"
+    },
+    {
+      "strategy_id": "ma20_break_exit",
+      "label": "20일선 추세 이탈 청산 (-2% / 2일)",
+      "is_recommended": false,
+      "trade_count": 64,
+      "win_rate_pct": 71.9,
+      "avg_net_return_pct": 18.6,
+      "avg_peak_capture_pct": 77.5,
+      "avg_holding_days": 38.5,
+      "max_drawdown_pct": -13.2,
+      "avoided_crash_pct": 8.4,
+      "verdict": "안정적이나 급등 후 20일선까지 수익 반납 폭이 큼"
+    },
+    {
+      "strategy_id": "fixed_tp_sl",
+      "label": "고정 익절/손절 (+20% / -8%)",
+      "is_recommended": false,
+      "trade_count": 64,
+      "win_rate_pct": 75.0,
+      "avg_net_return_pct": 13.9,
+      "avg_peak_capture_pct": 68.2,
+      "avg_holding_days": 19.4,
+      "max_drawdown_pct": -11.5,
+      "avoided_crash_pct": 4.1,
+      "verdict": "회전은 빠르나 +50% 이상 대시세 구간을 조기 포기"
+    },
+    {
+      "strategy_id": "buy_and_hold_60d",
+      "label": "단순 60일 보유 (매도 규칙 없음)",
+      "is_recommended": false,
+      "trade_count": 64,
+      "win_rate_pct": 64.1,
+      "avg_net_return_pct": 11.2,
+      "avg_peak_capture_pct": 63.8,
+      "avg_holding_days": 60.0,
+      "max_drawdown_pct": -22.6,
+      "avoided_crash_pct": 0.0,
+      "verdict": "고점 수익 대거 반납 · 최대 낙폭(-22.6%) 가장 큼"
+    }
+  ],
+  "peak_cases": [
+    {
+      "ticker": "042700",
+      "name": "한미반도체(샘플)",
+      "market": "KOSPI",
+      "sector": "반도체와반도체장비",
+      "peak_date": "2026-06-18",
+      "peak_price": 184000,
+      "days_to_ma20_break": 5,
+      "drawdown_20d_pct": -21.4,
+      "drawdown_60d_pct": -34.2,
+      "ma20_gap_at_peak_pct": 28.6,
+      "artistic_exit_capture_pct": 87.9,
+      "top_signals": ["MA20 +28.6% 과열", "거래량 3.8x 윗꼬리", "5일차 20선 이탈"],
+      "naver_url": "https://stock.naver.com/domestic/stock/042700/price"
+    },
+    {
+      "ticker": "003230",
+      "name": "삼양식품(샘플)",
+      "market": "KOSPI",
+      "sector": "식품",
+      "peak_date": "2026-07-09",
+      "peak_price": 712000,
+      "days_to_ma20_break": 7,
+      "drawdown_20d_pct": -16.8,
+      "drawdown_60d_pct": -26.5,
+      "ma20_gap_at_peak_pct": 23.4,
+      "artistic_exit_capture_pct": 86.1,
+      "top_signals": ["MA20 +23.4% 과열", "외인·기관 5D 매도전환", "7일차 20선 이탈"],
+      "naver_url": "https://stock.naver.com/domestic/stock/003230/price"
+    }
+  ],
+  "peak_radar_items": [
+    {
+      "rank": 1,
+      "ticker": "263860",
+      "name": "지니언스(샘플)",
+      "market": "KOSDAQ",
+      "sector": "소프트웨어",
+      "current_price": 71400,
+      "change_1d_pct": 17.78,
+      "dist_from_52w_high_pct": -8.1,
+      "ma20_gap_pct": 27.4,
+      "flow_5d_eok": -18.5,
+      "volume_ratio_20d": 3.2,
+      "peak_risk_score": 74.0,
+      "sell_stage": "EXIT_TOP_ALERT",
+      "recommended_action": "🔴 천장 분배 경보 — 잔여 물량 방어 청산",
+      "triggered_signals": ["MA20 +27.4% 단기 과열", "거래량 3.2x 급증", "최근 5일 수급 이탈"],
+      "price_series": [
+        { "date": "12-10", "close": 52400, "cum_smart_flow_eok": 80.0 },
+        { "date": "12-11", "close": 54000, "cum_smart_flow_eok": 92.0 },
+        { "date": "12-12", "close": 55800, "cum_smart_flow_eok": 108.0 },
+        { "date": "12-15", "close": 58100, "cum_smart_flow_eok": 116.0 },
+        { "date": "12-16", "close": 61200, "cum_smart_flow_eok": 122.0 },
+        { "date": "12-17", "close": 63500, "cum_smart_flow_eok": 118.0 },
+        { "date": "12-18", "close": 62100, "cum_smart_flow_eok": 112.0 },
+        { "date": "12-19", "close": 60800, "cum_smart_flow_eok": 106.0 },
+        { "date": "12-22", "close": 60600, "cum_smart_flow_eok": 101.0 },
+        { "date": "12-23", "close": 71400, "cum_smart_flow_eok": 99.5 }
+      ],
+      "naver_url": "https://stock.naver.com/domestic/stock/263860/price"
+    },
+    {
+      "rank": 2,
+      "ticker": "077500",
+      "name": "유니퀘스트(샘플)",
+      "market": "KOSPI",
+      "sector": "전자장비와기기",
+      "current_price": 12760,
+      "change_1d_pct": 4.09,
+      "dist_from_52w_high_pct": -12.0,
+      "ma20_gap_pct": 9.2,
+      "flow_5d_eok": 24.1,
+      "volume_ratio_20d": 1.15,
+      "peak_risk_score": 21.0,
+      "sell_stage": "HOLD_TREND",
+      "recommended_action": "🟢 상승 추세 유지 (트레일링 보유)",
+      "triggered_signals": ["과열 없음 (MA20 +9.2%)", "외인·기관 5D 순매수 유지"],
+      "price_series": [
+        { "date": "12-10", "close": 11900, "cum_smart_flow_eok": 20.0 },
+        { "date": "12-11", "close": 12050, "cum_smart_flow_eok": 24.0 },
+        { "date": "12-12", "close": 11950, "cum_smart_flow_eok": 27.0 },
+        { "date": "12-15", "close": 11850, "cum_smart_flow_eok": 31.0 },
+        { "date": "12-16", "close": 12000, "cum_smart_flow_eok": 35.0 },
+        { "date": "12-17", "close": 12100, "cum_smart_flow_eok": 39.0 },
+        { "date": "12-18", "close": 12150, "cum_smart_flow_eok": 44.0 },
+        { "date": "12-19", "close": 12200, "cum_smart_flow_eok": 49.0 },
+        { "date": "12-22", "close": 12260, "cum_smart_flow_eok": 55.0 },
+        { "date": "12-23", "close": 12760, "cum_smart_flow_eok": 63.1 }
+      ],
+      "naver_url": "https://stock.naver.com/domestic/stock/077500/price"
+    }
+  ]
+}
