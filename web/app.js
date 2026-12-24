@@ -15,6 +15,11 @@
     selectedLookupTicker: null,
     mlSnapshot: null,
     healthReport: null,
+    pullbackSnapshot: null,
+    pullbackQuery: "",
+    pullbackTierFilter: "ALL",
+    pullbackReboundOnly: false,
+    selectedPullbackTicker: null,
     search: "",
     market: "ALL",
     grade: "ALL",
@@ -52,6 +57,14 @@
     sectorDiversityBar: document.getElementById("sector-diversity-bar"),
     candidatesTbody: document.getElementById("candidates-tbody"),
     inspectorPanel: document.getElementById("inspector-panel"),
+    pullbackTabCount: document.getElementById("pullback-tab-count"),
+    pullbackStatusBar: document.getElementById("pullback-status-bar"),
+    pullbackSearchInput: document.getElementById("pullback-search-input"),
+    pullbackTierFilter: document.getElementById("pullback-tier-filter"),
+    pullbackReboundOnlyToggle: document.getElementById("pullback-rebound-only-toggle"),
+    pullbackResultCounter: document.getElementById("pullback-result-counter"),
+    pullbackTbody: document.getElementById("pullback-tbody"),
+    pullbackInspector: document.getElementById("pullback-inspector"),
     lookupTabCount: document.getElementById("lookup-tab-count"),
     lookupStatusBar: document.getElementById("lookup-status-bar"),
     lookupQueryInput: document.getElementById("lookup-query-input"),
@@ -426,6 +439,29 @@
         if (res.ok) {
           const data = await res.json();
           if (data && data.overall_status && Array.isArray(data.files)) {
+            return { data, loadedFrom: url };
+          }
+        }
+      } catch (_) {
+        // Fallback to next URL
+      }
+    }
+    return null;
+  }
+
+  async function loadPullbackSnapshot() {
+    const urls = [
+      "./data/pullback_snapshot.json",
+      "../data/pullback_snapshot.json",
+      "./data/pullback_snapshot.sample.json",
+      "../data/pullback_snapshot.sample.json",
+    ];
+    for (const url of urls) {
+      try {
+        const res = await fetch(url, { cache: "no-store" });
+        if (res.ok) {
+          const data = await res.json();
+          if (data && data.meta && Array.isArray(data.candidates)) {
             return { data, loadedFrom: url };
           }
         }
@@ -1838,6 +1874,226 @@
     `;
   }
 
+  function pullbackTierInfo(tier) {
+    const map = {
+      A_DOUBLE_PASS: { label: "🔥 A 더블패스", cls: "tier-A_DOUBLE_PASS" },
+      B_TREND_READY: { label: "🟢 B 추세준비", cls: "tier-B_TREND_READY" },
+      C_WATCH: { label: "👀 C 관찰", cls: "tier-C_WATCH" },
+    };
+    return map[tier] || { label: tier || "-", cls: "tier-C_WATCH" };
+  }
+
+  function renderPullbackInspector(c) {
+    if (!els.pullbackInspector) return;
+    if (!c) {
+      els.pullbackInspector.innerHTML = `<div class="empty-state">왼쪽 목록에서 52주 신고가 눌림목 종목을 선택해 주세요.</div>`;
+      return;
+    }
+    const chgClass = c.change_1d_pct > 0 ? "is-up" : c.change_1d_pct < 0 ? "is-down" : "";
+    const tier = pullbackTierInfo(c.pullback_tier);
+    const sc = c.scores || { trend_pullback: 0, flow_dryup: 0, catalyst_rebound: 0 };
+    const f20 = c.flow_20d || { foreign_eok: 0, inst_eok: 0, smart_money_mcap_pct: 0, twin_buy_days: 0 };
+    const fund = c.fundamentals || {};
+    const dryupText = c.vol_dryup_10_60_ratio != null ? `${Number(c.vol_dryup_10_60_ratio).toFixed(2)}x` : "—";
+    const rsVal = c.relative_strength_20d_pct != null ? Number(c.relative_strength_20d_pct) : null;
+    const rsText = rsVal !== null && Number.isFinite(rsVal) ? `${rsVal >= 0 ? "+" : ""}${rsVal.toFixed(1)}%p` : "—";
+    const reasonsHtml = (c.evidence_reasons || []).map((r) => `<li>${escapeHtml(r)}</li>`).join("");
+    const riskHtml = (c.risk_notes || []).length
+      ? `<div class="risk-box"><strong>체크할 리스크</strong>${c.risk_notes.map((r) => `<div>• ${escapeHtml(r)}</div>`).join("")}</div>`
+      : "";
+
+    els.pullbackInspector.innerHTML = `
+      <div class="inspector-head">
+        <div>
+          <div class="inspector-title-row">
+            <h2 class="inspector-name">${escapeHtml(c.name)}</h2>
+            <span class="tier-chip ${tier.cls}">${escapeHtml(tier.label)}</span>
+            <span class="grade-badge grade-${escapeHtml(c.grade)}">${escapeHtml(c.grade)}</span>
+            ${renderReboundBadge(c)}
+          </div>
+          <div class="inspector-meta">
+            <span class="mono">${escapeHtml(c.ticker)}</span>
+            <span>${escapeHtml(c.market)} · ${escapeHtml(c.sector)}</span>
+            <span>시총 ${formatInt(c.market_cap_eok)}억</span>
+          </div>
+        </div>
+        <a class="naver-link" href="${escapeHtml(c.naver_url)}" target="_blank" rel="noopener noreferrer">
+          네이버 증권 ↗
+        </a>
+      </div>
+
+      <div class="section-block no-border" style="margin-top: 14px;">
+        <div class="section-kicker">
+          <span>현재가 · 눌림목 핵심 지표</span>
+          <span class="mono ${chgClass}" style="font-size:13.5px; font-weight:700;">${formatInt(c.current_price)}원 (${formatSignedPct(c.change_1d_pct, 2)})</span>
+        </div>
+        <div class="kv-grid">
+          <div class="kv-cell"><span class="kv-label">52주 고점 대비</span><span class="kv-val is-down">${formatSignedPct(c.dist_from_52w_high_pct, 1)}</span></div>
+          <div class="kv-cell"><span class="kv-label">20일선 / 60일선</span><span class="kv-val">${formatInt(Math.round(c.ma20 || 0))} / ${formatInt(Math.round(c.ma60 || 0))}</span></div>
+          <div class="kv-cell"><span class="kv-label">거래량 응축 (10D/60D)</span><span class="kv-val">${dryupText}</span></div>
+          <div class="kv-cell"><span class="kv-label">20D 지수 상대강도</span><span class="kv-val">${rsText}</span></div>
+          <div class="kv-cell"><span class="kv-label">20D 외인 / 기관</span><span class="kv-val">${formatEok(f20.foreign_eok)} / ${formatEok(f20.inst_eok)}</span></div>
+          <div class="kv-cell"><span class="kv-label">5D 합산 / 시총비</span><span class="kv-val">${formatEok(c.smart_money_5d_eok || 0)} (${formatSignedPct(f20.smart_money_mcap_pct, 2)})</span></div>
+        </div>
+      </div>
+
+      <div class="section-block">
+        <div class="section-kicker">
+          <span>Track B 3영역 눌림목 배점</span>
+          <span class="mono" style="font-weight:700;">총 ${Number(c.total_score).toFixed(1)} / 100</span>
+        </div>
+        <div class="score-bars">
+          <div class="score-row">
+            <span>추세 · 눌림 위치 (35)</span>
+            <div class="score-track"><div class="score-fill" style="width:${Math.min(100, (sc.trend_pullback / 35) * 100).toFixed(0)}%"></div></div>
+            <span class="mono align-right">${Number(sc.trend_pullback).toFixed(1)}</span>
+          </div>
+          <div class="score-row">
+            <span>수급 · 거래량 응축 (35)</span>
+            <div class="score-track"><div class="score-fill" style="width:${Math.min(100, (sc.flow_dryup / 35) * 100).toFixed(0)}%"></div></div>
+            <span class="mono align-right">${Number(sc.flow_dryup).toFixed(1)}</span>
+          </div>
+          <div class="score-row">
+            <span>실적 · 반등 확인 (30)</span>
+            <div class="score-track"><div class="score-fill" style="width:${Math.min(100, (sc.catalyst_rebound / 30) * 100).toFixed(0)}%"></div></div>
+            <span class="mono align-right">${Number(sc.catalyst_rebound).toFixed(1)}</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="section-block">
+        <div class="section-kicker">
+          <span>종가 · 누적 외인+기관 수급</span>
+          <span class="mono">거래량 ${Number(c.volume_ratio_20d || 0).toFixed(2)}x</span>
+        </div>
+        <div class="chart-box">
+          ${buildDualChartSvg(c.price_series)}
+        </div>
+      </div>
+
+      <div class="section-block">
+        <div class="section-kicker"><span>재무 건전성</span></div>
+        <div class="kv-grid">
+          <div class="kv-cell"><span class="kv-label">PER / PBR</span><span class="kv-val">${fund.per ?? "—"} / ${fund.pbr ?? "—"}</span></div>
+          <div class="kv-cell"><span class="kv-label">ROE / 영업이익률</span><span class="kv-val">${fund.roe_pct ?? "—"}% / ${fund.op_margin_pct ?? "—"}%</span></div>
+          <div class="kv-cell"><span class="kv-label">부채비율</span><span class="kv-val">${fund.debt_ratio_pct ?? "—"}%</span></div>
+        </div>
+        <div style="margin-top:6px; font-size:12.5px; color: var(--pass); font-weight:600;">• ${escapeHtml(formatEarningsStatusLabel(c))}</div>
+      </div>
+
+      ${renderQuarterlyTrendSection(c.quarterly_trend)}
+
+      ${renderDisclosuresSection(c.recent_disclosures, c.ticker, c.name)}
+
+      <div class="section-block">
+        <div class="section-kicker"><span>눌림목 포착 근거</span></div>
+        <ul class="evidence-list">${reasonsHtml}</ul>
+        ${riskHtml}
+        ${renderInvestDisciplineBox()}
+      </div>
+    `;
+  }
+
+  function renderPullbackPanel() {
+    if (!els.pullbackTbody) return;
+    const snap = state.pullbackSnapshot;
+    const all = snap?.candidates || [];
+    if (els.pullbackTabCount) {
+      if (all.length > 0) {
+        els.pullbackTabCount.textContent = String(all.length);
+        els.pullbackTabCount.hidden = false;
+      } else {
+        els.pullbackTabCount.hidden = true;
+      }
+    }
+
+    if (els.pullbackStatusBar) {
+      if (!snap) {
+        els.pullbackStatusBar.innerHTML = `<span><strong>Track B 52주 신고가 눌림목</strong> 스냅샷을 대기 중입니다.</span>`;
+      } else {
+        const isLive = snap.meta?.data_mode === "live";
+        const modeLabel = isLive ? "LIVE Track B" : "SAMPLE 미리보기";
+        const regimeTxt = snap.meta?.market_regime ? ` · 국면 ${snap.meta.market_regime}` : "";
+        els.pullbackStatusBar.innerHTML = `<span><strong>${modeLabel}</strong> (${escapeHtml(snap.meta?.market_date || "-")}${escapeHtml(regimeTxt)}) — 52주 신고가 돌파 후 건전한 <strong>-20% ~ -5%</strong> 눌림 + 60일선 지지 + 외인·기관 수급 종목입니다.</span><span class="mono">조건 통과 ${formatInt(snap.meta?.pullback_qualified_count || all.length)} → Top ${all.length}</span>`;
+      }
+    }
+
+    const filtered = all.filter((c) => {
+      if (state.pullbackTierFilter !== "ALL" && c.pullback_tier !== state.pullbackTierFilter) return false;
+      if (state.pullbackReboundOnly && c.rebound_confirmed !== true) return false;
+      if (state.pullbackQuery.trim()) {
+        if (!matchesQuery([c.name, c.ticker, c.sector], state.pullbackQuery)) return false;
+      }
+      return true;
+    });
+
+    if (els.pullbackResultCounter) {
+      els.pullbackResultCounter.textContent = `${filtered.length}개 종목`;
+    }
+
+    if (!filtered.length) {
+      els.pullbackTbody.innerHTML = `<tr><td colspan="8" class="empty-state">조건에 해당하는 52주 신고가 눌림목 후보가 없습니다.</td></tr>`;
+      renderPullbackInspector(null);
+      return;
+    }
+
+    if (!filtered.some((c) => c.ticker === state.selectedPullbackTicker)) {
+      state.selectedPullbackTicker = filtered[0].ticker;
+    }
+
+    els.pullbackTbody.innerHTML = filtered
+      .map((c) => {
+        const isSelected = c.ticker === state.selectedPullbackTicker;
+        const tier = pullbackTierInfo(c.pullback_tier);
+        const chgClass = c.change_1d_pct > 0 ? "is-up" : c.change_1d_pct < 0 ? "is-down" : "";
+        const rsVal = c.relative_strength_20d_pct != null ? Number(c.relative_strength_20d_pct) : null;
+        const rsHtml =
+          rsVal !== null && Number.isFinite(rsVal)
+            ? `<div class="rs-inline ${rsVal >= 0 ? "is-pos" : "is-neg"}">RS ${rsVal >= 0 ? "+" : ""}${rsVal.toFixed(1)}%p</div>`
+            : "";
+        const ma20Gap = c.ma20 > 0 ? ((c.current_price / c.ma20) - 1) * 100 : 0;
+        const dryTxt = c.vol_dryup_10_60_ratio != null ? `응축 ${Number(c.vol_dryup_10_60_ratio).toFixed(2)}x` : `쌍끌이 ${c.flow_20d?.twin_buy_days || 0}일`;
+        return `
+          <tr class="${isSelected ? "is-selected" : ""}" data-pullback-ticker="${escapeHtml(c.ticker)}">
+            <td class="rank-cell">${c.rank}</td>
+            <td><span class="tier-chip ${tier.cls}">${escapeHtml(tier.label)}</span></td>
+            <td>
+              <div class="stock-title"><span>${escapeHtml(c.name)}</span>${renderReboundBadge(c)}</div>
+              <div class="stock-sub">
+                <span class="market-badge">${escapeHtml(c.market)}</span>
+                <span class="mono">${escapeHtml(c.ticker)}</span>
+                <span>· ${escapeHtml(c.sector)}</span>
+              </div>
+            </td>
+            <td class="mini-spark-cell">${buildMiniSparklineSvg(c.price_series, c.ma20)}</td>
+            <td class="align-right">
+              <div class="price-main">${formatInt(c.current_price)}원</div>
+              <div class="price-chg ${chgClass}">${formatSignedPct(c.change_1d_pct, 2)}</div>
+              ${rsHtml}
+            </td>
+            <td class="align-right mono" style="font-size:12px;">
+              <div class="is-down">고 ${Number(c.dist_from_52w_high_pct).toFixed(1)}%</div>
+              <div style="color:${ma20Gap >= 0 ? "var(--pass)" : "var(--muted)"};">20선 ${formatSignedPct(ma20Gap, 1)}</div>
+            </td>
+            <td class="align-right">
+              <div class="flow-main">${formatSignedPct(c.flow_20d?.smart_money_mcap_pct || 0, 2)}</div>
+              <div class="flow-sub">${escapeHtml(dryTxt)}</div>
+            </td>
+            <td class="align-right">
+              <span class="score-pill">
+                <span class="score-val">${Number(c.total_score).toFixed(1)}</span>
+                <span class="grade-badge grade-${escapeHtml(c.grade)}">${escapeHtml(c.grade)}</span>
+              </span>
+            </td>
+          </tr>
+        `;
+      })
+      .join("");
+
+    const selected = filtered.find((c) => c.ticker === state.selectedPullbackTicker) || filtered[0];
+    renderPullbackInspector(selected);
+  }
+
   function bindEvents() {
     document.querySelectorAll(".tab-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -1853,10 +2109,11 @@
         });
         const captions = {
           radar: "종목을 클릭하면 오른쪽에서 바닥 수급 차트와 선정 근거를 확인할 수 있습니다.",
+          pullback: "Track B — 52주 신고가 돌파 후 -20% ~ -5% 건전한 눌림목 + 60일선 지지 + 외인·기관 수급 주도주를 선별합니다.",
           lookup: "오늘 Top 20에 없는 궁금한 종목도 이름·코드로 검색해 4단계 점수·지뢰 여부·미선정 사유를 즉시 진단할 수 있습니다.",
-          exit: "보유 종목의 🟢 유지 / 🟡 분할 익절 / 🔴 20일선·수급·오버행 경보를 매일 장 마감 후 자동 점검합니다.",
+          exit: "보유 종목의 🟢 유지 / 🟡 분할 익절 / 🔴 20일선·ATR·좀비·수급·오버행 경보를 매일 장 마감 후 자동 점검합니다.",
           retro: "52주 신고가 성공군과 저가 정체 대조군의 바닥 구간 차이를 비교한 변별력 지표입니다.",
-          ml: "매일 추천 원장(picks_ledger.jsonl)을 누적·자동 채점해 L2 로지스틱 회귀 모델을 워크포워드 가드레일로 검증합니다.",
+          ml: "매일 추천 원장(picks_ledger.jsonl)을 누적·자동 채점해 16피처 L2 로지스틱·스텀프 앙상블 모델을 워크포워드 가드레일로 검증합니다.",
           strategy: "docs/SPEC.md에 정의된 4단계 필터 및 100점 배점 기준입니다.",
         };
         els.tabCaption.textContent = captions[target] || "";
@@ -1869,6 +2126,36 @@
       state.selectedTicker = row.dataset.ticker;
       renderCandidatesTable();
     });
+
+    if (els.pullbackTbody) {
+      els.pullbackTbody.addEventListener("click", (e) => {
+        const row = e.target.closest("tr[data-pullback-ticker]");
+        if (!row) return;
+        state.selectedPullbackTicker = row.dataset.pullbackTicker;
+        renderPullbackPanel();
+      });
+    }
+
+    if (els.pullbackSearchInput) {
+      els.pullbackSearchInput.addEventListener("input", (e) => {
+        state.pullbackQuery = e.target.value;
+        renderPullbackPanel();
+      });
+    }
+
+    if (els.pullbackTierFilter) {
+      els.pullbackTierFilter.addEventListener("change", (e) => {
+        state.pullbackTierFilter = e.target.value;
+        renderPullbackPanel();
+      });
+    }
+
+    if (els.pullbackReboundOnlyToggle) {
+      els.pullbackReboundOnlyToggle.addEventListener("change", (e) => {
+        state.pullbackReboundOnly = e.target.checked;
+        renderPullbackPanel();
+      });
+    }
 
     els.exitTbody.addEventListener("click", (e) => {
       const removeBtn = e.target.closest("button[data-remove-custom]");
@@ -2450,18 +2737,20 @@
     }
     bindEvents();
     try {
-      const [{ data }, exitLoaded, mlLoaded, lookupLoaded, healthLoaded] = await Promise.all([
+      const [{ data }, exitLoaded, mlLoaded, lookupLoaded, healthLoaded, pullbackLoaded] = await Promise.all([
         loadSnapshot(),
         loadExitSnapshot(),
         loadMLSnapshot(),
         loadLookupSnapshot(),
         loadPipelineHealth(),
+        loadPullbackSnapshot(),
       ]);
       state.snapshot = data;
       state.exitSnapshot = exitLoaded?.data || null;
       state.mlSnapshot = mlLoaded?.data || null;
       state.lookupSnapshot = lookupLoaded?.data || null;
       state.healthReport = healthLoaded?.data || null;
+      state.pullbackSnapshot = pullbackLoaded?.data || null;
       if (els.exitBuyDateInput && data?.meta?.market_date) {
         els.exitBuyDateInput.value = data.meta.market_date;
       }
@@ -2469,6 +2758,7 @@
       renderHealthPill(state.healthReport);
       renderFunnel(data);
       renderCandidatesTable();
+      renderPullbackPanel();
       renderLookupPanel();
       renderRetrospective(data);
       renderExitMonitor(state.exitSnapshot);

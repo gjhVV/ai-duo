@@ -19,7 +19,7 @@
     href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@500;600;700&family=Noto+Sans+KR:wght@400;500;600;700;800&display=swap"
     rel="stylesheet"
   />
-  <link rel="stylesheet" href="./styles.css?v=20261224h" />
+  <link rel="stylesheet" href="./styles.css?v=20261224i" />
 </head>
 <body>
   <div id="mode-banner" class="mode-banner" role="status">
@@ -71,6 +71,15 @@
           data-tab="radar"
         >
           발굴 후보 레이더
+        </button>
+        <button
+          id="tab-btn-pullback"
+          class="tab-btn"
+          role="tab"
+          aria-selected="false"
+          data-tab="pullback"
+        >
+          🚀 신고가 눌림목 <span id="pullback-tab-count" class="tab-count-pill" hidden></span>
         </button>
         <button
           id="tab-btn-lookup"
@@ -263,6 +272,60 @@
         </div>
       </section>
 
+      <!-- TAB 1B: Track B 52W-High Pullback -->
+      <section id="panel-pullback" class="tab-panel" aria-labelledby="tab-btn-pullback">
+        <div id="pullback-status-bar" class="exit-notice"></div>
+
+        <div class="toolbar">
+          <div class="toolbar-left">
+            <input
+              id="pullback-search-input"
+              class="input-control input-search"
+              type="search"
+              placeholder="종목명 · 코드 · 업종 검색..."
+              aria-label="신고가 눌림목 종목 검색"
+            />
+            <select id="pullback-tier-filter" class="select-control" aria-label="눌림목 티어 필터">
+              <option value="ALL">전체 티어</option>
+              <option value="A_DOUBLE_PASS">🔥 A 더블패스 (수급+반등)</option>
+              <option value="B_TREND_READY">🟢 B 추세준비 (이평 지지)</option>
+              <option value="C_WATCH">👀 C 관찰 후보</option>
+            </select>
+            <label class="toggle-chip">
+              <input id="pullback-rebound-only-toggle" type="checkbox" />
+              <span>🔥 반등확인만</span>
+            </label>
+          </div>
+          <div class="toolbar-right">
+            <span id="pullback-result-counter" class="result-counter">0개 종목</span>
+          </div>
+        </div>
+
+        <div class="radar-layout">
+          <div class="sheet">
+            <div class="table-wrap">
+              <table class="radar-table" aria-label="Track B 52주 신고가 눌림목 후보 목록">
+                <thead>
+                  <tr>
+                    <th style="width: 44px;">#</th>
+                    <th>티어</th>
+                    <th>종목 / 업종</th>
+                    <th class="mini-chart-col">20D 차트</th>
+                    <th class="align-right">현재가 / 20D RS</th>
+                    <th class="align-right">고점 이격 / 20선</th>
+                    <th class="align-right">20D 수급 / 응축</th>
+                    <th class="align-right">종합 점수</th>
+                  </tr>
+                </thead>
+                <tbody id="pullback-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <aside id="pullback-inspector" class="sheet inspector" aria-label="선택 종목 신고가 눌림목 상세 카드"></aside>
+        </div>
+      </section>
+
       <!-- TAB 2: Exit Monitor -->
       <section id="panel-exit" class="tab-panel" aria-labelledby="tab-btn-exit">
         <div id="exit-mode-bar" class="exit-notice"></div>
@@ -271,7 +334,7 @@
           <div class="exit-analyzer-head">
             <div>
               <strong>보유 종목 검색 · 즉시 매도 시그널 분석</strong>
-              <span class="exit-analyzer-sub">종목명 또는 6자리 코드 · 평균 매수가 · 매수일을 입력하면 즉시 분석하고 <code>watchlist.json</code>으로도 복사할 수 있습니다.</span>
+              <span class="exit-analyzer-sub">종목명·코드·평균 매수가·매수일을 입력하면 즉시 분석하며, 한국투자증권(KIS VTS/REAL) 시크릿 등록 시 <code>kis-sync</code>로 보유 잔고가 자동 동기화됩니다.</span>
             </div>
             <div class="exit-analyzer-actions">
               <button type="button" id="exit-copy-watchlist-btn" class="btn-secondary">watchlist.json 복사</button>
@@ -467,6 +530,6 @@
     </footer>
   </div>
 
-  <script src="./app.js?v=20261224h"></script>
+  <script src="./app.js?v=20261224i"></script>
 </body>
 </html>
