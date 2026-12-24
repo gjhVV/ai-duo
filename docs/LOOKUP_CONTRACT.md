@@ -4,11 +4,13 @@
 
 ---
 
-## 1. 생성 방식 (추가 API 호출 0건 · 진짜 전 종목 100% 커버)
+## 1. 생성 방식 (일반 보통주 100% 정밀 수집 + 상장 전 종목 100% 커버)
 - `python -m k_bottom_radar run --live --output data/radar_snapshot.json --lookup-output data/stock_lookup.json`
-- `build_live_bundle`에서 수집·평가된 보통주(시총 하한 및 거래대금 통과 종목)뿐만 아니라, **네이버 마스터·1단계 조기 탈락 종목(시총 300억 미만, 20일 거래대금 5억 미만, 우선주·ETF·스팩 등)**까지 추가 API 호출 0건으로 경량 `STAGE1_FAILED` 항목으로 포함해 **KOSPI·KOSDAQ 상장 전 종목(~4,000개+)**을 `data/stock_lookup.json`에 저장합니다.
+- `build_live_bundle`에서 **KOSPI·KOSDAQ 일반 보통주 100%(시총 300억 미만 소형주 포함)**에 대해 일봉·수급·재무·공시를 수집해 `stock_lookup.json`에 차트·외인/기관 수급·재무·참고 점수를 제공합니다(단, Top 20 매수 후보의 1단계 시총 300억↑·거래대금 5억↑·재무·오버행 하드 게이트는 그대로 유지).
+- 1단계 지뢰에서 탈락한 보통주(`selection_status == "STAGE1_FAILED"`)라도 전체 피처가 수집된 경우, 대시보드 진단을 위해 **2·3·4단계 참고 점수(`scores`, `total_score`, `grade`)와 근거(`evidence_reasons`)**를 함께 기록합니다.
+- ETF·ETN·스팩·리츠·우선주 및 거래대금 5억 미만 조기 탈락 종목은 추가 API 호출 0건의 경량 `STAGE1_FAILED` 항목으로 포함해 **KOSPI·KOSDAQ 상장 전 종목(~4,340개+)**을 모두 커버합니다.
 - 50종목 초과 인덱스 저장 시에는 컴팩트 JSON(`separators=(",", ":")`)으로 직렬화해 모바일 로딩 속도를 최적화합니다.
-- 장중 실시간 재조회나 저유동성·초소형주의 4단계 정밀 재무/수급/DART 분석이 필요할 때는 `python -m k_bottom_radar inspect --query "<종목명 또는 6자리 코드>"` CLI로 1종목만 즉시 네이버·OpenDART에서 직접 조회해 동일한 진단 객체를 출력합니다.
+- 장중 실시간 재조회나 저유동성·우선주의 4단계 정밀 분석이 필요할 때는 `python -m k_bottom_radar inspect --query "<종목명 또는 6자리 코드>"` CLI로 1종목만 즉시 네이버·OpenDART에서 직접 조회해 동일한 진단 객체를 출력합니다.
 
 ---
 
