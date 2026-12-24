@@ -1008,6 +1008,8 @@ def test_build_stock_features_calculates_five_day_smart_flow() -> None:
 
     assert stock is not None
     assert stock["smart_money_5d_eok"] == 7.5
+    assert stock["avg_range_20d_pct"] == 2.0
+    assert stock["vol_dryup_10_60_ratio"] == 1.0
 
 
 def test_historical_cutoff_uses_cutoff_daily_change_not_current_naver_quote() -> None:

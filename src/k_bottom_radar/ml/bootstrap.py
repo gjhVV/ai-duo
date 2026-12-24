@@ -85,6 +85,14 @@ def _feature_vector(stock: Mapping[str, Any]) -> MLFeatureVector:
             float(stock["market_regime_score"])
             if stock.get("market_regime_score") is not None else None
         ),
+        avg_range_20d_pct=(
+            float(stock["avg_range_20d_pct"])
+            if stock.get("avg_range_20d_pct") is not None else None
+        ),
+        vol_dryup_10_60_ratio=(
+            float(stock["vol_dryup_10_60_ratio"])
+            if stock.get("vol_dryup_10_60_ratio") is not None else None
+        ),
     )
 
 

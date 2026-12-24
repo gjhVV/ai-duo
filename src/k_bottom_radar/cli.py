@@ -20,6 +20,8 @@ from .collectors.naver import NaverCollector
 from .config import RadarConfig
 from .exit_models import ExitSnapshot, Watchlist, WatchlistPosition
 from .exit_monitor import build_exit_snapshot, resolve_ticker_query
+from .health import check_pipeline_health, write_health_report
+from .health_models import HealthReport
 from .ml.ledger import (
     append_snapshot_to_ledger,
     evaluate_ledger_outcomes,
@@ -444,6 +446,21 @@ def validate_ml_command(input_path: Path) -> MLSnapshot:
     return MLSnapshot.model_validate_json(input_path.read_text(encoding="utf-8"))
 
 
+def health_command(
+    data_dir: Path = Path("data"),
+    output_path: Path = Path("data/pipeline_health.json"),
+    *,
+    max_age_hours: float = 72.0,
+) -> HealthReport:
+    report = check_pipeline_health(data_dir, max_age_hours=max_age_hours)
+    write_health_report(report, output_path)
+    return report
+
+
+def validate_health_command(input_path: Path = Path("data/pipeline_health.json")) -> HealthReport:
+    return HealthReport.model_validate_json(input_path.read_text(encoding="utf-8"))
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="k_bottom_radar")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -570,6 +587,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     validate_ml_parser = subparsers.add_parser("validate-ml", help="validate an ML snapshot")
     validate_ml_parser.add_argument("--input", type=Path, default=Path("data/ml_snapshot.json"))
+    health_parser = subparsers.add_parser("health", help="check the five pipeline artifacts")
+    health_parser.add_argument("--data-dir", type=Path, default=Path("data"))
+    health_parser.add_argument("--output", type=Path, default=Path("data/pipeline_health.json"))
+    health_parser.add_argument("--max-age-hours", type=float, default=72.0)
+    health_parser.add_argument("--strict", action="store_true")
+    validate_health_parser = subparsers.add_parser(
+        "validate-health", help="validate a saved pipeline health report"
+    )
+    validate_health_parser.add_argument("path", type=Path, nargs="?", default=Path("data/pipeline_health.json"))
     bootstrap_parser = subparsers.add_parser(
         "ml-bootstrap", help="replay historical screener cutoffs into the bootstrap ledger"
     )
@@ -737,6 +763,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                 reset=args.reset,
             )
             print(f"ML bootstrap ledger updated: {args.output} (upserted={count})")
+        elif args.command == "health":
+            report = health_command(
+                args.data_dir, args.output, max_age_hours=args.max_age_hours
+            )
+            print(f"pipeline health written: {args.output} | {report.overall_status} | {report.summary}")
+            if args.strict and report.overall_status == "ERROR":
+                return 1
+        elif args.command == "validate-health":
+            report = validate_health_command(args.path)
+            print(
+                f"pipeline health valid: {args.path} "
+                f"(status={report.overall_status}, files={len(report.files)})"
+            )
         else:
             snapshot = validate_ml_command(args.input)
             print(

@@ -69,6 +69,8 @@ def _candidate_features(
         op_margin_pct=fundamentals.op_margin_pct,
         relative_strength_20d_pct=candidate.relative_strength_20d_pct,
         market_regime_score=market_regime_score,
+        avg_range_20d_pct=candidate.avg_range_20d_pct,
+        vol_dryup_10_60_ratio=candidate.vol_dryup_10_60_ratio,
     )
 
 

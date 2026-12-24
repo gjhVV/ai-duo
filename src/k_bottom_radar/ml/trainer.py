@@ -14,6 +14,7 @@ from ..ml_models import (
     FEATURE_LABELS,
     FEATURE_NAMES,
     CandidatePrediction,
+    DecisionStump,
     FeatureImportance,
     LedgerEntry,
     MLFeatureVector,
@@ -54,6 +55,26 @@ class LogisticFit:
         transformed = self.transform(values)
         logits = np.clip(transformed @ self.weights + self.intercept, -35.0, 35.0)
         return 1.0 / (1.0 + np.exp(-logits))
+
+
+@dataclass(frozen=True)
+class StumpEnsembleFit:
+    """Residual correction model using deterministic one-level trees."""
+
+    stumps: tuple[DecisionStump, ...]
+
+    def predict_proba(self, fit: LogisticFit, values: Sequence[Sequence[float | None]]) -> np.ndarray:
+        base = fit.predict_proba(values)
+        if not self.stumps:
+            return base
+        transformed = fit.transform(values)
+        correction = np.zeros(len(base), dtype=float)
+        for stump in self.stumps:
+            column = transformed[:, stump.feature_index]
+            correction += stump.weight * np.where(
+                column <= stump.threshold, stump.left_value, stump.right_value
+            )
+        return np.clip(base + correction, 1e-6, 1.0 - 1e-6)
 
 
 def _to_matrix(values: Sequence[Sequence[float | None]]) -> np.ndarray:
@@ -141,9 +162,11 @@ def split_walk_forward(
     )
 
 
-def _feature_row(features: MLFeatureVector) -> list[float | None]:
+def _feature_row(
+    features: MLFeatureVector, feature_names: Sequence[str] = FEATURE_NAMES
+) -> list[float | None]:
     payload = features.model_dump()
-    return [payload[name] for name in FEATURE_NAMES]
+    return [payload.get(name) for name in feature_names]
 
 
 def _label(entry: LedgerEntry) -> int:
@@ -157,6 +180,143 @@ def _binary_log_loss(labels: Sequence[int], probabilities: np.ndarray) -> float:
     target = np.asarray(labels, dtype=float)
     clipped = np.clip(np.asarray(probabilities, dtype=float), 1e-12, 1.0 - 1e-12)
     return float(-np.mean(target * np.log(clipped) + (1.0 - target) * np.log(1.0 - clipped)))
+
+
+def compute_roc_auc(labels: Sequence[int | bool], scores: Sequence[float]) -> float | None:
+    """Compute ROC-AUC with average ranks for score ties (Mann-Whitney U)."""
+    raw_target = np.asarray(labels)
+    values = np.asarray(scores, dtype=float)
+    if raw_target.ndim != 1 or values.ndim != 1 or raw_target.shape != values.shape:
+        raise ValueError("labels and scores must be one-dimensional arrays of equal length")
+    if not np.isin(raw_target, (0, 1, False, True)).all() or not np.isfinite(values).all():
+        raise ValueError("ROC-AUC requires binary labels and finite scores")
+    target = raw_target.astype(int)
+    positives = int(np.count_nonzero(target == 1))
+    negatives = int(np.count_nonzero(target == 0))
+    if positives == 0 or negatives == 0:
+        return None
+    order = np.argsort(values, kind="mergesort")
+    sorted_scores = values[order]
+    average_ranks = np.empty(len(values), dtype=float)
+    start = 0
+    while start < len(values):
+        end = start + 1
+        while end < len(values) and sorted_scores[end] == sorted_scores[start]:
+            end += 1
+        rank = ((start + 1) + end) / 2.0
+        average_ranks[order[start:end]] = rank
+        start = end
+    positive_rank_sum = float(average_ranks[target == 1].sum())
+    auc = (positive_rank_sum - positives * (positives + 1) / 2) / (positives * negatives)
+    return round(float(auc), 12)
+
+
+def fit_residual_stumps(
+    fit: LogisticFit,
+    values: Sequence[Sequence[float | None]],
+    labels: Sequence[int | bool],
+    *,
+    max_stumps: int = 12,
+    learning_rate: float = 0.25,
+) -> StumpEnsembleFit:
+    """Fit shallow, deterministic residual stumps on the supplied training rows."""
+    if max_stumps < 0 or not 0 < learning_rate <= 1:
+        raise ValueError("max_stumps must be non-negative and learning_rate in (0, 1]")
+    matrix = fit.transform(values)
+    target = np.asarray(labels, dtype=float)
+    if target.shape != (matrix.shape[0],) or not np.isin(target, (0.0, 1.0)).all():
+        raise ValueError("labels must be a binary vector matching features")
+    working = fit.predict_proba(values)
+    stumps: list[DecisionStump] = []
+    quantiles = (0.2, 0.4, 0.6, 0.8)
+    for _ in range(max_stumps):
+        residual = target - working
+        baseline_loss = float(np.dot(residual, residual))
+        best: tuple[float, int, float, float, float] | None = None
+        for feature_index in range(matrix.shape[1]):
+            column = matrix[:, feature_index]
+            thresholds = np.unique(np.quantile(column, quantiles))
+            for threshold in thresholds:
+                left = column <= threshold
+                if not left.any() or left.all():
+                    continue
+                left_value = float(residual[left].mean())
+                right_value = float(residual[~left].mean())
+                correction = np.where(left, left_value, right_value)
+                loss = float(np.dot(residual - learning_rate * correction,
+                                    residual - learning_rate * correction))
+                candidate = (loss, feature_index, float(threshold), left_value, right_value)
+                if best is None or candidate < best:
+                    best = candidate
+        if best is None or best[0] >= baseline_loss - 1e-12:
+            break
+        _, feature_index, threshold, left_value, right_value = best
+        stump = DecisionStump(
+            feature_index=feature_index,
+            threshold=threshold,
+            left_value=left_value,
+            right_value=right_value,
+            weight=learning_rate,
+        )
+        stumps.append(stump)
+        column = matrix[:, feature_index]
+        working += learning_rate * np.where(
+            column <= threshold, left_value, right_value
+        )
+        working = np.clip(working, 1e-6, 1.0 - 1e-6)
+    return StumpEnsembleFit(tuple(stumps))
+
+
+def _blend_probabilities(
+    fit: LogisticFit,
+    ensemble: StumpEnsembleFit,
+    values: Sequence[Sequence[float | None]],
+    blend_weight: float,
+) -> np.ndarray:
+    logistic = fit.predict_proba(values)
+    if blend_weight <= 0 or not ensemble.stumps:
+        return logistic
+    stump = ensemble.predict_proba(fit, values)
+    return np.clip((1.0 - blend_weight) * logistic + blend_weight * stump,
+                   1e-6, 1.0 - 1e-6)
+
+
+def select_ensemble_blend_weight(
+    train_rows: Sequence[LedgerEntry],
+    *,
+    l2_reg: float,
+    candidates: Sequence[float] = (0.0, 0.2, 0.35),
+) -> float:
+    """Select stump blend weight from a chronological split within train rows."""
+    inner_train, validation = split_walk_forward(train_rows, train_fraction=0.75)
+    if not inner_train or not validation:
+        return 0.0
+    train_values = [_feature_row(entry.features) for entry in inner_train]
+    train_labels = [_label(entry) for entry in inner_train]
+    validation_values = [_feature_row(entry.features) for entry in validation]
+    validation_labels = [_label(entry) for entry in validation]
+    fit = fit_logistic_regression(train_values, train_labels, l2_reg=l2_reg)
+    ensemble = fit_residual_stumps(fit, train_values, train_labels)
+    baseline = fit.predict_proba(validation_values)
+    baseline_metric = (
+        float(np.mean((baseline - np.asarray(validation_labels, dtype=float)) ** 2)),
+        _binary_log_loss(validation_labels, baseline),
+    )
+    best_metric = baseline_metric
+    best_weight = 0.0
+    for weight in candidates:
+        alpha = float(weight)
+        if alpha <= 0 or alpha > 1:
+            continue
+        probabilities = _blend_probabilities(fit, ensemble, validation_values, alpha)
+        metric = (
+            float(np.mean((probabilities - np.asarray(validation_labels, dtype=float)) ** 2)),
+            _binary_log_loss(validation_labels, probabilities),
+        )
+        if metric < best_metric:
+            best_metric = metric
+            best_weight = alpha
+    return best_weight
 
 
 def select_best_l2_reg(
@@ -208,9 +368,12 @@ def _make_artifact(
     avg_return: float,
     brier: float,
     decision_threshold: float,
+    oos_auc: float | None = None,
+    ensemble_blend_weight: float = 0.0,
+    stumps: Sequence[DecisionStump] = (),
 ) -> MLModelArtifact:
     return MLModelArtifact(
-        model_version="ml-logreg-v1",
+        model_version="ml-logreg-stump-v2",
         model_status=status,
         feature_names=list(FEATURE_NAMES),
         imputation_medians=fit.medians.tolist(),
@@ -226,6 +389,9 @@ def _make_artifact(
         oos_avg_return_60d_pct=avg_return,
         brier_score=brier,
         decision_threshold=decision_threshold,
+        oos_auc=oos_auc,
+        ensemble_blend_weight=ensemble_blend_weight,
+        stumps=list(stumps),
     )
 
 
@@ -238,6 +404,15 @@ def _fit_from_artifact(artifact: MLModelArtifact) -> LogisticFit:
         artifact.intercept,
         artifact.l2_reg,
     )
+
+
+def _artifact_probabilities(
+    artifact: MLModelArtifact, feature_vectors: Sequence[MLFeatureVector]
+) -> np.ndarray:
+    fit = _fit_from_artifact(artifact)
+    values = [_feature_row(features, artifact.feature_names) for features in feature_vectors]
+    ensemble = StumpEnsembleFit(tuple(artifact.stumps))
+    return _blend_probabilities(fit, ensemble, values, artifact.ensemble_blend_weight)
 
 
 def _metric_summary(
@@ -279,6 +454,8 @@ def _candidate_features(
         op_margin_pct=candidate.fundamentals.op_margin_pct,
         relative_strength_20d_pct=candidate.relative_strength_20d_pct,
         market_regime_score=market_regime_score,
+        avg_range_20d_pct=candidate.avg_range_20d_pct,
+        vol_dryup_10_60_ratio=candidate.vol_dryup_10_60_ratio,
     )
 
 
@@ -305,11 +482,12 @@ def _predictions(
         "NEUTRAL": 0.0,
         "BEAR": -1.0,
     }.get(snapshot.meta.market_regime)
-    rows = [
-        _feature_row(_candidate_features(candidate, market_regime_score=regime_score))
+    feature_vectors = [
+        _candidate_features(candidate, market_regime_score=regime_score)
         for candidate in candidates
     ]
-    probabilities = fit.predict_proba(rows)
+    rows = [_feature_row(features, artifact.feature_names) for features in feature_vectors]
+    probabilities = _artifact_probabilities(artifact, feature_vectors)
     output: list[CandidatePrediction] = []
     for candidate, row, probability in zip(candidates, rows, probabilities):
         transformed = fit.transform([row])[0]
@@ -321,7 +499,7 @@ def _predictions(
             if abs(contributions[index]) < 1e-9:
                 continue
             sign = "+" if contributions[index] > 0 else "−"
-            drivers.append(f"{FEATURE_LABELS[FEATURE_NAMES[index]]}({sign})")
+            drivers.append(f"{FEATURE_LABELS[artifact.feature_names[index]]}({sign})")
         percent = float(probability * 100)
         confidence = (
             "HIGH" if percent >= 70 or percent <= 30
@@ -346,7 +524,8 @@ def _load_active(path: Path) -> MLModelArtifact | None:
     artifact = MLModelArtifact.model_validate_json(path.read_text(encoding="utf-8"))
     if artifact.model_status != "ACTIVE":
         return None
-    if artifact.feature_names != list(FEATURE_NAMES):
+    compatible_feature_sets = (list(FEATURE_NAMES), list(FEATURE_NAMES[:14]))
+    if artifact.feature_names not in compatible_feature_sets:
         return None
     return artifact
 
@@ -398,7 +577,7 @@ def train_and_predict(
                 "generated_at": now, "market_date": current_snapshot.meta.market_date,
                 "data_mode": current_snapshot.meta.data_mode,
                 "model_status": "ACTIVE" if champion else "SHADOW",
-                "model_version": champion.model_version if champion else "ml-logreg-v1",
+                "model_version": champion.model_version if champion else "ml-logreg-stump-v2",
                 "last_trained_at": champion.trained_at if champion else None,
                 "promotion_verdict": "INSUFFICIENT_DATA",
                 "promotion_reason": reason,
@@ -412,18 +591,21 @@ def train_and_predict(
     selected_l2_reg = (
         float(l2_reg) if l2_reg is not None else select_best_l2_reg(train_rows)
     )
+    blend_weight = select_ensemble_blend_weight(train_rows, l2_reg=selected_l2_reg)
     fit = fit_logistic_regression(
         [_feature_row(entry.features) for entry in train_rows],
         [_label(entry) for entry in train_rows],
         [2.0 if (entry.market_date, entry.ticker) in actual_keys else 1.0 for entry in train_rows],
         l2_reg=selected_l2_reg,
     )
-    train_probabilities = fit.predict_proba(
-        [_feature_row(entry.features) for entry in train_rows]
-    )
+    train_values = [_feature_row(entry.features) for entry in train_rows]
+    train_labels = [_label(entry) for entry in train_rows]
+    ensemble = fit_residual_stumps(fit, train_values, train_labels)
+    train_probabilities = _blend_probabilities(fit, ensemble, train_values, blend_weight)
     decision_threshold = _decision_threshold(train_probabilities)
     oos_values = [_feature_row(entry.features) for entry in oos_rows]
-    challenger_probabilities = fit.predict_proba(oos_values)
+    challenger_probabilities = _blend_probabilities(fit, ensemble, oos_values, blend_weight)
+    oos_auc = compute_roc_auc([_label(entry) for entry in oos_rows], challenger_probabilities)
     ml_hit, rule_hit, ml_return, rule_return, brier = _metric_summary(
         oos_rows, challenger_probabilities, threshold=decision_threshold
     )
@@ -433,7 +615,9 @@ def train_and_predict(
     champion_metrics_ok = True
     champion_return = champion_brier = 0.0
     if champion:
-        champ_probabilities = _fit_from_artifact(champion).predict_proba(oos_values)
+        champ_probabilities = _artifact_probabilities(
+            champion, [entry.features for entry in oos_rows]
+        )
         _, _, champion_return, _, champion_brier = _metric_summary(
             oos_rows,
             champ_probabilities,
@@ -449,6 +633,8 @@ def train_and_predict(
         ml_oos_avg_return_60d_pct=round(ml_return, 2),
         rule_oos_avg_return_60d_pct=round(rule_return, 2),
         brier_score=round(min(1.0, max(0.0, brier)), 4),
+        oos_auc=oos_auc,
+        ensemble_blend_weight=blend_weight,
     )
     guardrail_failures: list[str] = []
     if not meets_rule:
@@ -486,6 +672,11 @@ def train_and_predict(
             [2.0 if (entry.market_date, entry.ticker) in actual_keys else 1.0 for entry in resolved],
             l2_reg=selected_l2_reg,
         )
+        final_ensemble = fit_residual_stumps(
+            final_fit,
+            [_feature_row(entry.features) for entry in resolved],
+            [_label(entry) for entry in resolved],
+        )
         final_artifact = _make_artifact(
             final_fit,
             status=status,
@@ -496,6 +687,9 @@ def train_and_predict(
             avg_return=ml_return,
             brier=brier,
             decision_threshold=decision_threshold,
+            oos_auc=oos_auc,
+            ensemble_blend_weight=blend_weight if final_ensemble.stumps else 0.0,
+            stumps=final_ensemble.stumps,
         )
         if promoted:
             temporary = active_path.with_name(f".{active_path.name}.tmp")
@@ -514,7 +708,7 @@ def train_and_predict(
             "market_date": current_snapshot.meta.market_date,
             "data_mode": current_snapshot.meta.data_mode,
             "model_status": status,
-            "model_version": final_artifact.model_version if final_artifact else "ml-logreg-v1",
+            "model_version": final_artifact.model_version if final_artifact else "ml-logreg-stump-v2",
             "last_trained_at": final_artifact.trained_at if final_artifact else now,
             "promotion_verdict": verdict,
             "promotion_reason": reason,

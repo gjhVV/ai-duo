@@ -80,9 +80,11 @@ def _evaluate(
     overhang_event_count: int = 0,
     trailing_stop_pct: float = -11.0,
     market_regime: str | None = None,
+    use_atr_trailing: bool = False,
 ):
     position = _position(buy_date=buy_date, avg_buy_price=avg_buy_price)
     position["trailing_stop_pct"] = trailing_stop_pct
+    position["use_atr_trailing"] = use_atr_trailing
     return evaluate_position(
         position,
         _daily(closes, volumes=volumes, opens=opens, highs=highs),
@@ -110,7 +112,12 @@ def test_sample_watchlist_and_exit_snapshot_match_contract() -> None:
         "EXIT_ALERT", "TAKE_PROFIT", "HOLD"
     ]
     assert snapshot.meta.market_regime is None
+    assert all(position.use_atr_trailing is False for position in watchlist.positions)
     assert all(position.signals.overheated_ma20 is False for position in snapshot.positions)
+    assert all(position.signals.zombie_stagnant is False for position in snapshot.positions)
+    assert all(position.net_return_pct is None for position in snapshot.positions)
+    assert all(position.atr_20d_pct is None for position in snapshot.positions)
+    assert all(position.dynamic_trailing_stop_pct is None for position in snapshot.positions)
 
 
 def test_snapshot_contract_rejects_broken_counts_order_and_state_signals() -> None:
@@ -225,6 +232,38 @@ def test_bear_regime_tightens_trailing_stop_by_two_percentage_points() -> None:
     assert neutral.signals.trailing_stop_hit is False
     assert bear.signals.trailing_stop_hit is True
     assert bear.suggested_stop_price > neutral.suggested_stop_price
+
+
+def test_atr_trailing_fields_and_activation_threshold() -> None:
+    closes = [100.0] * 39 + [105.0]
+    highs = [100.0] * 39 + [110.0]
+    fixed = _evaluate(closes, highs=highs, avg_buy_price=100, trailing_stop_pct=-11)
+    dynamic = _evaluate(
+        closes, highs=highs, avg_buy_price=100, trailing_stop_pct=-11,
+        use_atr_trailing=True,
+    )
+    bear = _evaluate(
+        closes, highs=highs, avg_buy_price=100, trailing_stop_pct=-11,
+        use_atr_trailing=True, market_regime="BEAR",
+    )
+
+    assert dynamic.atr_20d_pct == pytest.approx(0.4762, abs=0.0001)
+    assert dynamic.dynamic_trailing_stop_pct == -4.0
+    assert dynamic.signals.trailing_stop_hit is True  # 10% peak activates ATR at +8%.
+    assert fixed.signals.trailing_stop_hit is False
+    assert dynamic.net_return_pct == 4.65
+    assert bear.dynamic_trailing_stop_pct == -3.0
+    assert bear.signals.trailing_stop_hit is True
+
+
+def test_zombie_stagnant_is_an_exit_alert_after_twenty_sessions() -> None:
+    buy_date = _trading_days(AS_OF, 40)[-30]
+    result = _evaluate([100.0] * 39 + [102.0], buy_date=buy_date)
+
+    assert result.holding_trading_days >= 20
+    assert result.signals.zombie_stagnant is True
+    assert result.status == "EXIT_ALERT"
+    assert any("20일 횡보(좀비) 기준" in reason for reason in result.reasons)
 
 
 def test_overhang_alert_and_time_stop_are_independent_exit_signals() -> None:

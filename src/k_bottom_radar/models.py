@@ -165,6 +165,8 @@ class CandidateStock(ContractModel):
     volume_ratio_20d: float = Field(ge=0)
     total_score: float = Field(ge=0, le=100)
     relative_strength_20d_pct: float | None = None
+    avg_range_20d_pct: float | None = None
+    vol_dryup_10_60_ratio: float | None = None
     grade: Literal["S", "A", "B"]
     scores: StageScores
     stage1_checks: Stage1Checks
