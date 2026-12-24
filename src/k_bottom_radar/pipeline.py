@@ -19,7 +19,7 @@ from .collectors.cache import JsonCache
 from .collectors.krx import KRXCollector
 from .collectors.naver import NaverCollector
 from .config import RadarConfig
-from .models import RadarSnapshot
+from .models import RadarSnapshot, StageScores, normalize_ticker_code
 from .lookup_models import (
     LookupFlowSummary, LookupSectorContext, SelectionStatus, StockLookupItem, StockLookupSnapshot,
 )
@@ -1329,12 +1329,25 @@ def calibrated_scores(
     analysis: Mapping[str, Any], weights: Mapping[str, float]
 ) -> tuple[dict[str, float], float]:
     """Use exactly the same score calibration for radar and lookup."""
-    raw = analysis["scores"]
-    scores = {
-        stage: round(raw[stage] / budget * weights[stage], 1)
-        for stage, budget in (("stage2_price", 30), ("stage3_flow", 35), ("stage4_catalyst", 35))
-    }
-    return scores, round(sum(scores.values()), 1)
+    raw = analysis.get("scores", {})
+    scores: dict[str, float] = {}
+    for stage, budget in (("stage2_price", 30), ("stage3_flow", 35), ("stage4_catalyst", 35)):
+        raw_score = _finite(raw.get(stage), 0.0)
+        weight = _finite(weights.get(stage), 0.0)
+        calibrated = (raw_score or 0.0) / budget * (weight or 0.0)
+        scores[stage] = round(min(100.0, max(0.0, calibrated)), 1)
+    total = round(min(100.0, max(0.0, sum(scores.values()))), 1)
+    return scores, total
+
+
+def _lookup_nonnegative(value: Any, default: float = 0.0) -> float:
+    number = _finite(value, default)
+    return max(0.0, float(default if number is None else number))
+
+
+def _lookup_score(value: Any) -> float:
+    number = _finite(value, 0.0)
+    return round(min(100.0, max(0.0, float(number or 0.0))), 1)
 
 
 def candidate_explanations(
@@ -1430,24 +1443,46 @@ def _lookup_item(
     evidence, risks = candidate_explanations(stock, analysis)
     if not gate.passed:
         risks = list(dict.fromkeys([*gate.failed_reasons, *risks]))
-    closes = [int(round(point["close"])) for point in stock.get("price_series", [])[-20:]]
+    raw_price_series = stock.get("price_series", [])
+    closes: list[int] = []
+    if isinstance(raw_price_series, Sequence) and not isinstance(raw_price_series, (str, bytes)):
+        for point in raw_price_series[-20:]:
+            if not isinstance(point, Mapping):
+                continue
+            close = _finite(point.get("close"))
+            if close is None:
+                continue
+            rounded_close = int(round(close))
+            if rounded_close > 0:
+                closes.append(rounded_close)
+    fallback_ma20 = sum(closes) / len(closes) if len(closes) == 20 else 0.0
+    safe_scores = {key: _lookup_score(scores.get(key)) for key in StageScores.model_fields}
+    safe_total = _lookup_score(total)
     fields = (
         "ticker", "name", "market", "sector", "current_price", "change_1d_pct", "market_cap_eok",
         "avg_value_20d_eok", "dist_from_52w_low_pct", "dist_from_52w_high_pct", "volume_ratio_20d",
         "fundamentals", "naver_url",
     )
+    item_values = {key: stock[key] for key in fields}
+    item_values.update({
+        "ticker": normalize_ticker_code(stock.get("ticker")),
+        "market_cap_eok": int(round(_lookup_nonnegative(stock.get("market_cap_eok")))),
+        "avg_value_20d_eok": round(_lookup_nonnegative(stock.get("avg_value_20d_eok")), 4),
+        "volume_ratio_20d": round(_lookup_nonnegative(stock.get("volume_ratio_20d")), 4),
+    })
+    summary_text = " ".join(str(summary or "").split()) or "선정 상태를 확인할 수 없습니다."
     return StockLookupItem.model_validate({
-        **{key: stock[key] for key in fields},
+        **item_values,
         "relative_strength_20d_pct": _finite(stock.get("relative_strength_20d_pct")),
-        "ma20": stock.get("ma20", sum(closes) / len(closes) if len(closes) == 20 else 0.0),
+        "ma20": round(_lookup_nonnegative(stock.get("ma20"), fallback_ma20), 4),
         "stage1_passed": gate.passed,
         "stage1_failed_reasons": list(gate.failed_reasons),
         "selection_status": status,
-        "selection_summary": summary,
+        "selection_summary": summary_text,
         "rank": rank,
-        "total_score": total,
-        "grade": grade_for_score(total),
-        "scores": scores,
+        "total_score": safe_total,
+        "grade": grade_for_score(safe_total),
+        "scores": safe_scores,
         "flow_20d": flow,
         "smart_money_5d_eok": _smart_money_flow_totals(stock)[1],
         "sector_context": context,
@@ -1470,22 +1505,31 @@ def build_lookup_snapshot(
     effective_min_score = snapshot.meta.effective_min_score
     if effective_min_score is None:
         effective_min_score = active_config.min_candidate_score
-    final = {candidate.ticker: candidate for candidate in snapshot.candidates}
+    final = {normalize_ticker_code(candidate.ticker): candidate for candidate in snapshot.candidates}
     evaluated = []
     eligible: list[dict] = []
+    skipped_item_ids: set[int] = set()
     for stock in bundle["stocks"]:
-        analysis = score_candidate(stock, active_config)
-        gate = evaluate_stage1(stock, active_config)
-        scores, total = calibrated_scores(analysis, weights)
-        cutoff = _lookup_cutoff(stock, gate.passed, gate.failed_reasons, total, active_config, effective_min_score)
+        ticker = normalize_ticker_code(stock.get("ticker")) if isinstance(stock, Mapping) else ""
+        try:
+            analysis = score_candidate(stock, active_config)
+            gate = evaluate_stage1(stock, active_config)
+            scores, total = calibrated_scores(analysis, weights)
+            cutoff = _lookup_cutoff(
+                stock, gate.passed, gate.failed_reasons, total, active_config, effective_min_score
+            )
+        except Exception as exc:
+            LOGGER.warning("Skipping lookup item %s: %s", ticker, exc)
+            skipped_item_ids.add(id(stock))
+            continue
         evaluated.append((stock, analysis, gate, scores, total, cutoff))
         if cutoff is None:
-            eligible.append({"ticker": stock["ticker"], "sector": stock["sector"], "total_score": total})
+            eligible.append({"ticker": normalize_ticker_code(stock.get("ticker")), "sector": stock["sector"], "total_score": total})
     eligible.sort(key=lambda row: row["total_score"], reverse=True)
     uncapped = {row["ticker"] for row in apply_sector_cap(eligible, active_config.max_candidates_per_sector)}
     items = []
     for stock, analysis, gate, scores, total, cutoff in evaluated:
-        ticker = stock["ticker"]
+        ticker = normalize_ticker_code(stock.get("ticker"))
         candidate = final.get(ticker)
         rank = None
         if candidate is not None:
@@ -1498,7 +1542,19 @@ def build_lookup_snapshot(
             status, summary = "SECTOR_CAPPED", f"선정 기준을 충족했으나 동일 업종 최대 {active_config.max_candidates_per_sector}종목 분산 캡으로 제외되었습니다."
         else:
             status, summary = "RANK_OUTSIDE_TOP20", "선정 기준을 충족했으나 전체 종합 점수 상위 20위권 밖입니다."
-        items.append(_lookup_item(stock, analysis, gate, scores, total, status, summary, rank=rank))
+        try:
+            item = _lookup_item(stock, analysis, gate, scores, total, status, summary, rank=rank)
+        except Exception as exc:
+            LOGGER.warning("Skipping lookup item %s: %s", ticker, exc)
+            skipped_item_ids.add(id(stock))
+            continue
+        items.append(item)
+    if skipped_item_ids:
+        filtered_bundle = dict(bundle)
+        filtered_bundle["stocks"] = [
+            stock for stock in bundle["stocks"] if id(stock) not in skipped_item_ids
+        ]
+        return build_lookup_snapshot(filtered_bundle, snapshot, config=active_config)
     items.sort(key=lambda item: (-item.market_cap_eok, item.ticker))
     return StockLookupSnapshot(
         schema_version="1.0.0",

@@ -3,6 +3,7 @@
 from copy import deepcopy
 from datetime import date, timedelta
 import json
+import logging
 from pathlib import Path
 
 import pytest
@@ -10,8 +11,11 @@ from pydantic import ValidationError
 
 from k_bottom_radar import cli, pipeline
 from k_bottom_radar.config import RadarConfig
+from k_bottom_radar.exit_models import ExitSnapshot, WatchlistPosition
+from k_bottom_radar.exit_monitor import resolve_ticker_query
 from k_bottom_radar.lookup_models import StockLookupSnapshot
-from k_bottom_radar.models import RadarSnapshot
+from k_bottom_radar.ml_models import CandidatePrediction, LedgerEntry, MLFeatureVector
+from k_bottom_radar.models import CandidateStock, RadarSnapshot
 from k_bottom_radar.pipeline import build_lookup_snapshot, inspect_stock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -30,6 +34,105 @@ def test_sample_contract():
     lookup = StockLookupSnapshot.model_validate_json(SAMPLE.read_text(encoding="utf-8"))
     assert lookup.meta.total_stocks == 3
     assert lookup.stocks[1].rank == 1
+
+
+def test_alphanumeric_tickers_normalize_across_contract_models():
+    lookup_payload = json.loads(SAMPLE.read_text(encoding="utf-8"))
+    lookup_payload["stocks"][0]["ticker"] = " 0008z0 "
+    lookup = StockLookupSnapshot.model_validate(lookup_payload)
+    assert lookup.stocks[0].ticker == "0008Z0"
+
+    radar_payload = json.loads(RADAR_SAMPLE.read_text(encoding="utf-8"))
+    candidate_payload = radar_payload["candidates"][0]
+    candidate_payload["ticker"] = " 0008z0 "
+    candidate_payload["sector_context"]["leader_ticker"] = " 0008z0 "
+    candidate = CandidateStock.model_validate(candidate_payload)
+    assert candidate.ticker == candidate.sector_context.leader_ticker == "0008Z0"
+
+    holding = WatchlistPosition(
+        ticker=" 0008z0 ", avg_buy_price=100, buy_date=date(2026, 1, 2)
+    )
+    assert holding.ticker == "0008Z0"
+    exit_payload = json.loads((ROOT / "data/exit_snapshot.sample.json").read_text(encoding="utf-8"))
+    exit_payload["positions"][0]["ticker"] = " 0008z0 "
+    exit_snapshot = ExitSnapshot.model_validate(exit_payload)
+    assert exit_snapshot.positions[0].ticker == "0008Z0"
+
+    features = MLFeatureVector(
+        dist_from_52w_low_pct=10, dist_from_52w_high_pct=-20, volume_ratio_20d=1,
+        smart_money_mcap_pct=1, twin_buy_days=2, divergence_detected=0,
+        catchup_gap_pct=10, leader_dist_52w_high_pct=-5,
+    )
+    ledger = LedgerEntry(
+        market_date=date(2026, 1, 2), ticker=" 0008z0 ", name="신규종목",
+        entry_price=100, rule_score=50, grade="B", features=features,
+    )
+    prediction = CandidatePrediction(
+        ticker=" 0008z0 ", name="신규종목", win_prob_60d_pct=50,
+        confidence="LOW", top_drivers=[],
+    )
+    assert ledger.ticker == prediction.ticker == "0008Z0"
+
+
+def test_build_lookup_and_ticker_resolver_accept_mixed_code():
+    bundle = make_bundle()
+    bundle["stocks"][0]["ticker"] = "0008z0"
+    radar = cli._build_snapshot(bundle, config=RadarConfig(max_candidates_per_sector=3))
+    lookup = build_lookup_snapshot(bundle, radar, config=RadarConfig(max_candidates_per_sector=3))
+
+    assert any(item.ticker == "0008Z0" for item in radar.candidates)
+    assert any(item.ticker == "0008Z0" for item in lookup.stocks)
+    assert resolve_ticker_query(
+        "0008Z0", [{"ticker": "0008z0", "name": "신규종목"}]
+    ) == ("0008Z0", "신규종목")
+
+
+def test_lookup_clamps_scores_normalizes_summary_and_sanitizes_numeric_fields():
+    stock = make_stock("0008Z0", "테스트업종")
+    stock.update(
+        market_cap_eok=-25,
+        avg_value_20d_eok=float("nan"),
+        volume_ratio_20d=float("inf"),
+        ma20=-5,
+        price_series=[
+            {"date": "12-01", "close": -1},
+            {"date": "12-02", "close": 0},
+            {"date": "12-03", "close": 101},
+        ],
+    )
+    config = RadarConfig()
+    analysis = pipeline.score_candidate(stock, config)
+    gate = pipeline.evaluate_stage1(stock, config)
+    item = pipeline._lookup_item(
+        stock, analysis, gate,
+        {"stage2_price": 1000, "stage3_flow": -10, "stage4_catalyst": float("nan")},
+        100.1, "CUTOFF_SCORE", "  점수\n 상한\r\n 정규화 ",
+    )
+
+    assert item.total_score == 100
+    assert item.scores.stage2_price == 100
+    assert item.scores.stage3_flow == item.scores.stage4_catalyst == 0
+    assert item.selection_summary == "점수 상한 정규화"
+    assert item.market_cap_eok == 0
+    assert item.avg_value_20d_eok == item.volume_ratio_20d == item.ma20 == 0
+    assert item.recent_closes == [101]
+
+
+def test_lookup_skips_one_invalid_item_and_keeps_snapshot_invariants(caplog):
+    bundle = make_bundle()
+    radar = cli._build_snapshot(bundle, config=RadarConfig())
+    invalid_ticker = bundle["stocks"][-1]["ticker"]
+    bundle["stocks"][-1]["market"] = "NASDAQ"
+
+    with caplog.at_level(logging.WARNING, logger="k_bottom_radar.pipeline"):
+        lookup = build_lookup_snapshot(bundle, radar, config=RadarConfig())
+
+    assert lookup.meta.total_stocks == len(bundle["stocks"]) - 1
+    assert invalid_ticker not in {item.ticker for item in lookup.stocks}
+    assert f"Skipping lookup item {invalid_ticker}" in caplog.text
+    assert [(-item.market_cap_eok, item.ticker) for item in lookup.stocks] == sorted(
+        (-item.market_cap_eok, item.ticker) for item in lookup.stocks
+    )
 
 
 @pytest.mark.parametrize("mutation", [

@@ -5,9 +5,9 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Annotated, Literal
 
-from pydantic import Field, HttpUrl, model_validator
+from pydantic import Field, HttpUrl, field_validator, model_validator
 
-from .models import ContractModel, Fundamentals, StageScores
+from .models import ContractModel, Fundamentals, StageScores, normalize_ticker_code
 
 
 SelectionStatus = Literal[
@@ -40,7 +40,7 @@ class LookupSectorContext(ContractModel):
 
 
 class StockLookupItem(ContractModel):
-    ticker: str = Field(pattern=r"^[0-9]{6}$")
+    ticker: str = Field(pattern=r"^[0-9A-Z]{6}$")
     name: str
     market: Literal["KOSPI", "KOSDAQ"]
     sector: str
@@ -69,6 +69,11 @@ class StockLookupItem(ContractModel):
     risk_notes: list[str]
     naver_url: HttpUrl
     recent_closes: list[Annotated[int, Field(gt=0, strict=True)]] = Field(max_length=20)
+
+    @field_validator("ticker", mode="before")
+    @classmethod
+    def normalize_ticker(cls, value: object) -> object:
+        return normalize_ticker_code(value)
 
     @model_validator(mode="after")
     def selection_rank_matches_status(self) -> StockLookupItem:

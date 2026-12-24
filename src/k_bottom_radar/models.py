@@ -5,13 +5,21 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl, model_validator
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_validator, model_validator
 
 
 class ContractModel(BaseModel):
     """Base model that rejects misspelled contract fields."""
 
     model_config = ConfigDict(extra="forbid")
+
+
+def normalize_ticker_code(value: object) -> object:
+    """Normalize exchange ticker codes before applying the public contract."""
+    if value is None:
+        return None
+    text = str(value).strip().upper()
+    return text.zfill(6) if text else text
 
 
 class SnapshotMeta(ContractModel):
@@ -101,10 +109,15 @@ class FlowSummary(ContractModel):
 
 class SectorContext(ContractModel):
     leader_name: str
-    leader_ticker: str = Field(pattern=r"^\d{6}$")
+    leader_ticker: str = Field(pattern=r"^[0-9A-Z]{6}$")
     leader_dist_52w_high_pct: float
     catchup_gap_pct: float
     sector_high_count: int = Field(ge=0)
+
+    @field_validator("leader_ticker", mode="before")
+    @classmethod
+    def normalize_leader_ticker(cls, value: object) -> object:
+        return normalize_ticker_code(value)
 
 
 class Fundamentals(ContractModel):
@@ -124,7 +137,7 @@ class PricePoint(ContractModel):
 
 class CandidateStock(ContractModel):
     rank: int = Field(ge=1)
-    ticker: str = Field(pattern=r"^\d{6}$")
+    ticker: str = Field(pattern=r"^[0-9A-Z]{6}$")
     name: str
     market: Literal["KOSPI", "KOSDAQ"]
     sector: str
@@ -147,6 +160,11 @@ class CandidateStock(ContractModel):
     evidence_reasons: list[str]
     risk_notes: list[str]
     naver_url: HttpUrl
+
+    @field_validator("ticker", mode="before")
+    @classmethod
+    def normalize_ticker(cls, value: object) -> object:
+        return normalize_ticker_code(value)
 
     @model_validator(mode="after")
     def contract_rules(self) -> CandidateStock:
