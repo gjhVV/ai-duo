@@ -1,0 +1,124 @@
+name: Exit Signal Quick Check
+
+on:
+  workflow_dispatch:
+    inputs:
+      query:
+        description: "종목명 또는 6자리 코드 (예: 동원개발, 이마트, 013120)"
+        required: true
+        type: string
+      buy_price:
+        description: "평균 매수가 (원, 숫자만 입력)"
+        required: true
+        type: string
+      buy_date:
+        description: "매수일 (YYYY-MM-DD, 예: 2026-12-01)"
+        required: true
+        type: string
+      preset:
+        description: "체급 프리셋 (smallcap: 옵션 C 스몰캡 / standard: 중대형주)"
+        required: false
+        default: "smallcap"
+        type: choice
+        options:
+          - smallcap
+          - standard
+      post_to_issue:
+        description: "분석 결과를 모바일 리포트(Issue #23) 댓글로도 남길지 여부"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check:
+    name: Analyze Single Holding Exit Signal
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install -e .
+
+      - name: Determine cache week key
+        id: cache_keys
+        run: echo "week=$(date -u +%Y-W%V)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore market data cache
+        uses: actions/cache@v4
+        with:
+          path: data/cache
+          key: radar-cache-${{ steps.cache_keys.outputs.week }}-exit-${{ github.run_id }}
+          restore-keys: |
+            radar-cache-${{ steps.cache_keys.outputs.week }}-
+            radar-cache-
+
+      - name: Run live Exit Monitor v2 check
+        env:
+          OPENDART_API_KEY: ${{ secrets.OPENDART_API_KEY }}
+          INPUT_QUERY: ${{ inputs.query }}
+          INPUT_BUY_PRICE: ${{ inputs.buy_price }}
+          INPUT_BUY_DATE: ${{ inputs.buy_date }}
+          INPUT_PRESET: ${{ inputs.preset }}
+        run: |
+          python -m k_bottom_radar exit-check \
+            --query "$INPUT_QUERY" \
+            --buy-price "$INPUT_BUY_PRICE" \
+            --buy-date "$INPUT_BUY_DATE" \
+            --preset "${INPUT_PRESET:-smallcap}" \
+            --cache-dir data/cache \
+            --output /tmp/exit_check.json
+          python -m k_bottom_radar validate-exit --input /tmp/exit_check.json
+
+      - name: Build Markdown summary
+        run: |
+          python - <<'PY' > /tmp/exit_check_report.md
+          import json
+          from pathlib import Path
+
+          snap = json.loads(Path("/tmp/exit_check.json").read_text(encoding="utf-8"))
+          meta = snap["meta"]
+          p = snap["positions"][0]
+          badge = {"EXIT_ALERT": "🔴 경보", "TAKE_PROFIT": "🟡 분할 익절", "HOLD": "🟢 보유 유지"}
+          regime_map = {"BULL": "🟢 상승장", "NEUTRAL": "🟡 횡보장", "BEAR": "🔴 하락장(트레일링 축소)"}
+          regime_txt = f" · 시장 국면 `{regime_map[meta['market_regime']]}`" if meta.get("market_regime") in regime_map else ""
+
+          print(f"### 🔍 보유 종목 즉시 매도 시그널 분석 ({meta['market_date']})")
+          print()
+          print(f"- **종목**: [{p['name']}]({p['naver_url']}) (`{p['ticker']}`) · {p['market']} · {p['sector']}{regime_txt}")
+          print(f"- **판정**: **{badge.get(p['status'], p['status'])}** — `{p['action_label']}`")
+          print(f"- **가격/수익률**: 매수가 `{p['avg_buy_price']:,}원` → 현재가 `{p['current_price']:,}원` (**`{p['return_pct']:+.2f}%`**, 보유 `{p['holding_trading_days']}`거래일, 고점 대비 `{p['drawdown_from_peak_pct']:.1f}%`)")
+          print(f"- **방어선/수급**: 자동 방어 손절가 **`{p['suggested_stop_price']:,}원`** · 20일선 `{round(p['ma20']):,}원` · 5D 수급 `{p['flow_5d_eok']:+.1f}억` / 20D `{p['flow_20d_eok']:+.1f}억`")
+          active = [k for k, v in p["signals"].items() if v]
+          print(f"- **활성 시그널**: `{', '.join(active) if active else '없음 (정상 유지)'}`")
+          print("- **판정 근거**:")
+          for r in p.get("reasons", []):
+              print(f"  - {r}")
+          PY
+          cat /tmp/exit_check_report.md >> "$GITHUB_STEP_SUMMARY"
+          cat /tmp/exit_check_report.md
+
+      - name: Post report to mobile Issue #23 (optional)
+        if: inputs.post_to_issue == true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ISSUE_NUM=$(gh issue list --label "daily-report" --state open --limit 1 --json number --jq '.[0].number // empty')
+          if [ -n "$ISSUE_NUM" ]; then
+            gh issue comment "$ISSUE_NUM" --body-file /tmp/exit_check_report.md
+          fi
