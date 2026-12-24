@@ -1350,6 +1350,32 @@ body {
   padding-left: 18px;
 }
 
+.mini-chart-col {
+  text-align: center;
+  width: 96px;
+}
+
+.mini-spark-cell {
+  text-align: center;
+  vertical-align: middle;
+  padding-left: 4px !important;
+  padding-right: 4px !important;
+}
+
+.mini-spark-svg {
+  display: block;
+  width: 86px;
+  height: 28px;
+  margin: 0 auto;
+  overflow: visible;
+}
+
+.mini-spark-empty {
+  color: var(--muted);
+  font-size: 11px;
+  font-family: "IBM Plex Mono", monospace;
+}
+
 .tab-count-pill {
   display: inline-flex;
   align-items: center;

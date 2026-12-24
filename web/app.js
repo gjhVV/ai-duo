@@ -251,6 +251,44 @@
     `;
   }
 
+  function buildMiniSparklineSvg(closes, ma20 = 0) {
+    const nums = Array.isArray(closes) ? closes.map(Number).filter((v) => Number.isFinite(v) && v > 0) : [];
+    if (nums.length < 2) {
+      return `<span class="mini-spark-empty">—</span>`;
+    }
+    const w = 86;
+    const h = 28;
+    const padX = 2;
+    const padY = 3;
+    const plotW = w - padX * 2;
+    const plotH = h - padY * 2;
+    const maVal = Number(ma20) > 0 ? Number(ma20) : 0;
+    const all = maVal > 0 ? [...nums, maVal] : nums;
+    const minP = Math.min(...all);
+    const maxP = Math.max(...all);
+    const span = Math.max(maxP - minP, 1);
+    const xOf = (i) => padX + (i / Math.max(nums.length - 1, 1)) * plotW;
+    const yOf = (v) => padY + plotH - ((v - minP) / span) * plotH;
+    const path = nums.map((v, i) => `${i === 0 ? "M" : "L"}${xOf(i).toFixed(1)},${yOf(v).toFixed(1)}`).join(" ");
+    const first = nums[0];
+    const last = nums[nums.length - 1];
+    const stroke = last > first ? "#c63428" : last < first ? "#1b5ca8" : "#626c7a";
+    const fill = last > first ? "rgba(198,52,40,0.10)" : last < first ? "rgba(27,92,168,0.10)" : "rgba(98,108,122,0.08)";
+    const areaPath = `${path} L${xOf(nums.length - 1).toFixed(1)},${(h - padY).toFixed(1)} L${xOf(0).toFixed(1)},${(h - padY).toFixed(1)} Z`;
+    const maLine =
+      maVal > 0
+        ? `<line x1="${padX}" y1="${yOf(maVal).toFixed(1)}" x2="${w - padX}" y2="${yOf(maVal).toFixed(1)}" stroke="#94a3b8" stroke-dasharray="2 2" stroke-width="0.9" />`
+        : "";
+    return `
+      <svg class="mini-spark-svg" viewBox="0 0 ${w} ${h}" role="img" aria-label="최근 20거래일 미니 차트">
+        ${maLine}
+        <path d="${areaPath}" fill="${fill}" />
+        <path d="${path}" fill="none" stroke="${stroke}" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" />
+        <circle cx="${xOf(nums.length - 1).toFixed(1)}" cy="${yOf(last).toFixed(1)}" r="2" fill="${stroke}" />
+      </svg>
+    `;
+  }
+
   function escapeHtml(value) {
     return String(value ?? "")
       .replace(/&/g, "&amp;")
@@ -599,7 +637,7 @@
         : "조건에 일치하는 후보 종목이 없습니다. 필터를 완화해 보세요.";
       els.candidatesTbody.innerHTML = `
         <tr>
-          <td colspan="7" class="empty-state">${hint}</td>
+          <td colspan="8" class="empty-state">${hint}</td>
         </tr>
       `;
       els.inspectorPanel.innerHTML = `<div class="empty-state">왼쪽 목록에서 종목을 선택해 주세요.</div>`;
@@ -630,6 +668,10 @@
           rsVal !== null && Number.isFinite(rsVal)
             ? `<div class="rs-inline ${rsVal >= 0 ? "is-pos" : "is-neg"}" title="최근 20거래일 시장 지수 대비 초과수익률">RS ${rsVal >= 0 ? "+" : ""}${rsVal.toFixed(1)}%p</div>`
             : "";
+        const miniCloses = Array.isArray(c.price_series) ? c.price_series.map((pt) => pt.close) : [];
+        const miniMa20 = miniCloses.length >= 20
+          ? miniCloses.slice(-20).reduce((acc, v) => acc + Number(v || 0), 0) / 20
+          : 0;
         return `
           <tr class="${isSelected ? "is-selected" : ""}" data-ticker="${escapeHtml(c.ticker)}">
             <td class="rank-num">${c.rank}</td>
@@ -644,6 +686,7 @@
                 <span>· ${escapeHtml(c.sector)}</span>
               </div>
             </td>
+            <td class="mini-spark-cell">${buildMiniSparklineSvg(miniCloses, miniMa20)}</td>
             <td class="align-right">
               <div class="price-main">${formatInt(c.current_price)}</div>
               <div class="price-chg ${chgClass}">${formatSignedPct(c.change_1d_pct, 2)}</div>
@@ -2131,7 +2174,7 @@
     if (!snap || !Array.isArray(snap.stocks)) {
       if (els.lookupTabCount) els.lookupTabCount.hidden = true;
       els.lookupStatusBar.innerHTML = `<span>전 종목 조회 인덱스(<code>data/stock_lookup.json</code>)를 불러오지 못했습니다.</span>`;
-      els.lookupTbody.innerHTML = `<tr><td colspan="6" class="empty-state">조회 가능한 종목 데이터가 없습니다.</td></tr>`;
+      els.lookupTbody.innerHTML = `<tr><td colspan="7" class="empty-state">조회 가능한 종목 데이터가 없습니다.</td></tr>`;
       renderLookupInspector(null);
       return;
     }
@@ -2213,7 +2256,7 @@
     }
 
     if (!visible.length) {
-      els.lookupTbody.innerHTML = `<tr><td colspan="6" class="empty-state">검색어와 일치하는 종목이 없습니다. 신규상장·장중 최신 시세는 오른쪽 '실시간 1종목 정밀 조회 ↗'를 이용해 주세요.</td></tr>`;
+      els.lookupTbody.innerHTML = `<tr><td colspan="7" class="empty-state">검색어와 일치하는 종목이 없습니다. 신규상장·장중 최신 시세는 오른쪽 '실시간 1종목 정밀 조회 ↗'를 이용해 주세요.</td></tr>`;
       renderLookupInspector(null);
       return;
     }
@@ -2252,6 +2295,7 @@
                 <span>· ${escapeHtml(s.sector)}</span>
               </div>
             </td>
+            <td class="mini-spark-cell">${buildMiniSparklineSvg(s.recent_closes, s.ma20)}</td>
             <td class="align-right">
               <div class="price-main">${formatInt(s.current_price)}원</div>
               <div class="price-chg ${chgClass}">${formatSignedPct(s.change_1d_pct, 2)}</div>
@@ -2317,7 +2361,7 @@
     } catch (err) {
       els.modeTag.textContent = "LOAD ERROR";
       els.modeMessage.textContent = err.message;
-      els.candidatesTbody.innerHTML = `<tr><td colspan="7" class="empty-state">${escapeHtml(err.message)}</td></tr>`;
+      els.candidatesTbody.innerHTML = `<tr><td colspan="8" class="empty-state">${escapeHtml(err.message)}</td></tr>`;
     }
   }
 
