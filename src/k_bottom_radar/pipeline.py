@@ -24,7 +24,10 @@ from .models import RadarSnapshot, StageScores, normalize_ticker_code
 from .lookup_models import (
     LookupFlowSummary, LookupSectorContext, SelectionStatus, StockLookupItem, StockLookupSnapshot,
 )
-from .screener import GateResult, grade_for_score, score_candidate
+from .screener import (
+    GateResult, generate_evidence_reasons, grade_for_score, score_candidate,
+    score_stage2, score_stage3, score_stage4,
+)
 from .screener.stage3_flow import flow_price_divergence_detected
 from .screener.stage1_filter import evaluate_stage1, filter_stage1
 
@@ -848,7 +851,22 @@ def _make_backtest_periods(
                 min_score=item_score_floor,
             ):
                 continue
-            if not passes_smart_flow_cutoff(item["stock"], active_config):
+            entry_flows = entry.get("flows", {})
+            anchor_days = {
+                day
+                for bar in bars[max(0, anchor - 19):anchor + 1]
+                if (day := _row_date(bar.get("date"))) is not None
+            }
+            flow_days: set[date] = set()
+            if isinstance(entry_flows, Mapping):
+                flow_days = {
+                    day
+                    for raw_day in entry_flows
+                    if (day := _row_date(raw_day)) is not None
+                }
+            if anchor_days.intersection(flow_days) and not passes_smart_flow_cutoff(
+                item["stock"], active_config
+            ):
                 continue
             start_close = float(bars[anchor]["close"])
             if start_close <= 0:
@@ -981,6 +999,7 @@ def build_live_bundle(
     cache_dir: str | None = None,
     source: str = "auto",
     disable_dart: bool = False,
+    include_undersized_common: bool = False,
     config: RadarConfig | None = None,
     logger: logging.Logger | None = None,
 ) -> dict[str, Any]:
@@ -1031,6 +1050,7 @@ def build_live_bundle(
                     cache_dir=cache_dir,
                     source="krx",
                     disable_dart=disable_dart,
+                    include_undersized_common=include_undersized_common,
                     config=active_config,
                     logger=log,
                 )
@@ -1049,6 +1069,7 @@ def build_live_bundle(
             cache_dir=cache_dir,
             source="naver",
             disable_dart=disable_dart,
+            include_undersized_common=include_undersized_common,
             config=active_config,
             logger=log,
         )
@@ -1148,12 +1169,13 @@ def build_live_bundle(
         )
         market_cap = _market_cap_eok([], listing)
         undersized = has_market_cap and market_cap < active_config.min_market_cap_eok
-        if undersized:
+        collect_undersized_common = include_undersized_common and common_stock and undersized
+        if undersized and not collect_undersized_common:
             exclusions["market_cap_ok"] += 1
         failed_reasons: list[str] = []
         if not common_stock:
             failed_reasons.append("보통주 외 종목(우선주·ETF·스팩·리츠 등)")
-        if undersized:
+        if undersized and not collect_undersized_common:
             failed_reasons.append(
                 f"시가총액 {market_cap:.0f}억 원으로 최소 기준({active_config.min_market_cap_eok}억 원) 미만"
             )
@@ -1478,6 +1500,37 @@ def calibrated_scores(
     return scores, total
 
 
+def _reference_stage_scores(
+    stock: Mapping[str, Any],
+    config: RadarConfig,
+    weights: Mapping[str, float],
+) -> tuple[dict[str, float], float, list[str]]:
+    """Score later stages for diagnosis without changing the Stage 1 gate."""
+    stages = (
+        score_stage2(stock, config),
+        score_stage3(stock, config),
+        score_stage4(stock, config),
+    )
+    raw_scores = {
+        key: stage.score
+        for key, stage in zip(
+            ("stage2_price", "stage3_flow", "stage4_catalyst"), stages
+        )
+    }
+    scores, total = calibrated_scores({"scores": raw_scores}, weights)
+    evidence = generate_evidence_reasons(stages)
+    fallbacks = [
+        f"{label} 참고 점수는 {stage.score:.1f}/{stage.maximum:.0f}점입니다."
+        for label, stage in zip(("가격·거래량", "수급", "업종·실적"), stages)
+    ]
+    for reason in fallbacks:
+        if len(evidence) >= 3:
+            break
+        if reason not in evidence:
+            evidence.append(reason)
+    return scores, total, evidence[:4]
+
+
 def _lookup_nonnegative(value: Any, default: float = 0.0) -> float:
     number = _finite(value, default)
     return max(0.0, float(default if number is None else number))
@@ -1731,7 +1784,13 @@ def build_lookup_snapshot(
         try:
             analysis = score_candidate(stock, active_config)
             gate = evaluate_stage1(stock, active_config)
-            scores, total = calibrated_scores(analysis, weights)
+            if gate.passed:
+                scores, total = calibrated_scores(analysis, weights)
+            else:
+                scores, total, evidence = _reference_stage_scores(
+                    stock, active_config, weights
+                )
+                analysis = {**analysis, "evidence_reasons": evidence}
             cutoff = _lookup_cutoff(
                 stock, gate.passed, gate.failed_reasons, total, active_config, effective_min_score
             )
@@ -1931,8 +1990,13 @@ def inspect_stock_snapshot(
     gate = evaluate_stage1(stock, active_config)
     analysis = score_candidate(stock, active_config)
     # No reference population to calibrate against: use the normal stage scores.
-    scores = analysis["scores"]
-    total = round(sum(scores.values()), 1)
+    if gate.passed:
+        scores = analysis["scores"]
+        total = round(sum(scores.values()), 1)
+    else:
+        weights = {"stage2_price": 30.0, "stage3_flow": 35.0, "stage4_catalyst": 35.0}
+        scores, total, evidence = _reference_stage_scores(stock, active_config, weights)
+        analysis = {**analysis, "evidence_reasons": evidence}
     cutoff = _lookup_cutoff(stock, gate.passed, gate.failed_reasons, total, active_config, floor)
     status, summary = cutoff or (
         "RANK_OUTSIDE_TOP20",

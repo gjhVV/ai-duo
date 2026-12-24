@@ -290,7 +290,11 @@ def test_seven_selection_statuses_and_actual_candidate_scores():
     assert items["000004"].selection_status == "SECTOR_CAPPED"
     assert items["100001"].selection_status == "STAGE1_FAILED"
     assert items["100001"].stage1_failed_reasons
-    assert items["100001"].total_score == 0
+    assert not items["100001"].stage1_passed
+    assert items["100001"].rank is None
+    assert items["100001"].total_score > 0
+    assert any(score > 0 for score in items["100001"].scores.model_dump().values())
+    assert items["100001"].evidence_reasons
     assert items["100002"].selection_status == "CUTOFF_LOW_HIGH"
     assert items["100003"].selection_status == "CUTOFF_FLOW"
     assert items["100004"].selection_status == "CUTOFF_SCORE"
@@ -410,6 +414,11 @@ def test_inspect_single_stock_and_disable_dart(tmp_path):
     assert item.relative_strength_20d_pct is not None
     assert item.selection_status == "STAGE1_FAILED"
     assert any("오버행" in reason for reason in item.stage1_failed_reasons)
+    assert not item.stage1_passed
+    assert item.rank is None
+    assert item.total_score > 0
+    assert any(score > 0 for score in item.scores.model_dump().values())
+    assert item.evidence_reasons
     assert dart.calls == ["000123"]
     item = inspect_stock("000123", market_date=date(2026, 12, 24), cache_dir=tmp_path,
                          naver_collector=naver, dart_collector=dart, disable_dart=True, config=config)

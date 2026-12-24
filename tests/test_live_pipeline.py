@@ -225,7 +225,7 @@ def test_live_cli_passes_options_and_writes_valid_snapshot(tmp_path, monkeypatch
             "--max-stocks", "3", "--cache-dir", str(tmp_path / "cache"), "--disable-dart",
             "--source", "naver", "--workers", "2", "--full-history",
             "--min-score", "0", "--min-price", "0", "--min-rs", "-12",
-            "--output", str(output),
+            "--output", str(output), "--lookup-output", str(tmp_path / "lookup.json"),
         ]
     )
 
@@ -241,6 +241,7 @@ def test_live_cli_passes_options_and_writes_valid_snapshot(tmp_path, monkeypatch
     assert observed["cache_dir"] == str(tmp_path / "cache")
     assert observed["source"] == "naver"
     assert observed["disable_dart"] is True
+    assert observed["include_undersized_common"] is True
     snapshot = cli.validate_command(output)
     assert snapshot.meta.data_mode == "live"
     assert snapshot.meta.data_sources == ["naver_stock_api"]
@@ -585,6 +586,7 @@ def test_two_pass_collection_skips_enrichment_for_small_and_low_liquidity_stocks
         def get_daily_market_data(self, ticker, start_date, end_date):
             self.daily_calls.append(ticker)
             kind = next(kind for code, _, _, kind in self.rows if code == ticker)
+            cap = next(cap for code, _, cap, _ in self.rows if code == ticker)
             values = []
             for index in range(30):
                 day = end_date - timedelta(days=29 - index)
@@ -593,7 +595,7 @@ def test_two_pass_collection_skips_enrichment_for_small_and_low_liquidity_stocks
                 values.append({
                     "date": day.isoformat(), "open": 100, "high": 101, "low": 99,
                     "close": 100 + index, "volume": volume, "trading_value": value,
-                    "market_cap": 1_000 * WON_PER_EOK,
+                    "market_cap": cap * WON_PER_EOK,
                 })
             return values
 
@@ -666,6 +668,48 @@ def test_two_pass_collection_skips_enrichment_for_small_and_low_liquidity_stocks
     assert small_cap_row["market_cap_eok"] == 100
     assert small_cap_row["current_price"] == 1_000
     assert small_cap_row["selection_status"] == "STAGE1_FAILED"
+
+    expanded_naver = TwoPassNaver()
+    expanded_dart = RecordingDart()
+    expanded_bundle = build_live_bundle(
+        naver_collector=expanded_naver,
+        dart_collector=expanded_dart,
+        market_date=MARKET_DATE,
+        markets="KOSPI",
+        source="naver",
+        workers=2,
+        include_undersized_common=True,
+        config=RadarConfig(
+            min_market_cap_eok=800, min_avg_value_20d_eok=5,
+            min_candidate_score=0, require_positive_smart_flow=False,
+        ),
+    )
+    assert "000002" in expanded_naver.daily_calls
+    assert "000002" in expanded_naver.flow_calls
+    assert "000002" in expanded_naver.profile_calls
+    assert "000002" in expanded_dart.calls
+    assert "005935" not in expanded_naver.daily_calls
+    assert expanded_bundle["collection_stats"]["exclusions"]["market_cap_ok"] == 1
+    undersized_stock = next(
+        stock for stock in expanded_bundle["stocks"] if stock["ticker"] == "000002"
+    )
+    assert pipeline_module.score_candidate(undersized_stock, RadarConfig())["total_score"] == 0.0
+    expanded_snapshot = cli._build_snapshot(
+        expanded_bundle, min_score=0,
+        config=RadarConfig(min_market_cap_eok=800, min_candidate_score=0),
+    )
+    assert "000002" not in {candidate.ticker for candidate in expanded_snapshot.candidates}
+    expanded_lookup = build_lookup_snapshot(
+        expanded_bundle, expanded_snapshot,
+        config=RadarConfig(min_market_cap_eok=800, min_candidate_score=0),
+    )
+    reference = next(item for item in expanded_lookup.stocks if item.ticker == "000002")
+    assert reference.selection_status == "STAGE1_FAILED"
+    assert reference.stage1_passed is False
+    assert reference.rank is None
+    assert reference.total_score > 0
+    assert any(score > 0 for score in reference.scores.model_dump().values())
+    assert reference.evidence_reasons
 
 
 def test_industry_code_uses_shared_name_map_then_code_fallback() -> None:
@@ -836,7 +880,7 @@ def test_backtest_periods_apply_final_candidate_cutoffs(monkeypatch) -> None:
                 {"date": day, "close": 100, "high": 101, "low": 99}
                 for day in days
             ],
-            "flows": {}, "profile": {}, "naver_row": {},
+            "flows": {day: {} for day in days}, "profile": {}, "naver_row": {},
         })
 
     periods = _make_backtest_periods(entries, {}, config=RadarConfig())
@@ -846,6 +890,57 @@ def test_backtest_periods_apply_final_candidate_cutoffs(monkeypatch) -> None:
         [pick["ticker"] for pick in period["picks"]] == ["000001", "000002"]
         for period in periods
     )
+
+
+def test_backtest_only_applies_flow_cutoff_when_anchor_window_has_flow_records(monkeypatch) -> None:
+    from k_bottom_radar import pipeline as pipeline_module
+
+    def fake_features(master, daily, flow_by_day, profile, naver_row, *, end_index=None):
+        bars = daily[:end_index + 1]
+        anchor_window = [row["date"] for row in bars[-20:]]
+        foreign = sum(flow_by_day.get(day, {}).get("foreign", 0.0) for day in anchor_window)
+        institutional = sum(flow_by_day.get(day, {}).get("institutional", 0.0) for day in anchor_window)
+        five_day = sum(
+            flow_by_day.get(day, {}).get("foreign", 0.0)
+            + flow_by_day.get(day, {}).get("institutional", 0.0)
+            for day in anchor_window[-5:]
+        )
+        return {
+            "ticker": master["ticker"], "name": master["name"], "sector": "전자",
+            "market_cap_eok": 1_000, "avg_value_20d_eok": 10,
+            "normal_listing": True, "is_common_stock": True,
+            "consecutive_operating_loss_years": 0, "capital_impaired": False,
+            "debt_ratio_pct": 100, "overhang_safe": True,
+            "dist_from_52w_low_pct": 20, "dist_from_52w_high_pct": -20,
+            "relative_strength_20d_pct": 0,
+            "flow_20d": {"foreign_eok": foreign, "inst_eok": institutional},
+            "smart_money_5d_eok": five_day,
+        }
+
+    monkeypatch.setattr(pipeline_module, "_build_stock_features", fake_features)
+    monkeypatch.setattr(
+        pipeline_module, "score_candidate",
+        lambda stock, config: {"passed": True, "total_score": 60.0},
+    )
+    days = _trading_days(MARKET_DATE, 350)
+    daily = [{"date": day, "close": 100, "high": 101, "low": 99} for day in days]
+    base_entry = {
+        "master": {"ticker": "000001", "name": "검증기업", "market": "KOSPI"},
+        "daily": daily, "profile": {}, "naver_row": {},
+    }
+    config = RadarConfig(min_candidate_score=0, max_candidates_per_sector=0)
+
+    no_flow_periods = _make_backtest_periods(
+        [{**base_entry, "flows": {}}], {}, config=config,
+    )
+    assert len(no_flow_periods) == 3
+    assert all(period["picks"][0]["ticker"] == "000001" for period in no_flow_periods)
+
+    negative_flows = {day: {"foreign": -10.0, "institutional": -5.0} for day in days}
+    negative_periods = _make_backtest_periods(
+        [{**base_entry, "flows": negative_flows}], {}, config=config,
+    )
+    assert negative_periods == []
 
 
 def test_smart_flow_cutoff_accepts_recent_reversal_and_can_be_disabled() -> None:
