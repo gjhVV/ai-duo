@@ -163,6 +163,14 @@ jobs:
             --output data/ml_snapshot.json
           python -m k_bottom_radar validate-ml --input data/ml_snapshot.json
 
+      - name: Run Pipeline Health Check
+        run: |
+          python -m k_bottom_radar health \
+            --data-dir data \
+            --output data/pipeline_health.json \
+            --max-age-hours 72
+          python -m k_bottom_radar validate-health data/pipeline_health.json
+
       - name: Persist ledger & active ML model to repository
         run: |
           git config user.name "github-actions[bot]"
@@ -269,11 +277,12 @@ jobs:
                   print("|---|---|---:|---:|---:|---:|---|")
                   badge = {"EXIT_ALERT": "🔴 경보", "TAKE_PROFIT": "🟡 익절", "HOLD": "🟢 유지"}
                   for p in positions:
+                      net_txt = f" · 순 {p['net_return_pct']:+.2f}%" if p.get("net_return_pct") is not None else ""
                       print(
                           f"| {badge.get(p['status'], p['status'])} "
                           f"| [{p['name']}]({p['naver_url']}) (`{p['ticker']}`) "
                           f"| {p['avg_buy_price']:,} → {p['current_price']:,}원 "
-                          f"| **{p['return_pct']:+.2f}%** (고점 {p['drawdown_from_peak_pct']:.1f}%) "
+                          f"| **{p['return_pct']:+.2f}%** ({net_txt.lstrip(' · ') + ', ' if net_txt else ''}고점 {p['drawdown_from_peak_pct']:.1f}%) "
                           f"| {p['flow_5d_eok']:+.1f}억 / {p['flow_20d_eok']:+.1f}억 "
                           f"| {p['suggested_stop_price']:,}원 (20선 {round(p['ma20']):,}) "
                           f"| {p['action_label']} |"
@@ -305,8 +314,11 @@ jobs:
                   f"- **누적 추천 원장**: 총 `{ls['total_logged_picks']}`건 기록 · 20D 채점 `{ls['evaluated_20d_count']}`건 (승률 `{hr20}`) · 60D 채점 `{ls['evaluated_60d_count']}`건 (승률 `{hr60}`)"
               )
               if val.get("oos_samples", 0) > 0:
+                  auc_part = f" · OOS AUC `{val['oos_auc']:.3f}`" if val.get("oos_auc") is not None else ""
+                  blend_w = val.get("ensemble_blend_weight")
+                  blend_part = f" · 앙상블 스텀프 `{int(round(blend_w * 100))}%`" if blend_w else ""
                   print(
-                      f"- **Walk-Forward 검증 (학습 {val['train_samples']}건 / OOS {val['oos_samples']}건)**: ML 60D 승률 `{val['ml_oos_hit_rate_60d_pct']:.1f}%` (평균 `{val['ml_oos_avg_return_60d_pct']:+.2f}%`) vs 규칙 `{val['rule_oos_hit_rate_60d_pct']:.1f}%` (평균 `{val['rule_oos_avg_return_60d_pct']:+.2f}%`) · Brier `{val['brier_score']:.3f}`"
+                      f"- **Walk-Forward 검증 (학습 {val['train_samples']}건 / OOS {val['oos_samples']}건)**: ML 60D 승률 `{val['ml_oos_hit_rate_60d_pct']:.1f}%` (평균 `{val['ml_oos_avg_return_60d_pct']:+.2f}%`) vs 규칙 `{val['rule_oos_hit_rate_60d_pct']:.1f}%` (평균 `{val['rule_oos_avg_return_60d_pct']:+.2f}%`) · Brier `{val['brier_score']:.3f}`{auc_part}{blend_part}"
                   )
               print(f"- **판정 사유**: {mm['promotion_reason']}")
               feats = [f for f in ml.get("feature_importances", []) if abs(float(f.get("weight", 0.0))) > 1e-6]
@@ -323,6 +335,18 @@ jobs:
                       for p in preds[:5]
                   )
                   print(f"- **AI 60D 상승확률 상위**: {top_preds}")
+
+          health_path = Path("data/pipeline_health.json")
+          if health_path.exists():
+              hp = json.loads(health_path.read_text(encoding="utf-8"))
+              h_badge = {"OK": "🟢 정상", "WARN": "🟡 점검 필요", "ERROR": "🔴 오류"}.get(
+                  hp.get("overall_status", "WARN"), hp.get("overall_status", "WARN")
+              )
+              print()
+              print(f"### 🩺 파이프라인 헬스 체크 ({h_badge})")
+              print(f"- **요약**: {hp.get('summary', '-')}")
+              if hp.get("alerts"):
+                  print("- **경고**: " + " / ".join(hp["alerts"]))
           PY
           cat /tmp/radar_report.md >> "$GITHUB_STEP_SUMMARY"
           cat /tmp/radar_report.md
@@ -350,6 +374,7 @@ jobs:
             data/stock_lookup.json
             data/exit_snapshot.json
             data/ml_snapshot.json
+            data/pipeline_health.json
           retention-days: 30
 
       - name: Prepare static Pages bundle
@@ -363,6 +388,7 @@ jobs:
           cp data/stock_lookup.sample.json _site/data/stock_lookup.sample.json
           cp data/exit_snapshot.sample.json _site/data/exit_snapshot.sample.json
           cp data/ml_snapshot.sample.json _site/data/ml_snapshot.sample.json
+          cp data/pipeline_health.sample.json _site/data/pipeline_health.sample.json
           if [ -f data/stock_lookup.json ]; then
             cp data/stock_lookup.json _site/data/stock_lookup.json
           fi
@@ -371,6 +397,9 @@ jobs:
           fi
           if [ -f data/ml_snapshot.json ]; then
             cp data/ml_snapshot.json _site/data/ml_snapshot.json
+          fi
+          if [ -f data/pipeline_health.json ]; then
+            cp data/pipeline_health.json _site/data/pipeline_health.json
           fi
 
       - name: Upload Pages artifact
