@@ -32,6 +32,8 @@ from .screener import (
 from .screener.stage3_flow import flow_price_divergence_detected
 from .screener.stage1_filter import evaluate_stage1, filter_stage1
 from .screener.pullback import score_pullback
+from .peak_models import PeakExitSnapshot
+from .analysis.peak_exit import build_peak_exit_snapshot as analyze_peak_exit_snapshot
 
 
 WON_PER_EOK = 100_000_000
@@ -1473,6 +1475,26 @@ def build_live_bundle(
         min_score=min_score,
         index_histories=index_histories,
     )
+    # Phase 16 consumes the same daily and investor-flow records already
+    # collected for this run. Keep the raw histories in a compact bundle view;
+    # building the peak report must not make another provider request.
+    peak_entries = [
+        {
+            "master": dict(entry["master"]),
+            "profile": dict(entry["profile"]),
+            "naver_row": dict(entry["naver_row"]),
+            "stock": dict(entry["stock"]),
+            "daily": [
+                {**row, "date": _as_date(row["date"]).isoformat()}
+                for row in entry["daily"]
+            ],
+            "flows": [
+                {"date": day.isoformat(), **dict(flow)}
+                for day, flow in sorted(entry["flows"].items())
+            ],
+        }
+        for entry in entries
+    ]
     log.info(
         "Live pipeline collected %d/%d tickers; skipped %d (%d collection failures); reference samples %d winners/%d controls; backtest periods %d",
         len(entries), len(master), len(master) - len(entries), collection_failures,
@@ -1489,6 +1511,7 @@ def build_live_bundle(
         ),
         "universe_count": len(master),
         "stocks": [entry["stock"] for entry in entries],
+        "peak_entries": peak_entries,
         "lookup_only_stocks": lookup_only_stocks,
         "reference_observations": reference_observations,
         "backtest_periods": backtest_periods,
@@ -1505,6 +1528,13 @@ def build_live_bundle(
         },
         "reference_groups": {"winners": len(winners), "controls": len(controls)},
     }
+
+
+def build_peak_exit_snapshot(
+    bundle: Mapping[str, Any], *, config: RadarConfig | None = None,
+) -> PeakExitSnapshot:
+    """Build Phase 16 from the existing live bundle without extra requests."""
+    return analyze_peak_exit_snapshot(bundle, config=config or RadarConfig.from_env())
 
 
 def build_pullback_snapshot(
