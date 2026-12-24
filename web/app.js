@@ -6,6 +6,7 @@
     selectedTicker: null,
     exitSnapshot: null,
     selectedExitTicker: null,
+    customExitHoldings: [],
     mlSnapshot: null,
     search: "",
     market: "ALL",
@@ -13,6 +14,12 @@
     twinOnly: false,
     sortBy: "total_score",
     activeTab: "radar",
+  };
+
+  const CUSTOM_EXIT_STORAGE_KEY = "k_bottom_radar_custom_exit_v1";
+  const EXIT_PRESETS = {
+    smallcap: { stop_loss_pct: -10.0, take_profit_1_pct: 20.0, take_profit_2_pct: 45.0, trailing_stop_pct: -13.0 },
+    standard: { stop_loss_pct: -8.0, take_profit_1_pct: 18.0, take_profit_2_pct: 35.0, trailing_stop_pct: -10.0 },
   };
 
   const els = {
@@ -35,6 +42,14 @@
     inspectorPanel: document.getElementById("inspector-panel"),
     exitTabBadge: document.getElementById("exit-tab-badge"),
     exitModeBar: document.getElementById("exit-mode-bar"),
+    exitAnalyzerForm: document.getElementById("exit-analyzer-form"),
+    exitQueryInput: document.getElementById("exit-query-input"),
+    exitStockDatalist: document.getElementById("exit-stock-datalist"),
+    exitBuyPriceInput: document.getElementById("exit-buy-price-input"),
+    exitBuyDateInput: document.getElementById("exit-buy-date-input"),
+    exitPresetSelect: document.getElementById("exit-preset-select"),
+    exitCopyWatchlistBtn: document.getElementById("exit-copy-watchlist-btn"),
+    exitAnalyzerFeedback: document.getElementById("exit-analyzer-feedback"),
     exitKpis: document.getElementById("exit-kpis"),
     exitTbody: document.getElementById("exit-tbody"),
     exitInspector: document.getElementById("exit-inspector"),
@@ -744,13 +759,14 @@
     const signalDefs = [
       ["stop_loss_hit", "절대 손절 이탈", "alert"],
       ["trailing_stop_hit", "트레일링 스탑 이탈", "alert"],
-      ["below_ma20", "20일선 이탈", "alert"],
+      ["below_ma20", "20일선 이탈 (-2%/2일)", "alert"],
       ["flow_reversal", "외인·기관 수급 반전", "alert"],
       ["climax_volume", "고점 거래량 폭증 음봉", "alert"],
       ["overhang_alert", "유증·CB 오버행 공시", "alert"],
       ["time_stop_hit", "시간 손절 도달", "alert"],
-      ["take_profit_1_hit", "1차 분할 익절 (+18%↑)", "profit"],
-      ["take_profit_2_hit", "2차 분할 익절 (+40%↑)", "profit"],
+      ["take_profit_1_hit", "1차 분할 익절", "profit"],
+      ["take_profit_2_hit", "2차 분할 익절", "profit"],
+      ["overheated_ma20", "단기 과열 (MA20 +25%↑)", "profit"],
     ];
 
     const signalHtml = signalDefs
@@ -815,7 +831,7 @@
       </div>
 
       <div class="section-block">
-        <div class="section-kicker"><span>매도 시그널 점검 (9개 항목)</span></div>
+        <div class="section-kicker"><span>매도 시그널 점검 (10개 항목)</span></div>
         <div class="signal-grid">${signalHtml}</div>
       </div>
 
@@ -827,32 +843,329 @@
     `;
   }
 
-  function renderExitMonitor(exitSnap) {
-    if (!exitSnap) {
-      els.exitModeBar.innerHTML = `<span>매도 시그널 스냅샷이 아직 없습니다. <code>data/watchlist.json</code>에 보유 종목을 등록해 주세요.</span>`;
-      els.exitTbody.innerHTML = `<tr><td colspan="6" class="empty-state">등록된 보유 종목이 없습니다.</td></tr>`;
-      els.exitInspector.innerHTML = `<div class="empty-state">data/watchlist.json에 종목코드와 매수가를 등록하면 매일 자동 점검됩니다.</div>`;
-      return;
+  function loadCustomExitHoldings() {
+    try {
+      const raw = localStorage.getItem(CUSTOM_EXIT_STORAGE_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch (_) {
+      return [];
+    }
+  }
+
+  function saveCustomExitHoldings(items) {
+    try {
+      localStorage.setItem(CUSTOM_EXIT_STORAGE_KEY, JSON.stringify(items));
+    } catch (_) {
+      // Ignore storage quota errors
+    }
+  }
+
+  function buildKnownStockCatalog() {
+    const map = new Map();
+    (state.snapshot?.candidates || []).forEach((c) => {
+      map.set(c.ticker, { source: "radar", data: c });
+    });
+    (state.exitSnapshot?.positions || []).forEach((p) => {
+      if (!map.has(p.ticker)) {
+        map.set(p.ticker, { source: "exit", data: p });
+      }
+    });
+    return map;
+  }
+
+  function findKnownStockByQuery(query) {
+    const q = String(query || "").trim();
+    if (!q) return null;
+    const codeMatch = q.match(/\b(\d{6})\b/);
+    const catalog = buildKnownStockCatalog();
+    if (codeMatch && catalog.has(codeMatch[1])) {
+      return catalog.get(codeMatch[1]);
+    }
+    const lower = q.toLowerCase();
+    for (const entry of catalog.values()) {
+      if (String(entry.data.name || "").toLowerCase() === lower) {
+        return entry;
+      }
+    }
+    for (const entry of catalog.values()) {
+      const hay = `${entry.data.name} ${entry.data.ticker}`.toLowerCase();
+      if (hay.includes(lower)) {
+        return entry;
+      }
+    }
+    return null;
+  }
+
+  function populateExitDatalist() {
+    if (!els.exitStockDatalist) return;
+    const catalog = buildKnownStockCatalog();
+    els.exitStockDatalist.innerHTML = [...catalog.values()]
+      .map(({ data }) => `<option value="${escapeHtml(data.name)} (${escapeHtml(data.ticker)})"></option>`)
+      .join("");
+  }
+
+  function evaluateCustomHolding(holding) {
+    const preset = EXIT_PRESETS[holding.preset] || EXIT_PRESETS.smallcap;
+    const stopLossPct = Number(holding.stop_loss_pct ?? preset.stop_loss_pct);
+    const tp1Pct = Number(holding.take_profit_1_pct ?? preset.take_profit_1_pct);
+    const tp2Pct = Number(holding.take_profit_2_pct ?? preset.take_profit_2_pct);
+    const baseTrailingPct = Number(holding.trailing_stop_pct ?? preset.trailing_stop_pct);
+    const regime = state.snapshot?.meta?.market_regime || state.exitSnapshot?.meta?.market_regime || null;
+    const effectiveTrailingPct = regime === "BEAR" ? Math.min(-3.0, baseTrailingPct + 2.0) : baseTrailingPct;
+    const avgBuy = Math.max(1, Math.round(Number(holding.avg_buy_price) || 1));
+    const buyDate = holding.buy_date || state.snapshot?.meta?.market_date || new Date().toISOString().slice(0, 10);
+    const known = findKnownStockByQuery(holding.ticker || holding.name);
+    const marketDate = state.snapshot?.meta?.market_date || new Date().toISOString().slice(0, 10);
+    const daysElapsed = Math.max(
+      0,
+      Math.round((new Date(marketDate) - new Date(buyDate)) / (1000 * 60 * 60 * 24) * (5 / 7))
+    );
+
+    if (!known) {
+      const cleanTicker = (String(holding.ticker || "").match(/\d{6}/) || ["000000"])[0];
+      const stopPrice = Math.max(1, Math.round(avgBuy * (1 + stopLossPct / 100)));
+      return {
+        ticker: cleanTicker,
+        name: holding.name || cleanTicker,
+        market: "KOSPI",
+        sector: "전 종목 정밀 분석 대기",
+        avg_buy_price: avgBuy,
+        buy_date: buyDate,
+        shares: 0,
+        holding_trading_days: daysElapsed,
+        current_price: avgBuy,
+        change_1d_pct: 0,
+        return_pct: 0,
+        peak_price_since_buy: avgBuy,
+        drawdown_from_peak_pct: 0,
+        dist_from_52w_high_pct: -20,
+        ma20: avgBuy,
+        volume_ratio_20d: 1,
+        flow_5d_eok: 0,
+        flow_20d_eok: 0,
+        suggested_stop_price: stopPrice,
+        status: "HOLD",
+        action_label: "🔎 정밀 분석 대기 (watchlist.json 등록 권장)",
+        signals: {
+          stop_loss_hit: false,
+          trailing_stop_hit: false,
+          below_ma20: false,
+          flow_reversal: false,
+          climax_volume: false,
+          overhang_alert: false,
+          time_stop_hit: false,
+          take_profit_1_hit: false,
+          take_profit_2_hit: false,
+          overheated_ma20: false,
+        },
+        reasons: [
+          "오늘 Top 20 레이더 스냅샷 바깥의 종목입니다. 상단 'watchlist.json 복사' 또는 '전 종목 정밀 분석 ↗'으로 실시간 네이버 시세·수급·OpenDART 공시를 조회하세요.",
+          `설정된 기준: 손절 ${stopLossPct}% (${formatInt(stopPrice)}원) · 1차 익절 +${tp1Pct}% · 2차 익절 +${tp2Pct}%`,
+        ],
+        notes: holding.notes || `사용자 추가 (${holding.preset === "standard" ? "중대형주" : "옵션 C 스몰캡"} 프리셋)`,
+        naver_url: `https://stock.naver.com/domestic/stock/${cleanTicker}/price`,
+        price_series: [{ date: buyDate.slice(5), close: avgBuy, ma20: avgBuy }],
+        _isCustom: true,
+        _customId: holding.id,
+      };
     }
 
-    const { meta, positions } = exitSnap;
-    const isLive = meta.data_mode === "live";
-    if (meta.exit_alert_count > 0) {
-      els.exitTabBadge.textContent = String(meta.exit_alert_count);
+    const d = known.data;
+    const currentPrice = Number(d.current_price);
+    const rawSeries = Array.isArray(d.price_series) ? d.price_series : [];
+    const closes = rawSeries.map((pt) => Number(pt.close)).filter((v) => v > 0);
+    const ma20 =
+      known.source === "exit" && Number(d.ma20) > 0
+        ? Number(d.ma20)
+        : closes.length
+          ? closes.reduce((a, b) => a + b, 0) / closes.length
+          : currentPrice;
+    const prevClose = closes.length >= 2 ? closes[closes.length - 2] : currentPrice;
+    const peakPrice = Math.max(avgBuy, currentPrice, ...(closes.slice(-Math.max(1, daysElapsed + 1))));
+    const returnPct = ((currentPrice / avgBuy) - 1) * 100;
+    const peakReturnPct = ((peakPrice / avgBuy) - 1) * 100;
+    const drawdownPct = peakPrice > 0 ? Math.min(0, ((currentPrice / peakPrice) - 1) * 100) : 0;
+    const distHighPct = Number(d.dist_from_52w_high_pct ?? -20);
+    const volRatio = Number(d.volume_ratio_20d ?? 1);
+    const chg1d = Number(d.change_1d_pct ?? 0);
+    const flow20Eok =
+      known.source === "exit"
+        ? Number(d.flow_20d_eok || 0)
+        : Number(d.flow_20d?.foreign_eok || 0) + Number(d.flow_20d?.inst_eok || 0);
+    let flow5Eok = known.source === "exit" ? Number(d.flow_5d_eok || 0) : 0;
+    if (known.source === "radar" && rawSeries.length >= 6) {
+      flow5Eok =
+        Number(rawSeries[rawSeries.length - 1].cum_smart_flow_eok || 0) -
+        Number(rawSeries[rawSeries.length - 6].cum_smart_flow_eok || 0);
+    }
+
+    const stopLossHit = returnPct <= stopLossPct;
+    const trailingStopHit = peakReturnPct >= 10.0 && drawdownPct <= effectiveTrailingPct;
+    const belowMa20 =
+      ma20 > 0 && (currentPrice <= ma20 * 0.98 || (currentPrice < ma20 && prevClose < ma20));
+    const mcap = Number(d.market_cap_eok || 0);
+    const flow5McapPct = mcap > 0 ? (flow5Eok / mcap) * 100 : 0;
+    const flowReversal = flow5Eok < 0 && flow5McapPct <= -0.3;
+    const climaxVolume = volRatio >= 3.0 && chg1d <= -2.0;
+    const overhangAlert = known.source === "exit" ? Boolean(d.signals?.overhang_alert) : false;
+    const timeStopHit = daysElapsed >= 25 && returnPct < 3.0 && flow20Eok <= 0;
+    const tp1Hit = returnPct >= tp1Pct;
+    const tp2Hit = returnPct >= tp2Pct || (returnPct >= 20.0 && distHighPct >= -8.0);
+    const overheatedMa20 = ma20 > 0 && ((currentPrice / ma20) - 1) * 100 >= 25.0;
+
+    const signals = {
+      stop_loss_hit: stopLossHit,
+      trailing_stop_hit: trailingStopHit,
+      below_ma20: belowMa20,
+      flow_reversal: flowReversal,
+      climax_volume: climaxVolume,
+      overhang_alert: overhangAlert,
+      time_stop_hit: timeStopHit,
+      take_profit_1_hit: tp1Hit,
+      take_profit_2_hit: tp2Hit,
+      overheated_ma20: overheatedMa20,
+    };
+
+    const alertLabels = [
+      ["stop_loss_hit", "절대 손절선 이탈"],
+      ["trailing_stop_hit", "트레일링 스탑 이탈"],
+      ["below_ma20", "20일선 이탈"],
+      ["flow_reversal", "수급 반전"],
+      ["climax_volume", "거래량 폭증 음봉"],
+      ["overhang_alert", "오버행 공시"],
+      ["time_stop_hit", "시간 손절"],
+    ];
+    const activeAlerts = alertLabels.filter(([k]) => signals[k]).map(([, lbl]) => lbl);
+
+    let status = "HOLD";
+    let actionLabel = "🟢 보유 유지";
+    if (activeAlerts.length > 0) {
+      status = "EXIT_ALERT";
+      actionLabel = `🔴 ${activeAlerts.slice(0, 2).join(" · ")} 경보`;
+    } else if (overheatedMa20) {
+      status = "TAKE_PROFIT";
+      actionLabel = "🟡 단기 과열 분할 익절 (MA20 +25%↑)";
+    } else if (tp2Hit) {
+      status = "TAKE_PROFIT";
+      actionLabel = "🟡 2차 분할 익절 (30% 권장)";
+    } else if (tp1Hit) {
+      status = "TAKE_PROFIT";
+      actionLabel = "🟡 1차 분할 익절 구간 (30% 권장)";
+    }
+
+    let stopPrice = Math.round(avgBuy * (1 + stopLossPct / 100));
+    if (peakReturnPct >= 12.0 || returnPct >= 12.0) {
+      stopPrice = Math.max(stopPrice, Math.round(avgBuy * 1.01));
+    }
+    if (returnPct >= tp1Pct) {
+      stopPrice = Math.max(stopPrice, avgBuy);
+    }
+    if (peakReturnPct >= 10.0) {
+      stopPrice = Math.max(
+        stopPrice,
+        Math.round(peakPrice * (1 + effectiveTrailingPct / 100)),
+        Math.round(ma20)
+      );
+    }
+    stopPrice = Math.max(1, stopPrice);
+
+    const reasons = [];
+    if (activeAlerts.length > 0) {
+      reasons.push(`경보 사유: ${activeAlerts.join(", ")} 조건이 충족되어 리스크 축소를 점검하세요.`);
+    }
+    if (overheatedMa20) {
+      const gap = (((currentPrice / ma20) - 1) * 100).toFixed(1);
+      reasons.push(`20일선 대비 +${gap}% 단기 과열 구간으로 분할 익절을 권장합니다.`);
+    }
+    if (peakReturnPct >= 12.0) {
+      reasons.push(`최고 수익률 +${peakReturnPct.toFixed(1)}% 달성으로 본전 보호(+1%, ${formatInt(Math.round(avgBuy * 1.01))}원)가 자동 적용되었습니다.`);
+    }
+    if (regime === "BEAR") {
+      reasons.push(`하락장(BEAR) 국면이 반영되어 트레일링 폭이 ${effectiveTrailingPct.toFixed(1)}%로 자동 축소되었습니다.`);
+    }
+    if (reasons.length === 0) {
+      reasons.push(`현재 수익률 ${formatSignedPct(returnPct, 2)}, 20일선 ${formatInt(Math.round(ma20))}원, 자동 방어 손절가 ${formatInt(stopPrice)}원으로 정상 보유 구간입니다.`);
+    }
+
+    const exitSeries = rawSeries.map((pt, idx) => {
+      const slice = rawSeries.slice(0, idx + 1).map((x) => Number(x.close));
+      const localMa = slice.reduce((a, b) => a + b, 0) / slice.length;
+      return {
+        date: pt.date,
+        close: Math.round(Number(pt.close)),
+        ma20: known.source === "exit" && Number(pt.ma20) > 0 ? Number(pt.ma20) : Math.round(localMa),
+      };
+    });
+
+    return {
+      ticker: d.ticker,
+      name: d.name,
+      market: d.market || "KOSPI",
+      sector: d.sector || "업종 미분류",
+      avg_buy_price: avgBuy,
+      buy_date: buyDate,
+      shares: 0,
+      holding_trading_days: daysElapsed,
+      current_price: Math.round(currentPrice),
+      change_1d_pct: chg1d,
+      return_pct: Number(returnPct.toFixed(2)),
+      peak_price_since_buy: Math.round(peakPrice),
+      drawdown_from_peak_pct: Number(drawdownPct.toFixed(2)),
+      dist_from_52w_high_pct: distHighPct,
+      ma20: Number(ma20.toFixed(2)),
+      volume_ratio_20d: volRatio,
+      flow_5d_eok: Number(flow5Eok.toFixed(2)),
+      flow_20d_eok: Number(flow20Eok.toFixed(2)),
+      suggested_stop_price: stopPrice,
+      status,
+      action_label: actionLabel,
+      signals,
+      reasons: reasons.slice(0, 4),
+      notes: holding.notes || `즉시 분석 (${holding.preset === "standard" ? "중대형주" : "옵션 C 스몰캡"} 프리셋 · 브라우저 저장)`,
+      naver_url: d.naver_url || `https://stock.naver.com/domestic/stock/${d.ticker}/price`,
+      price_series: exitSeries.length ? exitSeries : [{ date: buyDate.slice(5), close: Math.round(currentPrice), ma20: Math.round(ma20) }],
+      _isCustom: true,
+      _customId: holding.id,
+    };
+  }
+
+  function renderExitMonitor(exitSnap) {
+    populateExitDatalist();
+    const customPositions = state.customExitHoldings.map(evaluateCustomHolding);
+    const basePositions = exitSnap?.positions || [];
+    const isLive = exitSnap?.meta?.data_mode === "live";
+    const urgency = { EXIT_ALERT: 0, TAKE_PROFIT: 1, HOLD: 2 };
+    const positions = [...customPositions, ...(isLive ? basePositions : customPositions.length ? [] : basePositions)].sort(
+      (a, b) => (urgency[a.status] - urgency[b.status]) || (b.return_pct - a.return_pct)
+    );
+
+    const exitAlertCount = positions.filter((p) => p.status === "EXIT_ALERT").length;
+    const takeProfitCount = positions.filter((p) => p.status === "TAKE_PROFIT").length;
+    const holdCount = positions.filter((p) => p.status === "HOLD").length;
+    const marketDate = exitSnap?.meta?.market_date || state.snapshot?.meta?.market_date || "-";
+
+    if (exitAlertCount > 0) {
+      els.exitTabBadge.textContent = String(exitAlertCount);
       els.exitTabBadge.hidden = false;
     } else {
       els.exitTabBadge.hidden = true;
     }
 
-    els.exitModeBar.innerHTML = isLive
-      ? `<span><strong>LIVE 매도 레이더</strong> (${escapeHtml(meta.market_date)} 기준) — <code>data/watchlist.json</code> 보유 종목 자동 점검 결과입니다.</span><span class="mono">Sources: ${(meta.data_sources || []).join(" · ")}</span>`
-      : `<span><strong>SAMPLE 미리보기</strong> — 실제 보유 종목을 감시하려면 GitHub 저장소의 <code>data/watchlist.json</code>에 종목코드·매수가를 등록하세요.</span><span class="mono">exit schema v${escapeHtml(exitSnap.schema_version)}</span>`;
+    if (customPositions.length > 0 && !isLive) {
+      els.exitModeBar.innerHTML = `<span><strong>내 보유 종목 즉시 분석 모드</strong> (${escapeHtml(marketDate)} 스냅샷 기준 · ${customPositions.length}종목 저장됨) — 매일 자동 감시하려면 <code>watchlist.json 복사</code>로 저장소에 등록하세요.</span><span class="mono">Exit v2</span>`;
+    } else if (isLive) {
+      els.exitModeBar.innerHTML = `<span><strong>LIVE 매도 레이더</strong> (${escapeHtml(marketDate)} 기준) — <code>data/watchlist.json</code> 보유 종목 자동 점검 결과입니다.</span><span class="mono">Sources: ${(exitSnap.meta.data_sources || []).join(" · ")}</span>`;
+    } else {
+      els.exitModeBar.innerHTML = `<span><strong>SAMPLE 미리보기</strong> — 아래 검색란에서 보유 종목을 입력하면 즉시 매도 시그널을 분석할 수 있습니다.</span><span class="mono">exit schema v${escapeHtml(exitSnap?.schema_version || "1.0.0")}</span>`;
+    }
 
     const kpis = [
-      { label: "전체 보유 종목", value: `${meta.total_positions}개`, sub: `${meta.market_date} 종가 기준`, cls: "" },
-      { label: "🔴 청산·방어 경보", value: `${meta.exit_alert_count}개`, sub: "20일선·손절·수급·오버행", cls: "is-up" },
-      { label: "🟡 분할 익절 구간", value: `${meta.take_profit_count}개`, sub: "1차(+18%↑) · 2차(+40%↑)", cls: "" },
-      { label: "🟢 보유 유지", value: `${meta.hold_count}개`, sub: "추세·수급 정상 유지", cls: "is-pass" },
+      { label: "전체 보유 종목", value: `${positions.length}개`, sub: `${marketDate} 종가 기준`, cls: "" },
+      { label: "🔴 청산·방어 경보", value: `${exitAlertCount}개`, sub: "20일선(-2%/2일)·손절·수급·오버행", cls: "is-up" },
+      { label: "🟡 분할 익절 구간", value: `${takeProfitCount}개`, sub: "1·2차 익절 · MA20 +25% 과열", cls: "" },
+      { label: "🟢 보유 유지", value: `${holdCount}개`, sub: "추세·수급 정상 유지", cls: "is-pass" },
     ];
     els.exitKpis.innerHTML = kpis
       .map(
@@ -867,26 +1180,31 @@
       .join("");
 
     if (!positions.length) {
-      els.exitTbody.innerHTML = `<tr><td colspan="6" class="empty-state">data/watchlist.json에 등록된 보유 종목이 없습니다.</td></tr>`;
+      els.exitTbody.innerHTML = `<tr><td colspan="6" class="empty-state">위 검색란에서 보유 종목을 추가하거나 data/watchlist.json에 등록해 주세요.</td></tr>`;
       renderExitInspector(null);
       return;
     }
 
-    if (!positions.some((p) => p.ticker === state.selectedExitTicker)) {
-      state.selectedExitTicker = positions[0].ticker;
+    const selectedKey = (p) => (p._isCustom ? `custom:${p._customId}` : p.ticker);
+    if (!positions.some((p) => selectedKey(p) === state.selectedExitTicker || p.ticker === state.selectedExitTicker)) {
+      state.selectedExitTicker = selectedKey(positions[0]);
     }
 
     const shortStatus = { EXIT_ALERT: "🔴 경보", TAKE_PROFIT: "🟡 익절", HOLD: "🟢 유지" };
     els.exitTbody.innerHTML = positions
       .map((p) => {
-        const isSelected = p.ticker === state.selectedExitTicker;
+        const rowKey = selectedKey(p);
+        const isSelected = rowKey === state.selectedExitTicker || p.ticker === state.selectedExitTicker;
         const retClass = p.return_pct > 0 ? "is-up" : p.return_pct < 0 ? "is-down" : "";
         const flow5Class = p.flow_5d_eok > 0 ? "is-up" : p.flow_5d_eok < 0 ? "is-down" : "";
+        const removeBtn = p._isCustom
+          ? `<button type="button" class="exit-remove-btn" data-remove-custom="${escapeHtml(p._customId)}" title="목록에서 제거">✕</button>`
+          : "";
         return `
-          <tr class="${isSelected ? "is-selected" : ""}" data-exit-ticker="${escapeHtml(p.ticker)}">
+          <tr class="${isSelected ? "is-selected" : ""}" data-exit-ticker="${escapeHtml(rowKey)}">
             <td><span class="status-chip status-${escapeHtml(p.status)}">${shortStatus[p.status] || p.status}</span></td>
             <td>
-              <div class="stock-title"><span>${escapeHtml(p.name)}</span></div>
+              <div class="stock-title"><span>${escapeHtml(p.name)}</span>${removeBtn}</div>
               <div class="stock-sub">
                 <span class="market-badge">${escapeHtml(p.market)}</span>
                 <span class="mono">${escapeHtml(p.ticker)}</span>
@@ -914,7 +1232,9 @@
       })
       .join("");
 
-    const selected = positions.find((p) => p.ticker === state.selectedExitTicker) || positions[0];
+    const selected =
+      positions.find((p) => selectedKey(p) === state.selectedExitTicker || p.ticker === state.selectedExitTicker) ||
+      positions[0];
     renderExitInspector(selected);
   }
 
@@ -1075,11 +1395,103 @@
     });
 
     els.exitTbody.addEventListener("click", (e) => {
+      const removeBtn = e.target.closest("button[data-remove-custom]");
+      if (removeBtn) {
+        const targetId = removeBtn.dataset.removeCustom;
+        state.customExitHoldings = state.customExitHoldings.filter((h) => h.id !== targetId);
+        saveCustomExitHoldings(state.customExitHoldings);
+        renderExitMonitor(state.exitSnapshot);
+        return;
+      }
       const row = e.target.closest("tr[data-exit-ticker]");
       if (!row) return;
       state.selectedExitTicker = row.dataset.exitTicker;
       renderExitMonitor(state.exitSnapshot);
     });
+
+    if (els.exitQueryInput) {
+      els.exitQueryInput.addEventListener("change", () => {
+        const known = findKnownStockByQuery(els.exitQueryInput.value);
+        if (known && els.exitBuyPriceInput && !els.exitBuyPriceInput.value) {
+          els.exitBuyPriceInput.value = String(Math.round(Number(known.data.current_price) || 0));
+        }
+      });
+    }
+
+    if (els.exitAnalyzerForm) {
+      els.exitAnalyzerForm.addEventListener("submit", (e) => {
+        e.preventDefault();
+        const rawQuery = (els.exitQueryInput?.value || "").trim();
+        const avgBuyPrice = Math.round(Number(els.exitBuyPriceInput?.value || 0));
+        const buyDate = els.exitBuyDateInput?.value || state.snapshot?.meta?.market_date || new Date().toISOString().slice(0, 10);
+        const presetKey = els.exitPresetSelect?.value || "smallcap";
+        if (!rawQuery || !Number.isFinite(avgBuyPrice) || avgBuyPrice <= 0) return;
+
+        const known = findKnownStockByQuery(rawQuery);
+        const codeMatch = rawQuery.match(/\b(\d{6})\b/);
+        const ticker = known ? known.data.ticker : (codeMatch ? codeMatch[1] : "");
+        const name = known ? known.data.name : rawQuery.replace(/\(\d{6}\)/, "").trim();
+        const preset = EXIT_PRESETS[presetKey] || EXIT_PRESETS.smallcap;
+        const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const newHolding = {
+          id,
+          ticker,
+          name: name || ticker,
+          avg_buy_price: avgBuyPrice,
+          buy_date: buyDate,
+          preset: presetKey,
+          ...preset,
+        };
+        state.customExitHoldings = [newHolding, ...state.customExitHoldings];
+        saveCustomExitHoldings(state.customExitHoldings);
+        state.selectedExitTicker = `custom:${id}`;
+        renderExitMonitor(state.exitSnapshot);
+
+        if (els.exitAnalyzerFeedback) {
+          els.exitAnalyzerFeedback.hidden = false;
+          els.exitAnalyzerFeedback.textContent = known
+            ? `✅ ${name} (${ticker}) 매수가 ${formatInt(avgBuyPrice)}원 기준 Exit v2 매도 시그널 분석이 완료되었습니다.`
+            : `ℹ️ ${name || ticker} 종목은 오늘 Top 20 바깥 종목이라 목록에 임시 등록했습니다. 상단 'watchlist.json 복사' 또는 '전 종목 정밀 분석 ↗'으로 실시간 시세·공시를 조회하세요.`;
+        }
+        els.exitQueryInput.value = "";
+        els.exitBuyPriceInput.value = "";
+      });
+    }
+
+    if (els.exitCopyWatchlistBtn) {
+      els.exitCopyWatchlistBtn.addEventListener("click", async () => {
+        const items = state.customExitHoldings
+          .filter((h) => /^\d{6}$/.test(String(h.ticker || "")))
+          .map((h) => ({
+            ticker: h.ticker,
+            name: h.name || "",
+            avg_buy_price: h.avg_buy_price,
+            buy_date: h.buy_date,
+            shares: 0,
+            stop_loss_pct: h.stop_loss_pct,
+            take_profit_1_pct: h.take_profit_1_pct,
+            take_profit_2_pct: h.take_profit_2_pct,
+            trailing_stop_pct: h.trailing_stop_pct,
+            notes: `${h.preset === "standard" ? "중대형주" : "옵션 C 스몰캡"} 프리셋`,
+          }));
+        const payload = JSON.stringify({ schema_version: "1.0.0", positions: items }, null, 2);
+        try {
+          await navigator.clipboard.writeText(payload);
+          if (els.exitAnalyzerFeedback) {
+            els.exitAnalyzerFeedback.hidden = false;
+            els.exitAnalyzerFeedback.textContent =
+              items.length > 0
+                ? `📋 ${items.length}개 보유 종목의 data/watchlist.json을 클립보드에 복사했습니다. GitHub 저장소 data/watchlist.json에 붙여넣으면 매일 16:30 KST 자동 감시됩니다.`
+                : "ℹ️ 먼저 6자리 종목코드가 포함된 보유 종목을 1개 이상 추가한 뒤 복사해 주세요.";
+          }
+        } catch (_) {
+          if (els.exitAnalyzerFeedback) {
+            els.exitAnalyzerFeedback.hidden = false;
+            els.exitAnalyzerFeedback.textContent = `클립보드 복사가 제한되었습니다. 아래 JSON을 data/watchlist.json에 저장하세요: ${payload}`;
+          }
+        }
+      });
+    }
 
     els.searchInput.addEventListener("input", (e) => {
       state.search = e.target.value;
@@ -1119,6 +1531,10 @@
   }
 
   async function init() {
+    state.customExitHoldings = loadCustomExitHoldings();
+    if (els.exitBuyDateInput && !els.exitBuyDateInput.value) {
+      els.exitBuyDateInput.value = new Date().toISOString().slice(0, 10);
+    }
     bindEvents();
     try {
       const [{ data }, exitLoaded, mlLoaded] = await Promise.all([
@@ -1129,6 +1545,9 @@
       state.snapshot = data;
       state.exitSnapshot = exitLoaded?.data || null;
       state.mlSnapshot = mlLoaded?.data || null;
+      if (els.exitBuyDateInput && data?.meta?.market_date) {
+        els.exitBuyDateInput.value = data.meta.market_date;
+      }
       renderHeaderAndBanner(data);
       renderFunnel(data);
       renderCandidatesTable();
