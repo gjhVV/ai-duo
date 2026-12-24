@@ -106,7 +106,7 @@ jobs:
           INPUT_DISABLE_DART: ${{ inputs.disable_dart }}
         run: |
           export RADAR_MIN_MARKET_CAP_EOK="${INPUT_MIN_MARKET_CAP:-300}"
-          ARGS=("--live" "--output" "data/radar_snapshot.json")
+          ARGS=("--live" "--output" "data/radar_snapshot.json" "--lookup-output" "data/stock_lookup.json")
           MARKETS_VAL="${INPUT_MARKETS:-KOSPI,KOSDAQ}"
           ARGS+=("--markets" "$MARKETS_VAL")
           MAX_VAL="${INPUT_MAX_STOCKS:-all}"
@@ -124,6 +124,7 @@ jobs:
           fi
           python -m k_bottom_radar run "${ARGS[@]}"
           python -m k_bottom_radar validate --input data/radar_snapshot.json
+          python -m k_bottom_radar validate-lookup --input data/stock_lookup.json
 
       - name: Run Exit Monitor (when data/watchlist.json exists)
         env:
@@ -218,6 +219,13 @@ jobs:
           print(
               f"- **워크포워드 백테스트**: 20일 승률 `{bt['hit_rate_20d_pct']}%` · 60일 승률 `{bt['hit_rate_60d_pct']}%` · 60일 평균 `{bt['avg_return_60d_pct']:+.1f}%` (KOSPI `{bt['kospi_benchmark_60d_pct']:+.1f}%`, MDD `{bt['max_drawdown_pct']:.1f}%`)"
           )
+          lookup_path = Path("data/stock_lookup.json")
+          if lookup_path.exists():
+              lk = json.loads(lookup_path.read_text(encoding="utf-8"))
+              lk_count = int(lk.get("meta", {}).get("total_stocks", len(lk.get("stocks", []))))
+              print(
+                  f"- **전 종목 즉시 조회 인덱스**: `{lk_count:,}`종목 갱신 완료 ([대시보드 🔍 종목 조회·진단](https://gjhvv.github.io/ai-duo/))"
+              )
           print()
 
           if not candidates:
@@ -339,6 +347,7 @@ jobs:
           name: radar-snapshot
           path: |
             data/radar_snapshot.json
+            data/stock_lookup.json
             data/exit_snapshot.json
             data/ml_snapshot.json
           retention-days: 30
@@ -351,8 +360,12 @@ jobs:
           cp -r web/* _site/
           cp data/radar_snapshot.json _site/data/radar_snapshot.json
           cp data/radar_snapshot.sample.json _site/data/radar_snapshot.sample.json
+          cp data/stock_lookup.sample.json _site/data/stock_lookup.sample.json
           cp data/exit_snapshot.sample.json _site/data/exit_snapshot.sample.json
           cp data/ml_snapshot.sample.json _site/data/ml_snapshot.sample.json
+          if [ -f data/stock_lookup.json ]; then
+            cp data/stock_lookup.json _site/data/stock_lookup.json
+          fi
           if [ -f data/exit_snapshot.json ]; then
             cp data/exit_snapshot.json _site/data/exit_snapshot.json
           fi

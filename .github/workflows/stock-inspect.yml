@@ -1,0 +1,143 @@
+name: Stock Live Inspect (1-Stock Diagnosis)
+
+on:
+  workflow_dispatch:
+    inputs:
+      query:
+        description: "종목명 또는 6자리 코드 (예: 삼성전자, SK하이닉스, 005930)"
+        required: true
+        type: string
+      market_date:
+        description: "기준 거래일 YYYY-MM-DD (비워두면 실시간 최신)"
+        required: false
+        default: ""
+        type: string
+      disable_dart:
+        description: "OpenDART 공시 조회 비활성화 여부"
+        required: false
+        default: false
+        type: boolean
+      post_to_issue:
+        description: "분석 결과를 모바일 리포트(Issue #23) 댓글로도 남길지 여부"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  inspect:
+    name: Diagnose Single Stock Live
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install -e .
+
+      - name: Determine cache week key
+        id: cache_keys
+        run: echo "week=$(date -u +%Y-W%V)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore market data cache
+        uses: actions/cache@v4
+        with:
+          path: data/cache
+          key: radar-cache-${{ steps.cache_keys.outputs.week }}-inspect-${{ github.run_id }}
+          restore-keys: |
+            radar-cache-${{ steps.cache_keys.outputs.week }}-
+            radar-cache-
+
+      - name: Run live 1-stock 4-stage diagnosis
+        env:
+          OPENDART_API_KEY: ${{ secrets.OPENDART_API_KEY }}
+          INPUT_QUERY: ${{ inputs.query }}
+          INPUT_MARKET_DATE: ${{ inputs.market_date }}
+          INPUT_DISABLE_DART: ${{ inputs.disable_dart }}
+        run: |
+          INSPECT_ARGS=("--query" "$INPUT_QUERY" "--cache-dir" "data/cache" "--output" "/tmp/stock_inspect.json")
+          if [ -n "$INPUT_MARKET_DATE" ]; then
+            INSPECT_ARGS+=("--date" "$INPUT_MARKET_DATE")
+          fi
+          if [ "$INPUT_DISABLE_DART" = "true" ]; then
+            INSPECT_ARGS+=("--disable-dart")
+          fi
+          python -m k_bottom_radar inspect "${INSPECT_ARGS[@]}"
+          python -m k_bottom_radar validate-lookup --input /tmp/stock_inspect.json
+
+      - name: Build Markdown summary
+        run: |
+          python - <<'PY' > /tmp/stock_inspect_report.md
+          import json
+          from pathlib import Path
+
+          snap = json.loads(Path("/tmp/stock_inspect.json").read_text(encoding="utf-8"))
+          meta = snap["meta"]
+          s = snap["stocks"][0]
+          status_map = {
+              "TOP_CANDIDATE": "🏆 Top 20 선정",
+              "STAGE1_FAILED": "🚫 1단계 지뢰 탈락",
+              "CUTOFF_LOW_HIGH": "📈 바닥권 이격 초과",
+              "CUTOFF_FLOW": "💧 외인·기관 수급 부재",
+              "CUTOFF_SCORE": "⚖️ 점수 컷오프 미달",
+              "SECTOR_CAPPED": "🧩 동일 업종 분산 캡",
+              "RANK_OUTSIDE_TOP20": "✅ 개별 기준 충족 (단일 조회)",
+          }
+          regime_map = {"BULL": "🟢 상승장", "NEUTRAL": "🟡 횡보장", "BEAR": "🔴 하락장 방어"}
+          regime_txt = regime_map.get(meta.get("market_regime"), meta.get("market_regime", "-"))
+          rs = s.get("relative_strength_20d_pct")
+          rs_txt = f"{rs:+.1f}%p" if rs is not None else "-"
+          f20 = s["flow_20d"]
+          fund = s["fundamentals"]
+          sc = s["scores"]
+          per_txt = f"{fund['per']:.1f}" if fund.get("per") is not None else "-"
+          pbr_txt = f"{fund['pbr']:.2f}" if fund.get("pbr") is not None else "-"
+          roe_txt = f"{fund['roe_pct']:.1f}%" if fund.get("roe_pct") is not None else "-"
+          debt_txt = f"{fund['debt_ratio_pct']:.1f}%" if fund.get("debt_ratio_pct") is not None else "-"
+          opm_txt = f"{fund['op_margin_pct']:.1f}%" if fund.get("op_margin_pct") is not None else "-"
+
+          print(f"### 🔍 단일 종목 실시간 4단계 정밀 진단 ({meta['market_date']})")
+          print()
+          print(f"- **종목**: [{s['name']}]({s['naver_url']}) (`{s['ticker']}`) · {s['market']} · {s['sector']} · 시장 국면 `{regime_txt}` (컷오프 `{meta['effective_min_score']:.0f}점`)")
+          print(f"- **판정**: **{status_map.get(s['selection_status'], s['selection_status'])}** — {s['selection_summary']}")
+          print(f"- **4단계 점수**: 종합 **`{s['total_score']:.1f}점` ({s['grade']}등급)** · 가격 `{sc['stage2_price']:.1f}` · 수급 `{sc['stage3_flow']:.1f}` · 촉매 `{sc['stage4_catalyst']:.1f}`")
+          print(f"- **시세/위치**: 현재가 `{s['current_price']:,}원` (`{s['change_1d_pct']:+.2f}%`) · 시총 `{s['market_cap_eok']:,}억` · 20D 평균 거래대금 `{s['avg_value_20d_eok']:,.1f}억`")
+          print(f"- **차트/상대강도**: 52주 저점 대비 `{s['dist_from_52w_low_pct']:+.1f}%` · 고점 대비 `{s['dist_from_52w_high_pct']:+.1f}%` · 20일선 `{round(s['ma20']):,}원` · 20D RS `{rs_txt}` · 거래량 `{s['volume_ratio_20d']:.2f}x`")
+          print(f"- **수급 (외인/기관)**: 20D 외인 `{f20['foreign_eok']:+.1f}억` · 기관 `{f20['inst_eok']:+.1f}억` (시총비 `{f20['smart_money_mcap_pct']:+.2f}%`, 쌍끌이 `{f20['twin_buy_days']}일`) · 5D 합산 `{s['smart_money_5d_eok']:+.1f}억`")
+          print(f"- **재무 요약**: PER `{per_txt}` · PBR `{pbr_txt}` · ROE `{roe_txt}` · 부채비율 `{debt_txt}` · 영업이익률 `{opm_txt}` · `{fund.get('turnaround_label', '-')}`")
+          if s.get("evidence_reasons"):
+              print("- **긍정 근거**:")
+              for r in s["evidence_reasons"]:
+                  print(f"  - {r}")
+          risks = list(dict.fromkeys([*s.get("stage1_failed_reasons", []), *s.get("risk_notes", [])]))
+          if risks:
+              print("- **지뢰 / 주의 리스크**:")
+              for r in risks:
+                  print(f"  - {r}")
+          PY
+          cat /tmp/stock_inspect_report.md >> "$GITHUB_STEP_SUMMARY"
+          cat /tmp/stock_inspect_report.md
+
+      - name: Post report to mobile Issue #23 (optional)
+        if: inputs.post_to_issue == true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ISSUE_NUM=$(gh issue list --label "daily-report" --state open --limit 1 --json number --jq '.[0].number // empty')
+          if [ -n "$ISSUE_NUM" ]; then
+            gh issue comment "$ISSUE_NUM" --body-file /tmp/stock_inspect_report.md
+          fi
