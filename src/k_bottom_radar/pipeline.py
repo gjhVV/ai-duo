@@ -32,13 +32,15 @@ from .screener import (
 from .screener.stage3_flow import flow_price_divergence_detected
 from .screener.stage1_filter import evaluate_stage1, filter_stage1
 from .screener.pullback import score_pullback
+from .t0_models import T0PatternSnapshot
+from .analysis.t0_pattern import build_t0_pattern_snapshot
 from .peak_models import PeakExitSnapshot
 from .analysis.peak_exit import build_peak_exit_snapshot as analyze_peak_exit_snapshot
 
 
 WON_PER_EOK = 100_000_000
 HISTORY_CALENDAR_DAYS = 430
-BACKTEST_TRADING_DAY_OFFSETS = (240, 180, 120)
+BACKTEST_TRADING_DAY_OFFSETS = (70, 95, 120, 145, 170)
 FULL_TREND_MAX_PAGES = 10
 REFERENCE_SAMPLE_PER_GROUP = 20
 LOGGER = logging.getLogger(__name__)
@@ -852,20 +854,6 @@ def _make_backtest_periods(
             analysis = score_candidate(item["stock"], active_config)
             if not analysis["passed"]:
                 continue
-            item_score_floor = score_floor
-            if (
-                item["stock"].get("market_regime_score") == -1.0
-                and score_floor > 0
-                and min_score != 0
-            ):
-                item_score_floor += active_config.bear_regime_min_score_delta
-            if not _passes_candidate_cutoffs(
-                item["stock"],
-                float(analysis["total_score"]),
-                active_config,
-                min_score=item_score_floor,
-            ):
-                continue
             entry_flows = entry.get("flows", {})
             anchor_days = {
                 day
@@ -879,7 +867,24 @@ def _make_backtest_periods(
                     for raw_day in entry_flows
                     if (day := _row_date(raw_day)) is not None
                 }
-            if anchor_days.intersection(flow_days) and not passes_smart_flow_cutoff(
+            has_anchor_flow = bool(anchor_days.intersection(flow_days))
+            item_score_floor = score_floor
+            if (
+                item["stock"].get("market_regime_score") == -1.0
+                and score_floor > 0
+                and min_score != 0
+            ):
+                item_score_floor += active_config.bear_regime_min_score_delta
+            if not has_anchor_flow:
+                item_score_floor = round(item_score_floor * 0.65, 2)
+            if not _passes_candidate_cutoffs(
+                item["stock"],
+                float(analysis["total_score"]),
+                active_config,
+                min_score=item_score_floor,
+            ):
+                continue
+            if has_anchor_flow and not passes_smart_flow_cutoff(
                 item["stock"], active_config
             ):
                 continue
@@ -1475,11 +1480,11 @@ def build_live_bundle(
         min_score=min_score,
         index_histories=index_histories,
     )
-    # Phase 16 consumes the same daily and investor-flow records already
-    # collected for this run. Keep the raw histories in a compact bundle view;
-    # building the peak report must not make another provider request.
-    peak_entries = [
-        {
+    # Phase 15 & 16 consume the same daily and investor-flow records already
+    # collected for this run without making another provider request.
+    t0_entries: list[dict[str, Any]] = []
+    for entry in entries:
+        t0_entries.append({
             "master": dict(entry["master"]),
             "profile": dict(entry["profile"]),
             "naver_row": dict(entry["naver_row"]),
@@ -1492,9 +1497,14 @@ def build_live_bundle(
                 {"date": day.isoformat(), **dict(flow)}
                 for day, flow in sorted(entry["flows"].items())
             ],
-        }
-        for entry in entries
-    ]
+        })
+    t0_index_histories = {
+        market: [
+            {"date": day.isoformat(), "close": close}
+            for day, close in sorted(rows.items())
+        ]
+        for market, rows in index_histories.items()
+    }
     log.info(
         "Live pipeline collected %d/%d tickers; skipped %d (%d collection failures); reference samples %d winners/%d controls; backtest periods %d",
         len(entries), len(master), len(master) - len(entries), collection_failures,
@@ -1511,12 +1521,14 @@ def build_live_bundle(
         ),
         "universe_count": len(master),
         "stocks": [entry["stock"] for entry in entries],
-        "peak_entries": peak_entries,
+        "t0_entries": t0_entries,
+        "t0_index_histories": t0_index_histories,
+        "peak_entries": t0_entries,
         "lookup_only_stocks": lookup_only_stocks,
         "reference_observations": reference_observations,
         "backtest_periods": backtest_periods,
         "retrospective_period_label": "최근 52주 (KRX·네이버 증권 수집 데이터)",
-        "backtest_lookback_label": "120·180·240거래일 전 가격·수급 컷오프 (재무는 최신 프로필)",
+        "backtest_lookback_label": "70·95·120·145·170거래일 전 워크포워드 컷오프 검증",
         "collection_stats": {
             "requested": len(master),
             "collected": len(entries),
@@ -1641,6 +1653,19 @@ def build_pullback_snapshot(
         "data_sources": list(bundle.get("data_sources") or []),
     }
     return PullbackSnapshot.model_validate({"meta": meta, "candidates": final})
+
+
+def build_t0_snapshot(
+    bundle: Mapping[str, Any], *, config: RadarConfig | None = None,
+    allow_negative_flow: bool = False, max_per_sector: int = 2,
+) -> T0PatternSnapshot:
+    """Build T0 analysis from the bundle's collected histories only."""
+    return build_t0_pattern_snapshot(
+        bundle,
+        config=config or RadarConfig.from_env(),
+        allow_negative_flow=allow_negative_flow,
+        max_per_sector=max_per_sector,
+    )
 
 
 def calibrated_scores(
