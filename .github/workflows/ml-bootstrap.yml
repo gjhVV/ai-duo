@@ -88,6 +88,7 @@ jobs:
           path: data/cache
           key: radar-cache-${{ steps.cache_keys.outputs.week }}-boot-${{ steps.cache_keys.outputs.run_id }}
           restore-keys: |
+            radar-cache-${{ steps.cache_keys.outputs.week }}-boot-
             radar-cache-${{ steps.cache_keys.outputs.week }}-
             radar-cache-
 
