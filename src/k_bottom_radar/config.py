@@ -12,6 +12,15 @@ def _env_float(name: str, default: float) -> float:
     return default if value is None else float(value)
 
 
+def _env_optional_float(name: str, default: float | None) -> float | None:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    if value.strip().lower() in {"", "none", "null", "off", "disabled"}:
+        return None
+    return float(value)
+
+
 def _env_int(name: str, default: int) -> int:
     value = os.getenv(name)
     return default if value is None else int(value)
@@ -55,6 +64,7 @@ class RadarConfig:
     stage4_earnings_yoy_growth_min_pct: float = 20.0
     stage4_weight: float = 35.0
     min_candidate_score: float = 50.0
+    min_candidate_rs_20d_pct: float | None = -15.0
     max_candidate_low_distance_pct: float = 35.0
     max_candidate_high_distance_pct: float = -15.0
     max_candidates_per_sector: int = 3
@@ -92,6 +102,9 @@ class RadarConfig:
             ),
             stage4_weight=_env_float("RADAR_STAGE4_WEIGHT", 35.0),
             min_candidate_score=_env_float("RADAR_MIN_CANDIDATE_SCORE", 50.0),
+            min_candidate_rs_20d_pct=_env_optional_float(
+                "RADAR_MIN_CANDIDATE_RS_20D_PCT", -15.0
+            ),
             max_candidate_low_distance_pct=_env_float(
                 "RADAR_MAX_CANDIDATE_LOW_DISTANCE_PCT", 35.0
             ),

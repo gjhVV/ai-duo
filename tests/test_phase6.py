@@ -114,10 +114,10 @@ def test_stage2_relative_strength_adds_trend_support_within_cap() -> None:
         "dist_from_52w_low_pct": 40, "dist_from_52w_high_pct": -40,
         "relative_strength_20d_pct": 3.0,
     })
-    assert weak_rs.details["trend_reversal"] == 4.0
-    assert strong_rs.details["trend_reversal"] == 5.0
+    assert weak_rs.details["trend_reversal"] == 5.0
+    assert strong_rs.details["trend_reversal"] == 6.0
     assert strong_rs.maximum == 30.0
-    assert "초과강세" in " ".join(strong_rs.evidence)
+    assert "상대강도 강세" in " ".join(strong_rs.evidence)
 
 
 def test_old_twelve_feature_rows_load_and_old_champion_is_ignored(tmp_path: Path) -> None:

@@ -85,6 +85,11 @@ def _build_snapshot(
         or active_config.bear_regime_min_score_delta < 0
     ):
         raise ValueError("bear_regime_min_score_delta must be finite and non-negative")
+    if (
+        active_config.min_candidate_rs_20d_pct is not None
+        and not math.isfinite(active_config.min_candidate_rs_20d_pct)
+    ):
+        raise ValueError("min_candidate_rs_20d_pct must be finite or None")
     base_min_score = active_config.min_candidate_score if min_score is None else min_score
     market_regime = bundle.get("market_regime")
     if market_regime not in {"BULL", "NEUTRAL", "BEAR"}:
@@ -195,6 +200,7 @@ def run_command(
     cache_dir: Path | None = None,
     source: str = "auto",
     min_score: float | None = None,
+    min_rs: float | None = None,
     disable_dart: bool = False,
     allow_negative_flow: bool = False,
     max_per_sector: int | None = None,
@@ -210,6 +216,8 @@ def run_command(
     """
     if min_score is not None and (not math.isfinite(min_score) or min_score < 0):
         raise ValueError("min_score must be a finite number greater than or equal to zero")
+    if min_rs is not None and not math.isfinite(min_rs):
+        raise ValueError("min_rs must be finite when provided")
     if workers < 1:
         raise ValueError("workers must be positive")
     if min_price is not None and min_price < 0:
@@ -223,6 +231,8 @@ def run_command(
         active_config = replace(active_config, require_positive_smart_flow=False)
     if min_price is not None:
         active_config = replace(active_config, min_price_won=min_price)
+    if min_rs is not None:
+        active_config = replace(active_config, min_candidate_rs_20d_pct=min_rs)
     bundle = None
     if lookup_output is not None and output_path.resolve() == lookup_output.resolve():
         raise ValueError("--output and --lookup-output must be different paths")
@@ -468,6 +478,10 @@ def build_parser() -> argparse.ArgumentParser:
         default=RadarConfig.from_env().min_candidate_score,
         help="minimum final candidate score; 0 disables the score cutoff",
     )
+    run_parser.add_argument(
+        "--min-rs", type=float, default=None,
+        help="minimum 20D relative strength in percentage points (default: RADAR_MIN_CANDIDATE_RS_20D_PCT)",
+    )
     run_parser.add_argument("--cache-dir", type=Path, help="live response cache directory")
     run_parser.add_argument(
         "--source", choices=("auto", "naver", "krx"), default="auto",
@@ -598,6 +612,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 cache_dir=args.cache_dir,
                 source=args.source,
                 min_score=args.min_score,
+                min_rs=args.min_rs,
                 disable_dart=args.disable_dart,
                 allow_negative_flow=args.allow_negative_flow,
                 max_per_sector=args.max_per_sector,

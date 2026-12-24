@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
+import json
 import logging
 import math
 import os
@@ -147,6 +148,81 @@ def _market_cap_eok(daily: Sequence[Mapping[str, Any]], naver_row: Mapping[str, 
     # Naver's list API returns market value in 억 on some endpoints and won on
     # others. Large won values are unambiguous; smaller values are already 억.
     return fallback / WON_PER_EOK if fallback >= WON_PER_EOK else fallback
+
+
+def _lookup_only_payload(
+    master_row: Mapping[str, Any],
+    naver_row: Mapping[str, Any],
+    reasons: Sequence[str],
+    *,
+    daily: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any] | None:
+    """Build a no-extra-request lookup row from already collected listing data."""
+    listing = {**master_row, **naver_row}
+    ticker = normalize_ticker_code(listing.get("ticker"))
+    name = str(listing.get("name") or ticker)
+    market = str(listing.get("market") or "KOSPI").upper()
+    sector = str(listing.get("sector") or "업종 미분류").strip() or "업종 미분류"
+    bars = list(daily or [])
+    current_price = (
+        _finite(bars[-1].get("close"), 0.0)
+        if bars else _finite(listing.get("current_price"), 0.0)
+    ) or 0.0
+    if current_price <= 0:
+        return None
+    market_cap_eok = max(0.0, _market_cap_eok(bars, listing))
+    avg_value_20d_eok = 0.0
+    volume_ratio_20d = 0.0
+    ma20 = 0.0
+    low_distance = 0.0
+    high_distance = 0.0
+    recent_closes: list[int] = []
+    change_1d_pct = _finite(listing.get("change_1d_pct"), 0.0) or 0.0
+    if bars:
+        trailing = bars[-20:]
+        avg_value_20d_eok = max(
+            0.0,
+            sum(max(0.0, _finite(row.get("trading_value"), 0.0) or 0.0) for row in trailing)
+            / len(trailing) / WON_PER_EOK,
+        )
+        volume_ratio_20d = max(0.0, _rolling_volume_ratio(bars, len(bars) - 1))
+        ma20 = sum(max(0.0, _finite(row.get("close"), 0.0) or 0.0) for row in trailing) / len(trailing)
+        recent = bars[-252:]
+        low = min(max(0.0, _finite(row.get("low"), 0.0) or 0.0) for row in recent)
+        high = max(max(0.0, _finite(row.get("high"), 0.0) or 0.0) for row in recent)
+        if low > 0:
+            low_distance = (current_price / low - 1) * 100
+        if high > 0:
+            high_distance = (current_price / high - 1) * 100
+        if len(bars) > 1:
+            previous_close = _finite(bars[-2].get("close"), 0.0) or 0.0
+            if previous_close > 0:
+                change_1d_pct = (current_price / previous_close - 1) * 100
+        recent_closes = [
+            int(round(_finite(row.get("close"), 0.0) or 0.0))
+            for row in bars[-20:]
+            if (_finite(row.get("close"), 0.0) or 0.0) > 0
+        ]
+    payload: dict[str, Any] = {
+        "ticker": str(ticker),
+        "name": name,
+        "market": market,
+        "sector": sector,
+        "current_price": max(1, int(round(current_price))),
+        "change_1d_pct": change_1d_pct,
+        "market_cap_eok": int(round(market_cap_eok)),
+        "avg_value_20d_eok": avg_value_20d_eok,
+        "dist_from_52w_low_pct": low_distance,
+        "dist_from_52w_high_pct": high_distance,
+        "volume_ratio_20d": volume_ratio_20d,
+        "ma20": ma20,
+        "relative_strength_20d_pct": None,
+        "stage1_failed_reasons": [str(reason) for reason in reasons if str(reason).strip()],
+        "recent_closes": recent_closes,
+    }
+    if bars:
+        payload["_daily_for_rs"] = bars
+    return payload
 
 
 def _rolling_volume_ratio(rows: Sequence[Mapping[str, Any]], index: int) -> float:
@@ -524,6 +600,23 @@ def _relative_52w_position(stock: Mapping[str, Any]) -> float:
     return min(100.0, max(0.0, (price - low) / (high - low) * 100.0))
 
 
+def _passes_low_high_cutoffs(stock: Mapping[str, Any], config: RadarConfig) -> bool:
+    low_distance = _finite(stock.get("dist_from_52w_low_pct"))
+    high_distance = _finite(stock.get("dist_from_52w_high_pct"))
+    return bool(
+        low_distance is not None
+        and 0 <= low_distance <= config.max_candidate_low_distance_pct
+        and high_distance is not None
+        and high_distance <= config.max_candidate_high_distance_pct
+    )
+
+
+def _passes_rs_cutoff(stock: Mapping[str, Any], config: RadarConfig) -> bool:
+    floor = config.min_candidate_rs_20d_pct
+    relative_strength = _finite(stock.get("relative_strength_20d_pct"))
+    return floor is None or relative_strength is None or relative_strength >= floor
+
+
 def _passes_candidate_cutoffs(
     stock: Mapping[str, Any],
     total_score: float,
@@ -535,14 +628,7 @@ def _passes_candidate_cutoffs(
     score_floor = config.min_candidate_score if min_score is None else min_score
     if not math.isfinite(total_score) or (score_floor > 0 and total_score < score_floor):
         return False
-    low_distance = _finite(stock.get("dist_from_52w_low_pct"))
-    high_distance = _finite(stock.get("dist_from_52w_high_pct"))
-    return bool(
-        low_distance is not None
-        and 0 <= low_distance <= config.max_candidate_low_distance_pct
-        and high_distance is not None
-        and high_distance <= config.max_candidate_high_distance_pct
-    )
+    return _passes_low_high_cutoffs(stock, config) and _passes_rs_cutoff(stock, config)
 
 
 def _smart_money_flow_totals(stock: Mapping[str, Any]) -> tuple[float, float]:
@@ -921,6 +1007,11 @@ def build_live_bundle(
         or active_config.bear_regime_min_score_delta < 0
     ):
         raise ValueError("bear_regime_min_score_delta must be finite and non-negative")
+    if (
+        active_config.min_candidate_rs_20d_pct is not None
+        and not math.isfinite(active_config.min_candidate_rs_20d_pct)
+    ):
+        raise ValueError("min_candidate_rs_20d_pct must be finite or None")
     if source == "auto":
         has_krx_credentials = bool(
             (os.getenv("KRX_ID") or "").strip() and (os.getenv("KRX_PW") or "").strip()
@@ -1015,7 +1106,9 @@ def build_live_bundle(
         raise ValueError(f"the selected markets contain no {source.upper()} listings")
 
     if source == "naver":
-        naver_by_ticker = {str(row["ticker"]).zfill(6): row for row in master}
+        naver_by_ticker = {
+            str(row["ticker"]).strip().upper().zfill(6): row for row in master
+        }
     else:
         naver_by_ticker: dict[str, dict[str, Any]] = {}
         allocations = _market_allocations(selected_markets, max_stocks)
@@ -1029,7 +1122,7 @@ def build_live_bundle(
                     listing_options["max_pages"] = max(1, math.ceil(per_market_limit / 100))
                 for row in naver.get_market_stocks(market, **listing_options):
                     if isinstance(row, Mapping) and row.get("ticker"):
-                        naver_by_ticker[str(row["ticker"]).zfill(6)] = dict(row)
+                        naver_by_ticker[str(row["ticker"]).strip().upper().zfill(6)] = dict(row)
             except Exception as exc:
                 log.warning("Naver %s market listing collection failed: %s", market, exc)
     primary = krx if source == "krx" else naver
@@ -1041,8 +1134,9 @@ def build_live_bundle(
     )
     exclusions = {key: 0 for key in exclusion_keys}
     preselected_master: list[dict[str, Any]] = []
+    lookup_only_stocks: list[dict[str, Any]] = []
     for master_row in master:
-        ticker = str(master_row.get("ticker", "")).zfill(6)
+        ticker = str(master_row.get("ticker", "")).strip().upper().zfill(6)
         naver_row = naver_by_ticker.get(ticker, {})
         listing = {**master_row, **naver_row}
         name = str(master_row.get("name") or naver_row.get("name") or ticker)
@@ -1056,7 +1150,17 @@ def build_live_bundle(
         undersized = has_market_cap and market_cap < active_config.min_market_cap_eok
         if undersized:
             exclusions["market_cap_ok"] += 1
-        if not common_stock or undersized:
+        failed_reasons: list[str] = []
+        if not common_stock:
+            failed_reasons.append("보통주 외 종목(우선주·ETF·스팩·리츠 등)")
+        if undersized:
+            failed_reasons.append(
+                f"시가총액 {market_cap:.0f}억 원으로 최소 기준({active_config.min_market_cap_eok}억 원) 미만"
+            )
+        if failed_reasons:
+            lookup_only = _lookup_only_payload(master_row, naver_row, failed_reasons)
+            if lookup_only is not None:
+                lookup_only_stocks.append(lookup_only)
             continue
         preselected_master.append(master_row)
 
@@ -1072,8 +1176,8 @@ def build_live_bundle(
 
     def collect_one(
         master_row: dict[str, Any],
-    ) -> tuple[dict[str, Any] | None, tuple[str, ...], str | None, int]:
-        ticker = str(master_row.get("ticker", "")).zfill(6)
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, tuple[str, ...], str | None, int]:
+        ticker = str(master_row.get("ticker", "")).strip().upper().zfill(6)
         naver_row = naver_by_ticker.get(ticker, {})
         try:
             daily = _daily_rows(primary.get_daily_market_data(ticker, start_day, end_day))
@@ -1091,7 +1195,17 @@ def build_live_bundle(
             if float(daily[-1]["volume"]) <= 0:
                 early_rejections.append("normal_listing")
             if early_rejections:
-                return None, tuple(early_rejections), None, 0
+                reasons: list[str] = []
+                if "liquidity_ok" in early_rejections:
+                    reasons.append(
+                        f"20일 평균 거래대금 {average_value_eok:.1f}억 원으로 최소 유동성({active_config.min_avg_value_20d_eok:g}억 원) 미달"
+                    )
+                if "normal_listing" in early_rejections:
+                    reasons.append("최근 거래량 0(거래정지 가능)")
+                lookup_only = _lookup_only_payload(
+                    master_row, naver_row, reasons, daily=daily
+                )
+                return None, lookup_only, tuple(early_rejections), None, 0
 
             if source == "naver":
                 trend_pages = FULL_TREND_MAX_PAGES if full_history else 1
@@ -1165,12 +1279,13 @@ def build_live_bundle(
                     "naver_row": feature_naver_row,
                     "stock": stock,
                 },
+                None,
                 (),
                 None,
                 dart_failures,
             )
         except Exception as exc:
-            return None, (), str(exc), 0
+            return None, None, (), str(exc), 0
 
     if workers == 1:
         results = [collect_one(master_row) for master_row in preselected_master]
@@ -1180,14 +1295,23 @@ def build_live_bundle(
     entries: list[dict[str, Any]] = []
     collection_failures = 0
     dart_failures = 0
-    for master_row, (entry, early_rejections, failure, dart_error_count) in zip(preselected_master, results):
-        ticker = str(master_row.get("ticker", "")).zfill(6)
+    for master_row, (entry, lookup_only, early_rejections, failure, dart_error_count) in zip(preselected_master, results):
+        ticker = str(master_row.get("ticker", "")).strip().upper().zfill(6)
         dart_failures += dart_error_count
+        if lookup_only is not None:
+            lookup_only_stocks.append(lookup_only)
         for key in early_rejections:
             exclusions[key] += 1
         if failure:
             collection_failures += 1
             log.warning("Skipping %s (%s): %s", ticker, master_row.get("name", "unknown"), failure)
+            fallback = _lookup_only_payload(
+                master_row,
+                naver_by_ticker.get(ticker, {}),
+                [f"시세·피처 수집 실패: {failure}"],
+            )
+            if fallback is not None:
+                lookup_only_stocks.append(fallback)
         elif entry is not None:
             entries.append(entry)
 
@@ -1284,6 +1408,16 @@ def build_live_bundle(
             str(entry["master"].get("market", "KOSPI")),
         )
         entry["stock"]["market_regime_score"] = regime_score
+    for lookup_only in lookup_only_stocks:
+        lookup_daily = lookup_only.pop("_daily_for_rs", None)
+        lookup_only["relative_strength_20d_pct"] = (
+            relative_strength_20d_pct(
+                lookup_daily,
+                index_histories,
+                str(lookup_only.get("market", "KOSPI")),
+            )
+            if lookup_daily else None
+        )
     benchmark = index_histories.get("KOSPI", {})
     backtest_periods = _make_backtest_periods(
         entries,
@@ -1308,6 +1442,7 @@ def build_live_bundle(
         ),
         "universe_count": len(master),
         "stocks": [entry["stock"] for entry in entries],
+        "lookup_only_stocks": lookup_only_stocks,
         "reference_observations": reference_observations,
         "backtest_periods": backtest_periods,
         "retrospective_period_label": "최근 52주 (KRX·네이버 증권 수집 데이터)",
@@ -1416,7 +1551,7 @@ def _lookup_cutoff(
     """Return the first failed eligibility gate, in lookup contract order."""
     if not stage1_passed:
         return "STAGE1_FAILED", "1단계 지뢰 제거 탈락: " + "; ".join(failed_reasons)
-    if not _passes_candidate_cutoffs(stock, total_score, config, min_score=0):
+    if not _passes_low_high_cutoffs(stock, config):
         low = stock.get("dist_from_52w_low_pct")
         high = stock.get("dist_from_52w_high_pct")
         return (
@@ -1424,10 +1559,17 @@ def _lookup_cutoff(
             f"52주 저점 대비 {low}% · 고점 대비 {high}%로 바닥권 기준"
             f"(저점 0~{config.max_candidate_low_distance_pct:g}% · 고점 {config.max_candidate_high_distance_pct:g}% 이하) 미충족.",
         )
+    relative_strength = _finite(stock.get("relative_strength_20d_pct"))
+    rs_floor = config.min_candidate_rs_20d_pct
+    if rs_floor is not None and relative_strength is not None and relative_strength < rs_floor:
+        return (
+            "CUTOFF_RS",
+            f"최근 20거래일 지수 대비 상대강도 {relative_strength:.1f}%p로 급락 소외주 컷오프({rs_floor:g}%p) 미달.",
+        )
     if not passes_smart_flow_cutoff(stock, config):
         twenty, five = _smart_money_flow_totals(stock)
         return "CUTOFF_FLOW", f"외인·기관 합산 20일 {twenty:+.2f}억 원 · 5일 {five:+.2f}억 원으로 순매수 기준 미충족."
-    if total_score < effective_min_score:
+    if not math.isfinite(total_score) or total_score < effective_min_score:
         return "CUTOFF_SCORE", f"종합 {total_score:.1f}점으로 최소 선정 점수 {effective_min_score:g}점 미달."
     return None
 
@@ -1489,6 +1631,78 @@ def _lookup_item(
         "evidence_reasons": evidence,
         "risk_notes": risks,
         "recent_closes": closes,
+    })
+
+
+def _lookup_only_item(stock: Mapping[str, Any]) -> StockLookupItem:
+    """Validate a minimal Stage 1 failure row without fabricating deep features."""
+    ticker = str(normalize_ticker_code(stock.get("ticker")))
+    name = str(stock.get("name") or ticker)
+    current_price = _lookup_nonnegative(stock.get("current_price"))
+    if current_price <= 0:
+        raise ValueError("lookup-only ticker has no positive current price")
+    reasons = [str(reason) for reason in stock.get("stage1_failed_reasons", []) if str(reason).strip()]
+    if not reasons:
+        reasons = ["필수 시세·유동성·상장 정보가 부족해 정밀 스크리닝에서 제외되었습니다."]
+    summary = (
+        "1단계 지뢰/기준 미달: " + "; ".join(reasons) +
+        ". 정밀 재무·수급 진단은 상단 '실시간 1종목 정밀 조회'를 이용하세요."
+    )
+    summary = " ".join(summary.split())
+    zero_flow = {
+        "foreign_eok": 0.0,
+        "inst_eok": 0.0,
+        "smart_money_mcap_pct": 0.0,
+        "twin_buy_days": 0,
+        "divergence_detected": False,
+    }
+    zero_scores = {"stage2_price": 0.0, "stage3_flow": 0.0, "stage4_catalyst": 0.0}
+    recent_closes = [
+        int(round(number))
+        for value in stock.get("recent_closes", [])
+        if (number := _finite(value)) is not None and int(round(number)) > 0
+    ][-20:]
+    return StockLookupItem.model_validate({
+        "ticker": ticker,
+        "name": name,
+        "market": str(stock.get("market") or "KOSPI").upper(),
+        "sector": str(stock.get("sector") or "업종 미분류"),
+        "current_price": max(1, int(round(current_price))),
+        "change_1d_pct": _finite(stock.get("change_1d_pct"), 0.0) or 0.0,
+        "market_cap_eok": int(round(_lookup_nonnegative(stock.get("market_cap_eok")))),
+        "avg_value_20d_eok": round(_lookup_nonnegative(stock.get("avg_value_20d_eok")), 4),
+        "dist_from_52w_low_pct": _finite(stock.get("dist_from_52w_low_pct"), 0.0) or 0.0,
+        "dist_from_52w_high_pct": _finite(stock.get("dist_from_52w_high_pct"), 0.0) or 0.0,
+        "volume_ratio_20d": round(_lookup_nonnegative(stock.get("volume_ratio_20d")), 4),
+        "relative_strength_20d_pct": _finite(stock.get("relative_strength_20d_pct")),
+        "ma20": round(_lookup_nonnegative(stock.get("ma20")), 4),
+        "stage1_passed": False,
+        "stage1_failed_reasons": reasons,
+        "selection_status": "STAGE1_FAILED",
+        "selection_summary": summary,
+        "rank": None,
+        "total_score": 0.0,
+        "grade": "B",
+        "scores": zero_scores,
+        "flow_20d": zero_flow,
+        "smart_money_5d_eok": 0.0,
+        "sector_context": {
+            "leader_name": name,
+            "leader_dist_52w_high_pct": _finite(stock.get("dist_from_52w_high_pct"), 0.0) or 0.0,
+            "catchup_gap_pct": 0.0,
+        },
+        "fundamentals": {
+            "per": None,
+            "pbr": None,
+            "roe_pct": None,
+            "debt_ratio_pct": None,
+            "op_margin_pct": None,
+            "turnaround_label": "자료 부족",
+        },
+        "evidence_reasons": [],
+        "risk_notes": reasons,
+        "naver_url": f"https://stock.naver.com/domestic/stock/{ticker}/price",
+        "recent_closes": recent_closes,
     })
 
 
@@ -1555,6 +1769,20 @@ def build_lookup_snapshot(
             stock for stock in bundle["stocks"] if id(stock) not in skipped_item_ids
         ]
         return build_lookup_snapshot(filtered_bundle, snapshot, config=active_config)
+    included_tickers = {item.ticker for item in items}
+    lookup_only_rows = bundle.get("lookup_only_stocks", [])
+    if isinstance(lookup_only_rows, Sequence) and not isinstance(lookup_only_rows, (str, bytes)):
+        for stock in lookup_only_rows:
+            ticker = normalize_ticker_code(stock.get("ticker")) if isinstance(stock, Mapping) else ""
+            if not isinstance(stock, Mapping) or ticker in included_tickers:
+                continue
+            try:
+                item = _lookup_only_item(stock)
+            except Exception as exc:
+                LOGGER.warning("Skipping lookup item %s: %s", ticker, exc)
+                continue
+            items.append(item)
+            included_tickers.add(item.ticker)
     items.sort(key=lambda item: (-item.market_cap_eok, item.ticker))
     return StockLookupSnapshot(
         schema_version="1.0.0",
@@ -1570,7 +1798,12 @@ def build_lookup_snapshot(
 def write_lookup_snapshot(snapshot: StockLookupSnapshot, path: Path) -> None:
     """Serialize before replacing the target with a same-directory temp file."""
     path = Path(path)
-    payload = snapshot.model_dump_json(indent=2) + "\n"
+    if len(snapshot.stocks) > 50:
+        payload = json.dumps(
+            snapshot.model_dump(mode="json"), ensure_ascii=False, separators=(",", ":")
+        ) + "\n"
+    else:
+        payload = snapshot.model_dump_json(indent=2) + "\n"
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
     try:

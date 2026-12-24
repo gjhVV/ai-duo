@@ -68,13 +68,27 @@ def score_stage4(stock: Mapping[str, Any], config: RadarConfig = DEFAULT_CONFIG)
     fundamentals = stock.get("fundamentals")
     fundamentals = fundamentals if isinstance(fundamentals, Mapping) else stock
     pbr_value = get_metric(fundamentals, "pbr")
+    per_value = get_metric(fundamentals, "per")
     roe_value = get_metric(fundamentals, "roe_pct", "roe")
+    op_margin_value = get_metric(fundamentals, "op_margin_pct", "operating_profit_margin_pct")
     pbr = number(pbr_value, float("nan"))
+    per = number(per_value, float("nan"))
     roe = number(roe_value, float("nan"))
+    op_margin = number(op_margin_value, float("nan"))
     pbr_band = get_metric(fundamentals, "pbr_band_percentile", "historical_pbr_percentile")
     band_pct = number(pbr_band, float("nan"))
     valuation_score = 0.0
-    if (pbr == pbr and pbr <= 1.0 and roe == roe and roe > 0) or (
+    value_trap = pbr == pbr and pbr < 1.0 and op_margin == op_margin and op_margin < 0 and not turnaround
+    profitable_undervaluation = pbr == pbr and pbr < 1.0 and (
+        (per == per and 0 < per <= 12.0) or (roe == roe and roe >= 10.0)
+    )
+    if value_trap:
+        valuation_score += 2.5
+        risks.append("저PBR이나 영업적자 상태(밸류트랩 주의)")
+    elif profitable_undervaluation:
+        valuation_score += 7.0
+        evidence.append("저PBR·수익성 동반 저평가")
+    elif (pbr == pbr and pbr <= 1.0 and roe == roe and roe > 0) or (
         band_pct == band_pct and band_pct <= 20
     ):
         valuation_score += 5.0
@@ -86,7 +100,7 @@ def score_stage4(stock: Mapping[str, Any], config: RadarConfig = DEFAULT_CONFIG)
         evidence.append("최근 자사주·최대주주 매수·대형 수주 등 주주환원/공시 촉매가 있습니다.")
 
     return StageResult(
-        score=round(sector_score + earnings_score + valuation_score, 1),
+        score=round(min(35.0, sector_score + earnings_score + valuation_score), 1),
         maximum=35.0,
         evidence=tuple(evidence),
         risks=tuple(risks),

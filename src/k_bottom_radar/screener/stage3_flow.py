@@ -104,8 +104,23 @@ def score_stage3(stock: Mapping[str, Any], config: RadarConfig = DEFAULT_CONFIG)
         evidence.append("주가가 바닥권에서 횡보하는 동안 누적 외인·기관 수급은 우상향했습니다.")
     else:
         risks.append("주가 횡보와 누적 수급 우상향이 동시에 나타나는 다이버전스는 확인되지 않았습니다.")
+    twenty_day = current_foreign + current_inst
+    five_day = number(get_metric(stock, "smart_money_5d_eok"))
+    short_term_momentum = 0.0
+    if twenty_day > 0 and five_day > 0 and five_day >= 0.35 * twenty_day:
+        short_term_momentum = 2.0
+        evidence.append(f"최근 5거래일 외인·기관 순매수 가속 (+{five_day:.1f}억)")
+    elif twenty_day > 0 and five_day < 0 and abs(five_day) >= 0.30 * twenty_day:
+        short_term_momentum = -3.0
+        risks.append(
+            f"20일 누적은 순매수이나 최근 5거래일 외인·기관 순매도 전환 주의 ({five_day:.1f}억)"
+        )
+    total_score = max(
+        0.0,
+        min(35.0, intensity_score + twin_score + divergence_score + short_term_momentum),
+    )
     return StageResult(
-        score=round(intensity_score + twin_score + divergence_score, 1),
+        score=round(total_score, 1),
         maximum=35.0,
         evidence=tuple(evidence),
         risks=tuple(risks),
@@ -113,6 +128,7 @@ def score_stage3(stock: Mapping[str, Any], config: RadarConfig = DEFAULT_CONFIG)
             "smart_money_intensity": intensity_score,
             "twin_buy_persistence": twin_score,
             "flow_price_divergence": divergence_score,
+            "short_term_flow_momentum": short_term_momentum,
             "smart_money_mcap_pct": intensity_pct,
         },
     )
