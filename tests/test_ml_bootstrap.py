@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -150,6 +151,38 @@ class NaverBarsWithoutMarketCap(ReplayNaver):
         return rows
 
 
+class LowZoneReplayKRX(ReplayKRX):
+    def get_market_master(self, market_date: date) -> list[dict[str, str]]:
+        return [
+            *super().get_market_master(market_date),
+            {"ticker": "000003", "name": "저시총전자", "market": "KOSPI"},
+        ]
+
+    def get_daily_market_data(self, ticker: str, start_date: date, end_date: date) -> list[dict]:
+        available = [day for day in self.days if start_date <= day <= end_date]
+        anchor = len(available) - 71
+        rows = []
+        for index, day in enumerate(available):
+            if index <= anchor:
+                close = 100.0
+            elif ticker == "000001":
+                close = 120.0 if index < anchor + 60 else 130.0
+            else:
+                close = 90.0 if index < anchor + 60 else 80.0
+            historical = index <= anchor
+            rows.append({
+                "date": day.isoformat(),
+                "open": close,
+                "high": 160.0 if historical else close * 1.01,
+                "low": 90.0 if historical else close * 0.99,
+                "close": close,
+                "volume": 1_000,
+                "trading_value": 10 * WON_PER_EOK,
+                "market_cap": (100 if ticker == "000003" else 1_000) * WON_PER_EOK,
+            })
+        return rows
+
+
 def _entry(day: date, ticker: str, *, positive: bool, return60: float) -> LedgerEntry:
     return LedgerEntry(
         market_date=day,
@@ -247,9 +280,64 @@ def test_bootstrap_replay_masks_fundamentals_scores_future_and_is_idempotent(
         assert entry.max_return_60d_pct == pytest.approx(30.0)
         assert entry.min_return_60d_pct == pytest.approx(-5.0)
         assert entry.hit_tp1_60d is True
+        assert entry.features.ma20_gap_pct is not None
+        assert entry.features.ma20_slope_pct is not None
+        assert entry.features.vol_breakout_10d == 0.0
+        assert entry.features.t0_match_score is not None
     # The feature cutoff ignores the later +30% price spike at anchor+8.
     assert ledger[0].features.dist_from_52w_high_pct == pytest.approx(-9.0909, abs=0.001)
     assert naver.profile_calls.count("000001") == 2
+
+
+def test_low_zone_all_records_winners_and_losers_without_score_flow_or_sector_caps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        bootstrap_module, "_passes_candidate_cutoffs",
+        lambda *args, **kwargs: pytest.fail("low-zone mode must skip score cutoffs"),
+    )
+    monkeypatch.setattr(
+        bootstrap_module, "passes_smart_flow_cutoff",
+        lambda *args, **kwargs: pytest.fail("low-zone mode must skip flow cutoffs"),
+    )
+    output = tmp_path / "history/low-zone.jsonl"
+    summary = tmp_path / "history/low-zone-summary.json"
+    count = run_ml_bootstrap(
+        output_path=output,
+        markets="KOSPI",
+        max_stocks=0,
+        offsets="70",
+        min_score=99,
+        top_per_offset=0,
+        source="krx",
+        market_date=END_DAY,
+        krx_collector=LowZoneReplayKRX(),
+        naver_collector=ReplayNaver(),
+        config=RadarConfig(
+            min_candidate_score=99,
+            max_candidate_low_distance_pct=1,
+            max_candidate_high_distance_pct=-80,
+            max_candidates_per_sector=1,
+            require_positive_smart_flow=True,
+            opendart_api_key=None,
+        ),
+        low_zone_all=True,
+        summary_output=summary,
+    )
+
+    ledger = load_ledger(output)
+    report = json.loads(summary.read_text(encoding="utf-8"))
+    assert count == len(ledger) == 2
+    assert {row.ticker for row in ledger} == {"000001", "000002"}
+    assert "000003" not in {row.ticker for row in ledger}
+    assert sorted(row.return_60d_pct for row in ledger) == pytest.approx([-20.0, 30.0])
+    assert all(row.features.pbr is None and row.features.roe_pct is None for row in ledger)
+    assert all(row.features.t0_match_score is not None for row in ledger)
+    assert report["total_samples"] == 2
+    assert report["offset_count"] == 1
+    assert report["hit_rate_60d_pct"] == 50.0
+    assert report["t0_top_quartile_hit_rate_60d_pct"] in (0.0, 100.0)
+    assert report["periods"][0]["offset"] == 70
 
 
 def test_live_60d_sample_count_switches_to_live_only_training(tmp_path: Path) -> None:
@@ -342,7 +430,7 @@ def test_ml_bootstrap_reset_replaces_existing_ledger_atomically(tmp_path: Path, 
     rebuilt = load_ledger(output)
     assert count == len(rebuilt) == 2
     assert "999999" not in {entry.ticker for entry in rebuilt}
-    assert all(len(entry.features.model_dump()) == 16 for entry in rebuilt)
+    assert all(len(entry.features.model_dump()) == 20 for entry in rebuilt)
 
 
 def test_bootstrap_applies_sector_cap_per_historical_offset(tmp_path: Path, monkeypatch) -> None:
@@ -466,12 +554,14 @@ def test_ml_bootstrap_cli_forwards_options_without_network(tmp_path: Path, monke
             "ml-bootstrap",
             "--output", str(output),
             "--markets", "KOSDAQ",
-            "--max-stocks", "25",
+            "--max-stocks", "all",
             "--workers", "2",
             "--offsets", "70,100",
             "--min-score", "42",
             "--top-per-offset", "4",
             "--reset",
+            "--low-zone-all",
+            "--summary-output", str(tmp_path / "summary.json"),
             "--source", "naver",
             "--date", END_DAY.isoformat(),
         ]
@@ -480,7 +570,9 @@ def test_ml_bootstrap_cli_forwards_options_without_network(tmp_path: Path, monke
     assert result == 0
     assert observed["output_path"] == output
     assert observed["offsets"] == "70,100"
-    assert observed["max_stocks"] == 25
+    assert observed["max_stocks"] is None
     assert observed["top_per_offset"] == 4
     assert observed["reset"] is True
+    assert observed["low_zone_all"] is True
+    assert observed["summary_output"] == tmp_path / "summary.json"
     assert "upserted=12" in capsys.readouterr().out

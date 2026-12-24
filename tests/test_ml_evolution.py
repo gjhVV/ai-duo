@@ -20,13 +20,16 @@ from k_bottom_radar.ml.ledger import (
     upsert_ledger_entries,
 )
 from k_bottom_radar.ml.trainer import (
+    _inner_decision_threshold,
     _decision_threshold,
     _metric_summary,
     compute_roc_auc,
     fit_logistic_regression,
+    fit_platt_calibration,
     fit_residual_stumps,
     select_best_l2_reg,
     select_ensemble_blend_weight,
+    select_platt_calibration,
     split_walk_forward,
     train_and_predict,
 )
@@ -160,7 +163,7 @@ def test_snapshot_tracking_is_idempotent_and_keeps_scored_outcomes(tmp_path: Pat
     assert append_snapshot_to_ledger(snapshot, path, allow_sample=True) == count
     entries = load_ledger(path)
     assert len(entries) == count
-    assert len(entries[0].features.model_dump()) == 16
+    assert len(entries[0].features.model_dump()) == 20
     assert entries[0].features.relative_strength_20d_pct is None
     assert entries[0].features.market_regime_score is None
 
@@ -307,10 +310,84 @@ def test_select_best_l2_reg_uses_only_inner_train_split_and_brier_then_logloss(m
 
     inner_train, validation = split_walk_forward(entries, train_fraction=0.75)
     assert selected == 3.0
-    assert len(observed) == 5
+    assert len(observed) == 6
     assert {size for size, _ in observed} == {len(inner_train)}
     assert all(size < len(entries) for size, _ in observed)
     assert len(validation) > 0
+
+
+def test_platt_calibration_is_adopted_only_when_inner_brier_improves(monkeypatch) -> None:
+    entries = [
+        _entry(
+            date(2026, 1, 1) + timedelta(days=index), f"{index:06d}",
+            outcome=index % 2 == 1, return_60=12 if index % 2 else -5,
+        )
+        for index in range(32)
+    ]
+
+    class ConstantFit:
+        def predict_proba(self, values):
+            return np.full(len(values), 0.9)
+
+    monkeypatch.setattr(
+        trainer_module, "fit_logistic_regression", lambda *args, **kwargs: ConstantFit()
+    )
+    monkeypatch.setattr(
+        trainer_module, "fit_residual_stumps", lambda *args, **kwargs: SimpleNamespace(stumps=())
+    )
+    slope, intercept, calibrated, validation = select_platt_calibration(entries, l2_reg=1.0)
+    raw = np.full(len(validation), 0.9)
+    labels = np.asarray([int(row.hit_tp1_60d is True) for row in validation], dtype=float)
+
+    assert slope > 0
+    assert (slope, intercept) != (1.0, 0.0)
+    assert np.mean((calibrated - labels) ** 2) < np.mean((raw - labels) ** 2)
+
+    balanced = [False, True] * 10
+    identity_slope, identity_intercept = fit_platt_calibration([0.5] * 20, balanced)
+    assert identity_slope == pytest.approx(1.0)
+    assert identity_intercept == pytest.approx(0.0, abs=1e-6)
+
+
+def test_inner_threshold_uses_validation_outcomes_and_keeps_minimum_selection_ratio() -> None:
+    rows = [
+        _entry(
+            date(2026, 1, 1) + timedelta(days=index), f"{index:06d}",
+            outcome=index >= 16, return_60=20 if index >= 16 else -5,
+        )
+        for index in range(20)
+    ]
+    probabilities = np.linspace(0.05, 0.95, len(rows))
+    threshold = _inner_decision_threshold(probabilities, rows, fallback=0.51)
+    assert 0.20 <= threshold <= 0.70
+    assert np.count_nonzero(probabilities >= threshold) / len(rows) >= 0.15
+
+
+def test_platt_selection_receives_train_rows_only(tmp_path: Path, monkeypatch) -> None:
+    radar = RadarSnapshot.model_validate_json(RADAR_SAMPLE.read_text(encoding="utf-8"))
+    entries = [
+        _entry(
+            date(2026, 1, 1) + timedelta(days=index), f"{index:06d}",
+            outcome=index % 2 == 0, return_60=12 if index % 2 == 0 else -5,
+        )
+        for index in range(60)
+    ]
+    train_rows, oos_rows = split_walk_forward(entries)
+    original = trainer_module.select_platt_calibration
+    seen_dates: list[date] = []
+
+    def recording_select(rows, **kwargs):
+        seen_dates.extend(row.market_date for row in rows)
+        return original(rows, **kwargs)
+
+    monkeypatch.setattr(trainer_module, "select_platt_calibration", recording_select)
+    result = train_and_predict(
+        entries, radar, model_path=tmp_path / "model_active.json", l2_reg=3.0
+    )
+
+    assert result.validation.oos_samples == len(oos_rows)
+    assert seen_dates
+    assert max(seen_dates) < min(row.market_date for row in oos_rows)
 
 
 def test_l2_cv_falls_back_for_single_class_validation_and_explicit_threshold_metrics() -> None:
@@ -390,6 +467,9 @@ def test_walk_forward_challenger_promotes_when_it_matches_rule_baseline(tmp_path
     assert all(0 <= prediction.win_prob_60d_pct <= 100 for prediction in result.predictions)
     assert result.validation.ensemble_blend_weight in (0.0, 0.2, 0.35)
     saved = MLModelArtifact.model_validate_json(model_path.read_text(encoding="utf-8"))
+    assert saved.model_version == "ml-lowzone-v3"
+    assert saved.calibration_slope > 0
+    assert 0.20 <= saved.decision_threshold <= 0.70
     assert saved.oos_auc == result.validation.oos_auc
     assert saved.ensemble_blend_weight == result.validation.ensemble_blend_weight
     assert len(saved.stumps) <= 12

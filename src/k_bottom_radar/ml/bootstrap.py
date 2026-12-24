@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 import logging
@@ -93,6 +94,20 @@ def _feature_vector(stock: Mapping[str, Any]) -> MLFeatureVector:
             float(stock["vol_dryup_10_60_ratio"])
             if stock.get("vol_dryup_10_60_ratio") is not None else None
         ),
+        ma20_gap_pct=(
+            float(stock["ma20_gap_pct"]) if stock.get("ma20_gap_pct") is not None else None
+        ),
+        ma20_slope_pct=(
+            float(stock["ma20_slope_pct"]) if stock.get("ma20_slope_pct") is not None else None
+        ),
+        vol_breakout_10d=(
+            float(stock["vol_breakout_10d"])
+            if stock.get("vol_breakout_10d") is not None else None
+        ),
+        t0_match_score=(
+            float(stock["t0_match_score"])
+            if stock.get("t0_match_score") is not None else None
+        ),
     )
 
 
@@ -180,7 +195,7 @@ def _resolve_source(source: str, krx_collector: Any | None) -> str:
 def _collect_bootstrap_entries(
     *,
     markets: str | Iterable[str],
-    max_stocks: int,
+    max_stocks: int | None,
     workers: int,
     offsets: Sequence[int],
     min_score: float,
@@ -191,9 +206,17 @@ def _collect_bootstrap_entries(
     krx_collector: Any | None,
     naver_collector: Any | None,
     config: RadarConfig | None,
+    low_zone_all: bool = False,
+    summary_periods: dict[int, list[LedgerEntry]] | None = None,
 ) -> list[LedgerEntry]:
-    if max_stocks < 1 or workers < 1 or top_per_offset < 1:
-        raise ValueError("max_stocks, workers, and top_per_offset must be positive")
+    if low_zone_all:
+        # The all-zone replay is defined over the full listing master. Avoid
+        # introducing a universe sample or per-offset top-N selection bias.
+        max_stocks = None
+    if max_stocks is not None and max_stocks < 1:
+        raise ValueError("max_stocks must be positive or zero for all")
+    if workers < 1 or top_per_offset < 0:
+        raise ValueError("workers must be positive and top_per_offset non-negative")
     if not math.isfinite(min_score) or min_score < 0:
         raise ValueError("min_score must be finite and non-negative")
     active_config = config or RadarConfig.from_env()
@@ -232,7 +255,11 @@ def _collect_bootstrap_entries(
                     if str(row.get("market", "")).upper() == market
                 )
         else:
-            page_options = {"max_pages": max(1, math.ceil(max_stocks / 100))}
+            page_options = {
+                "max_pages": (
+                    1000 if max_stocks is None else max(1, math.ceil(max_stocks / 100))
+                )
+            }
             master_rows = [
                 dict(row) for row in naver.get_market_master(end_day, selected_markets, **page_options)
                 if str(row.get("market", "")).upper() in selected_markets
@@ -361,11 +388,19 @@ def _collect_bootstrap_entries(
             analysis = score_candidate(stock, active_config)
             if not analysis["passed"]:
                 continue
+            if low_zone_all:
+                if not (
+                    2.0 <= float(stock.get("dist_from_52w_low_pct", -1.0)) <= 35.0
+                    and float(stock.get("dist_from_52w_high_pct", 0.0)) <= -25.0
+                ):
+                    continue
+            else:
+                score = float(analysis["total_score"])
+                if not _passes_candidate_cutoffs(stock, score, active_config, min_score=min_score):
+                    continue
+                if not passes_smart_flow_cutoff(stock, active_config):
+                    continue
             score = float(analysis["total_score"])
-            if not _passes_candidate_cutoffs(stock, score, active_config, min_score=min_score):
-                continue
-            if not passes_smart_flow_cutoff(stock, active_config):
-                continue
             entry_price = float(daily[anchor]["close"])
             future = daily[anchor + 1:anchor + 61]
             if len(future) < 60:
@@ -387,7 +422,7 @@ def _collect_bootstrap_entries(
                 )
             )
         picks.sort(key=lambda item: item.rule_score, reverse=True)
-        if active_config.max_candidates_per_sector > 0:
+        if not low_zone_all and active_config.max_candidates_per_sector > 0:
             sector_for_ticker = {
                 str(item["stock"]["ticker"]): (
                     str(item["stock"].get("sector") or "업종 미분류").strip()
@@ -404,15 +439,68 @@ def _collect_bootstrap_entries(
                 sector_counts[sector] = sector_counts.get(sector, 0) + 1
                 capped.append(pick)
             picks = capped
-        generated.extend(picks[:top_per_offset])
+        selected_picks = picks if low_zone_all or top_per_offset == 0 else picks[:top_per_offset]
+        generated.extend(selected_picks)
+        if summary_periods is not None:
+            summary_periods[offset] = list(selected_picks)
     return generated
+
+
+def _summary_metrics(entries: Sequence[LedgerEntry]) -> dict[str, Any]:
+    count = len(entries)
+    returns20 = [row.return_20d_pct for row in entries if row.return_20d_pct is not None]
+    returns60 = [row.return_60d_pct for row in entries if row.return_60d_pct is not None]
+    tp1 = [row.hit_tp1_60d for row in entries if row.hit_tp1_60d is not None]
+    return {
+        "total_samples": count,
+        "hit_rate_20d_pct": round(100 * sum(value > 0 for value in returns20) / len(returns20), 2)
+        if returns20 else 0.0,
+        "hit_rate_60d_pct": round(100 * sum(value > 0 for value in returns60) / len(returns60), 2)
+        if returns60 else 0.0,
+        "tp1_hit_rate_60d_pct": round(100 * sum(tp1) / len(tp1), 2) if tp1 else 0.0,
+        "avg_return_20d_pct": round(sum(returns20) / len(returns20), 4) if returns20 else 0.0,
+        "avg_return_60d_pct": round(sum(returns60) / len(returns60), 4) if returns60 else 0.0,
+    }
+
+
+def _write_low_zone_summary(
+    path: str | Path,
+    summary_periods: Mapping[int, Sequence[LedgerEntry]],
+) -> None:
+    entries = [row for rows in summary_periods.values() for row in rows]
+    t0_sorted = sorted(
+        entries,
+        key=lambda row: float(row.features.t0_match_score or 0.0),
+    )
+    quartile_size = max(1, math.ceil(len(t0_sorted) * 0.25)) if t0_sorted else 0
+    bottom = t0_sorted[:quartile_size]
+    top = t0_sorted[-quartile_size:] if quartile_size else []
+    payload = {
+        **_summary_metrics(entries),
+        "offset_count": len(summary_periods),
+        "t0_top_quartile_hit_rate_60d_pct": _summary_metrics(top)["hit_rate_60d_pct"],
+        "t0_bottom_quartile_hit_rate_60d_pct": _summary_metrics(bottom)["hit_rate_60d_pct"],
+        "periods": [
+            {
+                "offset": offset,
+                "market_date": rows[0].market_date.isoformat() if rows else None,
+                **_summary_metrics(rows),
+            }
+            for offset, rows in sorted(summary_periods.items())
+        ],
+    }
+    destination = Path(path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = destination.with_name(f".{destination.name}.{os.getpid()}.tmp")
+    temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    temporary.replace(destination)
 
 
 def run_ml_bootstrap(
     *,
     output_path: str | Path = "data/history/bootstrap_ledger.jsonl",
     markets: str | Iterable[str] = "KOSPI,KOSDAQ",
-    max_stocks: int = 200,
+    max_stocks: int | None = 200,
     workers: int = 4,
     offsets: str | Iterable[int] = DEFAULT_OFFSETS,
     min_score: float = 45.0,
@@ -424,9 +512,18 @@ def run_ml_bootstrap(
     naver_collector: Any | None = None,
     config: RadarConfig | None = None,
     reset: bool = False,
+    low_zone_all: bool = False,
+    summary_output: str | Path | None = None,
 ) -> int:
     """Generate matured historical picks and idempotently persist the ledger."""
     parsed_offsets = parse_offsets(offsets)
+    if low_zone_all:
+        max_stocks = None
+    if max_stocks == 0:
+        max_stocks = None
+    if max_stocks is not None and max_stocks < 1:
+        raise ValueError("max_stocks must be positive or zero for all")
+    summary_periods: dict[int, list[LedgerEntry]] = {}
     options = {
         "markets": markets,
         "max_stocks": max_stocks,
@@ -439,13 +536,18 @@ def run_ml_bootstrap(
         "krx_collector": krx_collector,
         "naver_collector": naver_collector,
         "config": config,
+        "low_zone_all": low_zone_all,
+        "summary_periods": summary_periods,
     }
     try:
         entries = _collect_bootstrap_entries(source=source, **options)
     except Exception:
         if source != "auto" or _resolve_source(source, krx_collector) != "krx":
             raise
+        summary_periods.clear()
         entries = _collect_bootstrap_entries(source="naver", **options)
+    if summary_output is not None:
+        _write_low_zone_summary(summary_output, summary_periods)
     if reset:
         _atomic_write(Path(output_path), entries)
         return len(entries)

@@ -27,6 +27,10 @@ FEATURE_NAMES = (
     "market_regime_score",
     "avg_range_20d_pct",
     "vol_dryup_10_60_ratio",
+    "ma20_gap_pct",
+    "ma20_slope_pct",
+    "vol_breakout_10d",
+    "t0_match_score",
 )
 
 FEATURE_LABELS = {
@@ -46,6 +50,10 @@ FEATURE_LABELS = {
     "market_regime_score": "시장 국면 점수",
     "avg_range_20d_pct": "20D 평균 일중 변동폭(%)",
     "vol_dryup_10_60_ratio": "10D/60D 거래량 응축비",
+    "ma20_gap_pct": "20일선 이격도(%)",
+    "ma20_slope_pct": "20일선 기울기(%)",
+    "vol_breakout_10d": "최근 10일 기준봉 출현",
+    "t0_match_score": "T0 이륙 패턴 점수",
 }
 
 
@@ -70,6 +78,10 @@ class MLFeatureVector(MLContractModel):
     market_regime_score: float | None = None
     avg_range_20d_pct: float | None = None
     vol_dryup_10_60_ratio: float | None = None
+    ma20_gap_pct: float | None = None
+    ma20_slope_pct: float | None = None
+    vol_breakout_10d: float | None = None
+    t0_match_score: float | None = None
 
 
 class LedgerEntry(MLContractModel):
@@ -194,6 +206,8 @@ class MLModelArtifact(MLContractModel):
     oos_avg_return_60d_pct: float
     brier_score: float = Field(ge=0, le=1)
     decision_threshold: float = Field(default=0.5, ge=0.05, le=0.95)
+    calibration_slope: float = Field(default=1.0, gt=0)
+    calibration_intercept: float = 0.0
     oos_auc: float | None = Field(default=None, ge=0, le=1)
     ensemble_blend_weight: float = Field(default=0.0, ge=0, le=1)
     stumps: list[DecisionStump] = Field(default_factory=list)
