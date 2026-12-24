@@ -34,6 +34,13 @@ def test_sample_contract():
     lookup = StockLookupSnapshot.model_validate_json(SAMPLE.read_text(encoding="utf-8"))
     assert lookup.meta.total_stocks == 3
     assert lookup.stocks[1].rank == 1
+    assert lookup.stocks[0].rebound_confirmed is None
+    assert lookup.stocks[0].rebound_signals == []
+    assert lookup.stocks[0].quarterly_trend == []
+    assert lookup.stocks[0].recent_disclosures == []
+    radar = RadarSnapshot.model_validate_json(RADAR_SAMPLE.read_text(encoding="utf-8"))
+    assert radar.candidates[0].rebound_confirmed is None
+    assert radar.candidates[0].quarterly_trend == []
 
 
 def test_alphanumeric_tickers_normalize_across_contract_models():
@@ -280,6 +287,14 @@ def make_bundle():
 
 def test_seven_selection_statuses_and_actual_candidate_scores():
     bundle = make_bundle()
+    bundle["stocks"][0]["quarterly_trend"] = [{
+        "period": "2026.09", "revenue_eok": 1300,
+        "op_profit_eok": 120, "op_margin_pct": 9.2, "is_consensus": False,
+    }]
+    bundle["stocks"][0]["recent_disclosures"] = [{
+        "date": "2026-12-20", "title": "공급계약 체결", "category": "catalyst",
+        "url": "https://dart.fss.or.kr/dsaf001/main.do?rcpNo=20261220000001",
+    }]
     config = RadarConfig(max_candidates_per_sector=3)
     snapshot = cli._build_snapshot(bundle, config=config)
     lookup = build_lookup_snapshot(bundle, snapshot, config=config)
@@ -293,6 +308,7 @@ def test_seven_selection_statuses_and_actual_candidate_scores():
     assert not items["100001"].stage1_passed
     assert items["100001"].rank is None
     assert items["100001"].total_score > 0
+    assert items["100001"].rebound_confirmed is not None
     assert any(score > 0 for score in items["100001"].scores.model_dump().values())
     assert items["100001"].evidence_reasons
     assert items["100002"].selection_status == "CUTOFF_LOW_HIGH"
@@ -309,6 +325,12 @@ def test_seven_selection_statuses_and_actual_candidate_scores():
         assert item.total_score == candidate.total_score
         assert item.scores == candidate.scores
         assert item.evidence_reasons == candidate.evidence_reasons
+    candidate = next(row for row in snapshot.candidates if row.ticker == "000001")
+    assert candidate.rebound_confirmed is True
+    assert candidate.quarterly_trend[0].period == "2026.09"
+    assert candidate.recent_disclosures[0].category == "catalyst"
+    assert items["000001"].quarterly_trend == candidate.quarterly_trend
+    assert items["000001"].recent_disclosures == candidate.recent_disclosures
     assert [stock.ticker for stock in lookup.stocks] == sorted(items)
     assert items["000001"].recent_closes == list(range(91, 111))
     assert all(item.selection_summary and "\n" not in item.selection_summary for item in items.values())
@@ -387,7 +409,14 @@ class MockNaver:
 
     def get_quarterly_financial_metrics(self, ticker, *, cache_date):
         self.calls.append(("quarter", ticker))
-        return {"quarterly_turnaround": True, "op_margin_change_qoq_pct": 3}
+        return {
+            "quarterly_turnaround": True,
+            "op_margin_change_qoq_pct": 3,
+            "quarterly_trend": [{
+                "period": "2026.09", "revenue_eok": 1200,
+                "op_profit_eok": 90, "op_margin_pct": 7.5, "is_consensus": False,
+            }],
+        }
 
     def get_index_daily_market_data(self, market, start, day):
         self.calls.append(("index", market))
@@ -400,7 +429,13 @@ class MockDart:
 
     def get_company_events(self, ticker, **kwargs):
         self.calls.append(ticker)
-        return {"available": True, "overhang_safe": False, "shareholder_event": True}
+        return {
+            "available": True, "overhang_safe": False, "shareholder_event": True,
+            "recent_disclosures": [{
+                "date": "2026-12-20", "title": "전환사채 발행 결정", "category": "overhang",
+                "url": "https://dart.fss.or.kr/dsaf001/main.do?rcpNo=20261220000001",
+            }],
+        }
 
 
 def test_inspect_single_stock_and_disable_dart(tmp_path):
@@ -419,6 +454,9 @@ def test_inspect_single_stock_and_disable_dart(tmp_path):
     assert item.total_score > 0
     assert any(score > 0 for score in item.scores.model_dump().values())
     assert item.evidence_reasons
+    assert item.rebound_confirmed is not None
+    assert item.quarterly_trend[0].period == "2026.09"
+    assert item.recent_disclosures[0].category == "overhang"
     assert dart.calls == ["000123"]
     item = inspect_stock("000123", market_date=date(2026, 12, 24), cache_dir=tmp_path,
                          naver_collector=naver, dart_collector=dart, disable_dart=True, config=config)
@@ -426,6 +464,8 @@ def test_inspect_single_stock_and_disable_dart(tmp_path):
     assert item.rank is None
     assert item.selection_status == "RANK_OUTSIDE_TOP20"
     assert "확인할 수 없습니다" in item.selection_summary
+    assert item.quarterly_trend[0].op_profit_eok == 90
+    assert item.recent_disclosures == []
     assert dart.calls == ["000123"]
     assert set(naver.calls) == {("profile", "000123"), ("daily", "000123"), ("flow", "000123"),
                                ("quarter", "000123"), ("index", "KOSPI"), ("index", "KOSDAQ")}

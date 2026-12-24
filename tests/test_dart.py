@@ -152,6 +152,32 @@ def test_classify_disclosures_applies_lookback_windows() -> None:
     assert len(events["shareholder_event_names"]) == 1
 
 
+def test_classify_disclosures_returns_recent_priority_items_with_dart_links() -> None:
+    events = classify_disclosures(
+        [
+            {"rcept_dt": "20261201", "rcept_no": "20261201000001", "report_nm": "사업보고서"},
+            {"rcept_dt": "20261202", "rcept_no": "20261202000002", "report_nm": "전환사채 발행 결정"},
+            {"rcept_dt": "20261203", "rcept_no": "20261203000003", "report_nm": "분기보고서"},
+            {"rcept_dt": "20261204", "rcept_no": "20261204000004", "report_nm": "자기주식취득 결정"},
+            {"rcept_dt": "20261205", "rcept_no": "20261205000005", "report_nm": "반기보고서"},
+            {"rcept_dt": "20261206", "rcept_no": "20261206000006", "report_nm": "주요사항보고서"},
+        ],
+        AS_OF,
+    )
+
+    recent = events["recent_disclosures"]
+    assert len(recent) == 5
+    assert [item["category"] for item in recent if item["category"] != "general"] == [
+        "catalyst", "overhang"
+    ]
+    catalyst = next(item for item in recent if item["category"] == "catalyst")
+    assert catalyst["url"] == (
+        "https://dart.fss.or.kr/dsaf001/main.do?rcpNo=20261204000004"
+    )
+    assert catalyst["date"] == "2026-12-04"
+    assert all(item["url"].startswith("https://dart.fss.or.kr/") for item in recent)
+
+
 def test_dart_status_013_is_an_empty_disclosure_list(tmp_path: Path) -> None:
     client = FakeDartClient({"status": "013", "message": "조회된 데이터가 없습니다."})
     collector = DartCollector("test-api-key", client=client, cache=JsonCache(tmp_path / "cache"))

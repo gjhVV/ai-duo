@@ -372,16 +372,17 @@ def _finance_metrics(payload: Any) -> dict[str, Any]:
 
 
 def _quarter_finance_metrics(payload: Any) -> dict[str, Any]:
-    """Extract recent confirmed-quarter operating margin and profit turn."""
+    """Extract recent quarterly trend and confirmed-quarter profit-turn metrics."""
     finance_info = _find(payload, ("financeInfo",))
     if not isinstance(finance_info, Mapping):
         return {}
     titles, column_keys, actual_indices = _finance_columns(finance_info)
     row_list = _direct_value(finance_info, ("rowList", "rows", "financeRows"))
-    if not isinstance(row_list, list) or len(actual_indices) < 2:
+    if not isinstance(row_list, list) or not titles:
         return {}
     margin_row: Mapping[str, Any] | None = None
     profit_row: Mapping[str, Any] | None = None
+    revenue_row: Mapping[str, Any] | None = None
     for row in row_list:
         if not isinstance(row, Mapping):
             continue
@@ -393,6 +394,46 @@ def _quarter_finance_metrics(payload: Any) -> dict[str, Any]:
             and "률" not in label and "margin" not in label
         ):
             profit_row = row
+        elif any(alias in label for alias in ("매출액", "매출", "revenue", "sales")):
+            revenue_row = row
+
+    raw_titles = _direct_value(finance_info, ("trTitleList", "titleList", "periodList"))
+    raw_titles = raw_titles if isinstance(raw_titles, list) else []
+    trend_indices = [
+        index for index, title in enumerate(titles) if title and index < len(titles)
+    ]
+    trend_indices.sort(
+        key=lambda index: (_finance_period_key(titles[index]) or (-1, -1), index)
+    )
+    trend_indices = trend_indices[-4:]
+    quarterly_trend: list[dict[str, Any]] = []
+    for index in trend_indices:
+        period_key = _finance_period_key(titles[index])
+        period = (
+            f"{period_key[0]}.{period_key[1]:02d}"
+            if period_key is not None and period_key[1] > 0
+            else titles[index]
+        )
+        raw_title = raw_titles[index] if index < len(raw_titles) else titles[index]
+        quarterly_trend.append({
+            "period": period,
+            "revenue_eok": (
+                _number(_finance_row_value(revenue_row, titles, index, column_keys))
+                if revenue_row else None
+            ),
+            "op_profit_eok": (
+                _number(_finance_row_value(profit_row, titles, index, column_keys))
+                if profit_row else None
+            ),
+            "op_margin_pct": (
+                _number(_finance_row_value(margin_row, titles, index, column_keys))
+                if margin_row else None
+            ),
+            "is_consensus": _finance_is_estimate(raw_title, titles[index]),
+        })
+
+    if len(actual_indices) < 2:
+        return {"quarterly_trend": quarterly_trend}
     prior_index, latest_index = actual_indices[-2:]
     prior_margin = (
         _number(_finance_row_value(margin_row, titles, prior_index, column_keys))
@@ -411,6 +452,7 @@ def _quarter_finance_metrics(payload: Any) -> dict[str, Any]:
         if profit_row else None
     )
     return {
+        "quarterly_trend": quarterly_trend,
         "op_margin_change_qoq_pct": (
             round(latest_margin - prior_margin, 4)
             if latest_margin is not None and prior_margin is not None else None

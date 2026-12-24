@@ -413,7 +413,15 @@ def test_quarterly_financials_are_requested_only_for_scoring_survivors() -> None
         def get_quarterly_financial_metrics(self, ticker: str, *, cache_date: date) -> dict:
             self.quarter_calls.append(ticker)
             if ticker == "000002":
-                return {"op_margin_change_qoq_pct": 5.0, "quarterly_turnaround": True}
+                return {
+                    "op_margin_change_qoq_pct": 5.0,
+                    "quarterly_turnaround": True,
+                    "quarterly_trend": [{
+                        "period": "2026.09", "revenue_eok": 1500,
+                        "op_profit_eok": 100, "op_margin_pct": 6.7,
+                        "is_consensus": False,
+                    }],
+                }
             return {"op_margin_change_qoq_pct": None, "quarterly_turnaround": False}
 
     naver = QuarterlyNaverCollector()
@@ -439,6 +447,7 @@ def test_quarterly_financials_are_requested_only_for_scoring_survivors() -> None
     assert enriched["op_margin_change_qoq_pct"] == 5.0
     assert enriched["quarterly_turnaround"] is True
     assert enriched["earnings_turnaround"] is True
+    assert enriched["quarterly_trend"][0]["period"] == "2026.09"
 
 
 def test_naver_live_sampling_balances_max_stocks_across_markets() -> None:
@@ -538,6 +547,10 @@ def test_pipeline_skips_dart_for_preferred_stock_and_reports_stage1_exclusions(t
                 "overhang_safe": True,
                 "shareholder_event": False,
                 "shareholder_event_summary": "",
+                "recent_disclosures": [{
+                    "date": "2026-12-01", "title": "공급계약", "category": "catalyst",
+                    "url": "https://dart.fss.or.kr/dsaf001/main.do?rcpNo=20261201000001",
+                }],
             }
 
     naver = PreferredNaverCollector()
@@ -557,6 +570,7 @@ def test_pipeline_skips_dart_for_preferred_stock_and_reports_stage1_exclusions(t
     assert "005935" not in {ticker for ticker, _ in naver.flow_calls}
     assert "005935" not in {call["ticker"] for call in dart.calls}
     assert bundle["collection_stats"]["exclusions"]["common_stock"] == 1
+    assert all(entry["recent_disclosures"][0]["category"] == "catalyst" for entry in bundle["stocks"])
 
 
 def test_two_pass_collection_skips_enrichment_for_small_and_low_liquidity_stocks(tmp_path) -> None:

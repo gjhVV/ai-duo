@@ -80,28 +80,60 @@ def classify_disclosures(
     catalyst_start = as_of - timedelta(days=catalyst_lookback_days)
     overhang_titles: list[str] = []
     catalyst_titles: list[str] = []
+    classified_rows: list[dict[str, Any]] = []
     for row in disclosures:
         title = str(row.get("report_nm", row.get("report_name", "")) or "").strip()
         normalized = _normalized_title(title)
         report_day = _date_from_disclosure(row)
-        if report_day is None or report_day > as_of:
+        if report_day is None or report_day > as_of or not title:
             continue
-        if overhang_start <= report_day <= as_of and any(
+        is_overhang = overhang_start <= report_day <= as_of and any(
             keyword in normalized for keyword in OVERHANG_KEYWORDS
-        ):
-            overhang_titles.append(title)
-        if catalyst_start <= report_day <= as_of and any(
+        )
+        is_catalyst = catalyst_start <= report_day <= as_of and any(
             keyword in normalized for keyword in CATALYST_KEYWORDS
-        ):
+        )
+        if is_overhang:
+            overhang_titles.append(title)
+        if is_catalyst:
             catalyst_titles.append(title)
+        category = "overhang" if is_overhang else "catalyst" if is_catalyst else "general"
+        receipt_no = str(row.get("rcept_no", "") or "").strip()
+        classified_rows.append({
+            "date": report_day.isoformat(),
+            "title": title,
+            "category": category,
+            "url": (
+                f"https://dart.fss.or.kr/dsaf001/main.do?rcpNo={receipt_no}"
+                if receipt_no else None
+            ),
+            "_sort_date": report_day,
+        })
     # Keep one count per disclosure row, while presenting distinct names to UI.
     distinct_catalysts = list(dict.fromkeys(catalyst_titles))
+    priority_rows = sorted(
+        (row for row in classified_rows if row["category"] in {"overhang", "catalyst"}),
+        key=lambda row: row["_sort_date"], reverse=True,
+    )
+    general_rows = sorted(
+        (row for row in classified_rows if row["category"] == "general"),
+        key=lambda row: row["_sort_date"], reverse=True,
+    )
+    recent_rows = sorted(
+        [*priority_rows[:5], *general_rows[:max(0, 5 - len(priority_rows[:5]))]],
+        key=lambda row: row["_sort_date"], reverse=True,
+    )[:5]
+    recent_disclosures = [
+        {key: value for key, value in row.items() if key != "_sort_date"}
+        for row in recent_rows
+    ]
     return {
         "overhang_event_count": len(overhang_titles),
         "overhang_safe": len(overhang_titles) <= overhang_max_events,
         "shareholder_event": bool(catalyst_titles),
         "shareholder_event_summary": "; ".join(distinct_catalysts[:3]),
         "shareholder_event_names": distinct_catalysts,
+        "recent_disclosures": recent_disclosures,
     }
 
 

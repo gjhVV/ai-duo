@@ -1290,6 +1290,11 @@ def build_live_bundle(
                     stock["shareholder_event_summary"] = str(
                         result.get("shareholder_event_summary", "") or ""
                     )
+                    recent_disclosures = result.get("recent_disclosures", [])
+                    stock["recent_disclosures"] = (
+                        list(recent_disclosures[:5])
+                        if isinstance(recent_disclosures, list) else []
+                    )
                 except Exception as exc:
                     dart_failures = 1
                     stock["overhang_safe"] = False
@@ -1373,6 +1378,10 @@ def build_live_bundle(
                 continue
             if not isinstance(quarterly, Mapping):
                 continue
+            trend = quarterly.get("quarterly_trend", [])
+            stock["quarterly_trend"] = (
+                list(trend[-4:]) if isinstance(trend, list) else []
+            )
             margin_change = _finite(quarterly.get("op_margin_change_qoq_pct"))
             if margin_change is not None:
                 stock["op_margin_change_qoq_pct"] = margin_change
@@ -1687,6 +1696,10 @@ def _lookup_item(
         "evidence_reasons": evidence,
         "risk_notes": risks,
         "recent_closes": closes,
+        "rebound_confirmed": analysis.get("rebound_confirmed"),
+        "rebound_signals": list(analysis.get("rebound_signals", [])),
+        "quarterly_trend": list(stock.get("quarterly_trend", []) or [])[-4:],
+        "recent_disclosures": list(stock.get("recent_disclosures", []) or [])[:5],
     })
 
 
@@ -1759,6 +1772,10 @@ def _lookup_only_item(stock: Mapping[str, Any]) -> StockLookupItem:
         "risk_notes": reasons,
         "naver_url": f"https://stock.naver.com/domestic/stock/{ticker}/price",
         "recent_closes": recent_closes,
+        "rebound_confirmed": None,
+        "rebound_signals": [],
+        "quarterly_trend": [],
+        "recent_disclosures": [],
     })
 
 
@@ -1952,6 +1969,10 @@ def inspect_stock_snapshot(
         try:
             quarterly = quarter_method(ticker, cache_date=as_of)
             if isinstance(quarterly, Mapping):
+                trend = quarterly.get("quarterly_trend", [])
+                stock["quarterly_trend"] = (
+                    list(trend[-4:]) if isinstance(trend, list) else []
+                )
                 margin_change = _finite(quarterly.get("op_margin_change_qoq_pct"))
                 if margin_change is not None:
                     stock["op_margin_change_qoq_pct"] = margin_change
@@ -1978,6 +1999,10 @@ def inspect_stock_snapshot(
             stock["overhang_safe"] = bool(stock["overhang_safe"] and events.get("overhang_safe", True))
             stock["shareholder_event"] = bool(stock["shareholder_event"] or events.get("shareholder_event", False))
             stock["shareholder_event_summary"] = str(events.get("shareholder_event_summary") or "")
+            recent_disclosures = events.get("recent_disclosures", [])
+            stock["recent_disclosures"] = (
+                list(recent_disclosures[:5]) if isinstance(recent_disclosures, list) else []
+            )
         except Exception as exc:
             stock["overhang_safe"] = False
             LOGGER.warning("OpenDART collection failed for %s: %s", ticker, exc)

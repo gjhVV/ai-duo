@@ -75,4 +75,6 @@ def analyze_candidate(
         "grade": grade_for_score(total),
         "evidence_reasons": evidence,
         "risk_notes": generate_risk_notes(stages, gate),
+        "rebound_confirmed": stage2.details.get("rebound_confirmed"),
+        "rebound_signals": list(stage2.details.get("rebound_signals", ())),
     }

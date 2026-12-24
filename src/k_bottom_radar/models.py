@@ -129,6 +129,21 @@ class Fundamentals(ContractModel):
     turnaround_label: str
 
 
+class QuarterlyFinancialPoint(ContractModel):
+    period: str
+    revenue_eok: float | None = None
+    op_profit_eok: float | None = None
+    op_margin_pct: float | None = None
+    is_consensus: bool = False
+
+
+class DisclosureItem(ContractModel):
+    date: str
+    title: str
+    category: Literal["catalyst", "overhang", "general"] = "general"
+    url: HttpUrl | None = None
+
+
 class PricePoint(ContractModel):
     date: str = Field(pattern=r"^\d{2}-\d{2}$")
     close: int = Field(gt=0)
@@ -160,6 +175,10 @@ class CandidateStock(ContractModel):
     evidence_reasons: list[str]
     risk_notes: list[str]
     naver_url: HttpUrl
+    rebound_confirmed: bool | None = None
+    rebound_signals: list[str] = Field(default_factory=list)
+    quarterly_trend: list[QuarterlyFinancialPoint] = Field(default_factory=list, max_length=4)
+    recent_disclosures: list[DisclosureItem] = Field(default_factory=list, max_length=5)
 
     @field_validator("ticker", mode="before")
     @classmethod

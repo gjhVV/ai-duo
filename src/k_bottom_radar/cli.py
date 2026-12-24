@@ -145,6 +145,10 @@ def _build_snapshot(
                 "stage1_checks": analysis["stage1_checks"],
                 "evidence_reasons": evidence_reasons,
                 "risk_notes": risk_notes,
+                "rebound_confirmed": analysis.get("rebound_confirmed"),
+                "rebound_signals": list(analysis.get("rebound_signals", [])),
+                "quarterly_trend": list(stock.get("quarterly_trend", []) or [])[-4:],
+                "recent_disclosures": list(stock.get("recent_disclosures", []) or [])[:5],
             }
         )
         prepared.append(candidate)

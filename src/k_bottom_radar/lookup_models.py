@@ -7,7 +7,14 @@ from typing import Annotated, Literal
 
 from pydantic import Field, HttpUrl, field_validator, model_validator
 
-from .models import ContractModel, Fundamentals, StageScores, normalize_ticker_code
+from .models import (
+    ContractModel,
+    DisclosureItem,
+    Fundamentals,
+    QuarterlyFinancialPoint,
+    StageScores,
+    normalize_ticker_code,
+)
 
 
 SelectionStatus = Literal[
@@ -69,6 +76,10 @@ class StockLookupItem(ContractModel):
     risk_notes: list[str]
     naver_url: HttpUrl
     recent_closes: list[Annotated[int, Field(gt=0, strict=True)]] = Field(max_length=20)
+    rebound_confirmed: bool | None = None
+    rebound_signals: list[str] = Field(default_factory=list)
+    quarterly_trend: list[QuarterlyFinancialPoint] = Field(default_factory=list, max_length=4)
+    recent_disclosures: list[DisclosureItem] = Field(default_factory=list, max_length=5)
 
     @field_validator("ticker", mode="before")
     @classmethod
