@@ -1,0 +1,164 @@
+{
+  "schema_version": "1.0.0",
+  "meta": {
+    "generated_at": "2026-12-24T17:40:00+09:00",
+    "market_date": "2026-12-24",
+    "data_mode": "sample",
+    "market_regime": "BULL",
+    "universe_count": 4343,
+    "stage1_passed_count": 1920,
+    "pullback_qualified_count": 42,
+    "final_candidate_count": 2,
+    "data_sources": [
+      "sample_fixture (pullback schema v1.0.0)",
+      "target: naver_stock_api + opendart"
+    ]
+  },
+  "candidates": [
+    {
+      "rank": 1,
+      "ticker": "010120",
+      "name": "LS ELECTRIC(샘플)",
+      "market": "KOSPI",
+      "sector": "전기장비",
+      "current_price": 218500,
+      "change_1d_pct": 2.34,
+      "market_cap_eok": 65550,
+      "avg_value_20d_eok": 842.5,
+      "dist_from_52w_high_pct": -10.8,
+      "dist_from_52w_low_pct": 88.4,
+      "ma20": 212400.0,
+      "ma60": 198600.0,
+      "volume_ratio_20d": 1.42,
+      "vol_dryup_10_60_ratio": 0.72,
+      "relative_strength_20d_pct": 6.4,
+      "total_score": 84.5,
+      "grade": "S",
+      "pullback_tier": "A_DOUBLE_PASS",
+      "scores": {
+        "trend_pullback": 31.0,
+        "flow_dryup": 28.5,
+        "catalyst_rebound": 25.0
+      },
+      "flow_20d": {
+        "foreign_eok": 412.0,
+        "inst_eok": 265.0,
+        "retail_eok": -650.0,
+        "smart_money_mcap_pct": 1.03,
+        "twin_buy_days": 8,
+        "divergence_detected": true
+      },
+      "smart_money_5d_eok": 185.4,
+      "fundamentals": {
+        "per": 18.2,
+        "pbr": 2.9,
+        "roe_pct": 16.8,
+        "debt_ratio_pct": 112.4,
+        "op_margin_pct": 9.6,
+        "turnaround_label": "분기 영업이익 성장 (+24.5% QoQ)"
+      },
+      "rebound_confirmed": true,
+      "rebound_signals": ["20일선 회복", "추세 양전환"],
+      "price_series": [
+        { "date": "12-10", "close": 236000, "cum_smart_flow_eok": 310.0 },
+        { "date": "12-11", "close": 232500, "cum_smart_flow_eok": 345.0 },
+        { "date": "12-12", "close": 227000, "cum_smart_flow_eok": 370.0 },
+        { "date": "12-15", "close": 221000, "cum_smart_flow_eok": 410.0 },
+        { "date": "12-16", "close": 215000, "cum_smart_flow_eok": 442.0 },
+        { "date": "12-17", "close": 211500, "cum_smart_flow_eok": 491.6 },
+        { "date": "12-18", "close": 210000, "cum_smart_flow_eok": 524.0 },
+        { "date": "12-19", "close": 212000, "cum_smart_flow_eok": 566.0 },
+        { "date": "12-22", "close": 213500, "cum_smart_flow_eok": 618.0 },
+        { "date": "12-23", "close": 218500, "cum_smart_flow_eok": 677.0 }
+      ],
+      "evidence_reasons": [
+        "52주 신고가 대비 -10.8% 건전한 눌림 구간에서 20일선(212,400원)을 재돌파했습니다.",
+        "최근 10일 거래량이 60일 평균의 0.72배로 응축된 뒤 외인·기관 5일 +185.4억 순매수가 재유입되었습니다.",
+        "20일 지수 대비 상대강도 +6.4%p로 업종 내 강한 주도 추세를 유지 중입니다."
+      ],
+      "risk_notes": [
+        "52주 저점 대비 +88.4% 상승한 추세 종목이므로 20일선 이탈 시 짧은 방어 손절이 필수입니다."
+      ],
+      "quarterly_trend": [
+        { "period": "2025.12", "revenue_eok": 10850, "op_profit_eok": 940, "op_margin_pct": 8.7, "is_consensus": false },
+        { "period": "2026.03", "revenue_eok": 11200, "op_profit_eok": 1010, "op_margin_pct": 9.0, "is_consensus": false },
+        { "period": "2026.06", "revenue_eok": 11640, "op_profit_eok": 1095, "op_margin_pct": 9.4, "is_consensus": false },
+        { "period": "2026.09", "revenue_eok": 12410, "op_profit_eok": 1215, "op_margin_pct": 9.8, "is_consensus": false }
+      ],
+      "recent_disclosures": [],
+      "naver_url": "https://stock.naver.com/domestic/stock/010120/price"
+    },
+    {
+      "rank": 2,
+      "ticker": "079550",
+      "name": "LIG넥스원(샘플)",
+      "market": "KOSPI",
+      "sector": "우주항공과국방",
+      "current_price": 244000,
+      "change_1d_pct": 0.83,
+      "market_cap_eok": 53680,
+      "avg_value_20d_eok": 612.0,
+      "dist_from_52w_high_pct": -14.2,
+      "dist_from_52w_low_pct": 64.0,
+      "ma20": 246500.0,
+      "ma60": 231000.0,
+      "volume_ratio_20d": 0.88,
+      "vol_dryup_10_60_ratio": 0.68,
+      "relative_strength_20d_pct": 2.9,
+      "total_score": 71.5,
+      "grade": "A",
+      "pullback_tier": "B_TREND_READY",
+      "scores": {
+        "trend_pullback": 25.5,
+        "flow_dryup": 26.0,
+        "catalyst_rebound": 20.0
+      },
+      "flow_20d": {
+        "foreign_eok": 190.0,
+        "inst_eok": 145.0,
+        "retail_eok": -320.0,
+        "smart_money_mcap_pct": 0.62,
+        "twin_buy_days": 6,
+        "divergence_detected": false
+      },
+      "smart_money_5d_eok": 64.2,
+      "fundamentals": {
+        "per": 21.4,
+        "pbr": 3.4,
+        "roe_pct": 15.2,
+        "debt_ratio_pct": 168.0,
+        "op_margin_pct": 8.4,
+        "turnaround_label": "분기 흑자 유지 · 영익률 8.4%"
+      },
+      "rebound_confirmed": false,
+      "rebound_signals": [],
+      "price_series": [
+        { "date": "12-10", "close": 268000, "cum_smart_flow_eok": 180.0 },
+        { "date": "12-11", "close": 262000, "cum_smart_flow_eok": 202.0 },
+        { "date": "12-12", "close": 258000, "cum_smart_flow_eok": 218.0 },
+        { "date": "12-15", "close": 252000, "cum_smart_flow_eok": 240.0 },
+        { "date": "12-16", "close": 248500, "cum_smart_flow_eok": 258.0 },
+        { "date": "12-17", "close": 245000, "cum_smart_flow_eok": 270.8 },
+        { "date": "12-18", "close": 241000, "cum_smart_flow_eok": 284.0 },
+        { "date": "12-19", "close": 241500, "cum_smart_flow_eok": 302.0 },
+        { "date": "12-22", "close": 242000, "cum_smart_flow_eok": 318.0 },
+        { "date": "12-23", "close": 244000, "cum_smart_flow_eok": 335.0 }
+      ],
+      "evidence_reasons": [
+        "52주 고점 대비 -14.2% 눌림에서 60일선(231,000원) 위 지지 및 거래량 응축(0.68x)이 확인됩니다.",
+        "외인·기관 20일 +335억(시총비 +0.62%) 매집이 유지되고 있어 20일선(246,500원) 돌파 시 재상승 후보입니다."
+      ],
+      "risk_notes": [
+        "아직 20일선 직하단 반등 대기 구간이므로 20일선 회복 확인 후 분할 진입을 권장합니다."
+      ],
+      "quarterly_trend": [
+        { "period": "2025.12", "revenue_eok": 8100, "op_profit_eok": 650, "op_margin_pct": 8.0, "is_consensus": false },
+        { "period": "2026.03", "revenue_eok": 8420, "op_profit_eok": 695, "op_margin_pct": 8.3, "is_consensus": false },
+        { "period": "2026.06", "revenue_eok": 8750, "op_profit_eok": 730, "op_margin_pct": 8.3, "is_consensus": false },
+        { "period": "2026.09", "revenue_eok": 9120, "op_profit_eok": 770, "op_margin_pct": 8.4, "is_consensus": false }
+      ],
+      "recent_disclosures": [],
+      "naver_url": "https://stock.naver.com/domestic/stock/079550/price"
+    }
+  ]
+}

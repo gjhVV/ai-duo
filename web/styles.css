@@ -1725,6 +1725,33 @@ body {
   color: var(--pass);
 }
 
+.tier-chip {
+  display: inline-block;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 99px;
+  white-space: nowrap;
+}
+
+.tier-A_DOUBLE_PASS {
+  background: var(--up-bg);
+  color: var(--up);
+  border: 1px solid rgba(198, 52, 40, 0.25);
+}
+
+.tier-B_TREND_READY {
+  background: var(--pass-bg);
+  color: var(--pass);
+  border: 1px solid rgba(17, 116, 86, 0.25);
+}
+
+.tier-C_WATCH {
+  background: var(--surface-tint);
+  color: var(--ink-secondary);
+  border: 1px solid var(--border);
+}
+
 .footer-disclaimer {
   margin-top: 28px;
   padding-top: 16px;
