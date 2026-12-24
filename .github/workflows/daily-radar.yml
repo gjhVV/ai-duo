@@ -106,7 +106,7 @@ jobs:
           INPUT_DISABLE_DART: ${{ inputs.disable_dart }}
         run: |
           export RADAR_MIN_MARKET_CAP_EOK="${INPUT_MIN_MARKET_CAP:-300}"
-          ARGS=("--live" "--output" "data/radar_snapshot.json" "--lookup-output" "data/stock_lookup.json" "--pullback-output" "data/pullback_snapshot.json")
+          ARGS=("--live" "--output" "data/radar_snapshot.json" "--lookup-output" "data/stock_lookup.json" "--pullback-output" "data/pullback_snapshot.json" "--t0-output" "data/t0_pattern_snapshot.json" "--peak-output" "data/peak_exit_snapshot.json")
           MARKETS_VAL="${INPUT_MARKETS:-KOSPI,KOSDAQ}"
           ARGS+=("--markets" "$MARKETS_VAL")
           MAX_VAL="${INPUT_MAX_STOCKS:-all}"
@@ -126,6 +126,8 @@ jobs:
           python -m k_bottom_radar validate --input data/radar_snapshot.json
           python -m k_bottom_radar validate-lookup --input data/stock_lookup.json
           python -m k_bottom_radar validate-pullback --input data/pullback_snapshot.json
+          python -m k_bottom_radar validate-t0 --input data/t0_pattern_snapshot.json
+          python -m k_bottom_radar validate-peak --input data/peak_exit_snapshot.json
 
       - name: Sync KIS holdings into watchlist (optional read-only)
         env:
@@ -395,6 +397,66 @@ jobs:
                           f"| {f20['smart_money_mcap_pct']:+.2f}%{dry_txt} "
                           f"| **{c['total_score']:.1f}** ({c['grade']}) |"
                       )
+
+          t0_path = Path("data/t0_pattern_snapshot.json")
+          if t0_path.exists():
+              t0 = json.loads(t0_path.read_text(encoding="utf-8"))
+              tm = t0["meta"]
+              tb = t0["backtest"]
+              t_cands = t0.get("matched_low_candidates", [])
+              print()
+              print(f"### 🎯 52주 신고가 저가 전후(T0) 무누수 백테스트 · 저가 매칭 ({tm['market_date']})")
+              print(
+                  f"- **표본**: 신고가 성공군 `{tm['winner_count']}` vs 저가 대조군 `{tm['control_count']}` · 저가권 탐색 `{tm['low_zone_scanned_count']}` → 매칭 `Top {tm['matched_candidate_count']}`"
+              )
+              print(
+                  f"- **T0 무누수 백테스트 ({tb['total_periods']}개 시점 · {tb['total_picks']}건)**: 20D 승률 `{tb['hit_rate_20d_pct']:.1f}%` (평균 `{tb['avg_return_20d_pct']:+.1f}%`) · 60D 승률 `{tb['hit_rate_60d_pct']:.1f}%` (평균 `{tb['avg_return_60d_pct']:+.1f}%`, KOSPI `{tb['kospi_benchmark_60d_pct']:+.1f}%`, Alpha `{tb['alpha_60d_pct']:+.1f}%p`, MDD `{tb['max_drawdown_pct']:.1f}%`)"
+              )
+              if t_cands:
+                  print()
+                  print("| # | 종목 (코드) | 현재가 / 저점 이격 | 20D 수급 / 응축 | 일치 이륙 신호 | T0 유사도 |")
+                  print("|---:|---|---:|---:|---|---:|")
+                  for c in t_cands[:10]:
+                      dry = c.get("vol_dryup_10_60_ratio")
+                      dry_txt = f" (응축 {dry:.2f}x)" if dry is not None else ""
+                      sigs = " · ".join((c.get("matched_signals") or [])[:3]) or "-"
+                      print(
+                          f"| {c['rank']} | [{c['name']}]({c['naver_url']}) (`{c['ticker']}`) "
+                          f"| {c['current_price']:,}원 (저 +{c['dist_from_52w_low_pct']:.1f}%) "
+                          f"| {c['flow_20d_mcap_pct']:+.2f}%{dry_txt} "
+                          f"| {sigs} "
+                          f"| **{c['t0_match_score']:.1f}** ({c['grade']}) |"
+                      )
+
+          peak_path = Path("data/peak_exit_snapshot.json")
+          if peak_path.exists():
+              pk = json.loads(peak_path.read_text(encoding="utf-8"))
+              pkm = pk["meta"]
+              strats = pk.get("strategy_backtests", [])
+              radar_top = pk.get("peak_radar_items", [])
+              print()
+              print(f"### 🎨 52주 고가 전후(Peak) 검증 · 예술적 매도 전략 백테스트 ({pkm['market_date']})")
+              print(
+                  f"- **표본**: 천장 하락군 `{pkm['peaked_sample_count']}` vs 추세 유지군 `{pkm['continued_sample_count']}` · 랠리 매도 백테스트 `{pkm['backtest_trade_count']}`건 (왕복 0.35% 차감)"
+              )
+              if strats:
+                  print()
+                  print("| 매도 전략 | 승률 | 평균 순수익률 | 최고가 포착률 | 회피 낙폭 | MDD / 보유일 |")
+                  print("|---|---:|---:|---:|---:|---:|")
+                  for s in strats:
+                      mark = " ★" if s.get("is_recommended") else ""
+                      print(
+                          f"| {s['label']}{mark} | {s['win_rate_pct']:.1f}% | **{s['avg_net_return_pct']:+.1f}%** "
+                          f"| **{s['avg_peak_capture_pct']:.1f}%** | {s['avoided_crash_pct']:+.1f}% "
+                          f"| {s['max_drawdown_pct']:.1f}% / {s['avg_holding_days']:.1f}일 |"
+                      )
+              if radar_top:
+                  stage_txt = {"EXIT_TOP_ALERT": "🔴 천장 경보", "SPLIT_SELL_2": "🟠 2차 분할", "SPLIT_SELL_1": "🟡 1차 익절", "HOLD_TREND": "🟢 추세 유지"}
+                  top_line = ", ".join(
+                      f"{r['name']} `{r['peak_risk_score']:.0f}점`({stage_txt.get(r['sell_stage'], r['sell_stage'])})"
+                      for r in radar_top[:5]
+                  )
+                  print(f"- **고점권 천장 위험도 상위**: {top_line}")
           PY
           cat /tmp/radar_report.md >> "$GITHUB_STEP_SUMMARY"
           cat /tmp/radar_report.md
@@ -421,6 +483,8 @@ jobs:
             data/radar_snapshot.json
             data/stock_lookup.json
             data/pullback_snapshot.json
+            data/t0_pattern_snapshot.json
+            data/peak_exit_snapshot.json
             data/exit_snapshot.json
             data/ml_snapshot.json
             data/pipeline_health.json
@@ -436,6 +500,8 @@ jobs:
           cp data/radar_snapshot.sample.json _site/data/radar_snapshot.sample.json
           cp data/stock_lookup.sample.json _site/data/stock_lookup.sample.json
           cp data/pullback_snapshot.sample.json _site/data/pullback_snapshot.sample.json
+          cp data/t0_pattern_snapshot.sample.json _site/data/t0_pattern_snapshot.sample.json
+          cp data/peak_exit_snapshot.sample.json _site/data/peak_exit_snapshot.sample.json
           cp data/exit_snapshot.sample.json _site/data/exit_snapshot.sample.json
           cp data/ml_snapshot.sample.json _site/data/ml_snapshot.sample.json
           cp data/pipeline_health.sample.json _site/data/pipeline_health.sample.json
@@ -444,6 +510,12 @@ jobs:
           fi
           if [ -f data/pullback_snapshot.json ]; then
             cp data/pullback_snapshot.json _site/data/pullback_snapshot.json
+          fi
+          if [ -f data/t0_pattern_snapshot.json ]; then
+            cp data/t0_pattern_snapshot.json _site/data/t0_pattern_snapshot.json
+          fi
+          if [ -f data/peak_exit_snapshot.json ]; then
+            cp data/peak_exit_snapshot.json _site/data/peak_exit_snapshot.json
           fi
           if [ -f data/exit_snapshot.json ]; then
             cp data/exit_snapshot.json _site/data/exit_snapshot.json
