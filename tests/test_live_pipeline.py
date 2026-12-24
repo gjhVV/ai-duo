@@ -14,6 +14,7 @@ from k_bottom_radar.pipeline import (
     _assign_sector_context,
     _make_backtest_periods,
     _daily_rows,
+    build_peak_exit_snapshot,
     build_live_bundle,
     build_lookup_snapshot,
     passes_smart_flow_cutoff,
@@ -155,9 +156,10 @@ class MockNaverCollector:
 
 
 def test_mock_live_pipeline_builds_contract_snapshot_and_backtest() -> None:
+    naver = MockNaverCollector()
     bundle = build_live_bundle(
         krx_collector=MockKRXCollector(),
-        naver_collector=MockNaverCollector(),
+        naver_collector=naver,
         market_date=MARKET_DATE,
         markets="KOSPI,KOSDAQ",
         source="krx",
@@ -205,6 +207,11 @@ def test_mock_live_pipeline_builds_contract_snapshot_and_backtest() -> None:
     assert follower.flow_20d.divergence_detected is True
     assert follower.relative_strength_20d_pct is not None
     assert len(follower.price_series) == 20
+    peak_calls_before = (len(naver.daily_calls), len(naver.flow_calls), len(naver.profile_calls))
+    peak_snapshot = build_peak_exit_snapshot(bundle)
+    assert len(peak_snapshot.peak_metrics) == 8
+    assert len(peak_snapshot.strategy_backtests) == 5
+    assert peak_calls_before == (len(naver.daily_calls), len(naver.flow_calls), len(naver.profile_calls))
 
 
 def test_live_cli_passes_options_and_writes_valid_snapshot(tmp_path, monkeypatch, caplog, capsys) -> None:

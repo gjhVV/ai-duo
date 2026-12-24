@@ -35,12 +35,14 @@ from .lookup_models import StockLookupSnapshot
 from .models import CandidateStock, RadarSnapshot
 from .pullback_models import PullbackSnapshot
 from .t0_models import T0PatternSnapshot
+from .peak_models import PeakExitSnapshot
 from .pipeline import (
     _passes_candidate_cutoffs,
     apply_sector_cap,
     build_live_bundle,
     build_pullback_snapshot,
     build_t0_snapshot,
+    build_peak_exit_snapshot,
     build_lookup_snapshot,
     calibrated_scores,
     candidate_explanations,
@@ -56,6 +58,7 @@ SAMPLE_PATH = Path(__file__).resolve().parents[2] / "data" / "radar_snapshot.sam
 EXIT_SAMPLE_PATH = Path(__file__).resolve().parents[2] / "data" / "exit_snapshot.sample.json"
 PULLBACK_SAMPLE_PATH = Path(__file__).resolve().parents[2] / "data" / "pullback_snapshot.sample.json"
 T0_SAMPLE_PATH = Path(__file__).resolve().parents[2] / "data" / "t0_pattern_snapshot.sample.json"
+PEAK_SAMPLE_PATH = Path(__file__).resolve().parents[2] / "data" / "peak_exit_snapshot.sample.json"
 
 
 def _build_snapshot(
@@ -221,6 +224,7 @@ def run_command(
     lookup_output: Path | None = None,
     pullback_output: Path | None = None,
     t0_output: Path | None = None,
+    peak_output: Path | None = None,
 ) -> RadarSnapshot:
     """Run a prepared bundle, validate a snapshot, or use the sample fixture.
 
@@ -251,7 +255,7 @@ def run_command(
     bundle = None
     output_paths = [
         path.resolve()
-        for path in (output_path, lookup_output, pullback_output, t0_output)
+        for path in (output_path, lookup_output, pullback_output, t0_output, peak_output)
         if path is not None
     ]
     if len(output_paths) != len(set(output_paths)):
@@ -328,6 +332,16 @@ def run_command(
                 allow_negative_flow=allow_negative_flow,
                 max_per_sector=2 if max_per_sector is None else max_per_sector,
             )
+    peak_snapshot = None
+    if peak_output is not None:
+        if bundle is None:
+            if input_path is not None:
+                raise ValueError("--peak-output requires a collected or prepared bundle")
+            peak_snapshot = PeakExitSnapshot.model_validate_json(
+                PEAK_SAMPLE_PATH.read_text(encoding="utf-8")
+            )
+        else:
+            peak_snapshot = build_peak_exit_snapshot(bundle, config=active_config)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     temporary = output_path.with_name(f".{output_path.name}.tmp")
     temporary.write_text(snapshot.model_dump_json(indent=2) + "\n", encoding="utf-8")
@@ -344,6 +358,11 @@ def run_command(
         temporary = t0_output.with_name(f".{t0_output.name}.tmp")
         temporary.write_text(t0_snapshot.model_dump_json(indent=2) + "\n", encoding="utf-8")
         temporary.replace(t0_output)
+    if peak_snapshot is not None:
+        peak_output.parent.mkdir(parents=True, exist_ok=True)
+        temporary = peak_output.with_name(f".{peak_output.name}.tmp")
+        temporary.write_text(peak_snapshot.model_dump_json(indent=2) + "\n", encoding="utf-8")
+        temporary.replace(peak_output)
     return snapshot
 
 
@@ -355,6 +374,11 @@ def validate_pullback_command(input_path: Path) -> PullbackSnapshot:
 def validate_t0_command(input_path: Path) -> T0PatternSnapshot:
     """Validate a saved T0 analysis snapshot."""
     return T0PatternSnapshot.model_validate_json(input_path.read_text(encoding="utf-8"))
+
+
+def validate_peak_command(input_path: Path) -> PeakExitSnapshot:
+    """Validate a saved Phase 16 peak exit report."""
+    return PeakExitSnapshot.model_validate_json(input_path.read_text(encoding="utf-8"))
 
 
 def kis_sync_command(
@@ -631,6 +655,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--t0-output", type=Path,
         help="write T0 pattern analysis and low-match snapshot from the same collection",
     )
+    run_parser.add_argument(
+        "--peak-output", type=Path,
+        help="write Phase 16 peak distribution and exit strategy analysis from the same collection",
+    )
     lookup_parser = subparsers.add_parser("validate-lookup", help="validate a stock lookup JSON")
     lookup_parser.add_argument("--input", type=Path, required=True, help="lookup JSON path")
     inspect_parser = subparsers.add_parser("inspect", help="diagnose one live stock by name or six-digit ticker")
@@ -654,6 +682,13 @@ def build_parser() -> argparse.ArgumentParser:
     validate_t0_parser.add_argument(
         "--input", type=Path, default=Path("data/t0_pattern_snapshot.json"),
         help="T0 pattern snapshot JSON path",
+    )
+    validate_peak_parser = subparsers.add_parser(
+        "validate-peak", help="validate a Phase 16 peak exit snapshot"
+    )
+    validate_peak_parser.add_argument(
+        "--input", type=Path, default=Path("data/peak_exit_snapshot.json"),
+        help="peak exit snapshot JSON path",
     )
     exit_parser = subparsers.add_parser("exit", help="generate or copy an Exit Monitor snapshot")
     exit_parser.add_argument("--live", action="store_true", help="collect current Naver and optional OpenDART data")
@@ -794,6 +829,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 lookup_output=args.lookup_output,
                 pullback_output=args.pullback_output,
                 t0_output=args.t0_output,
+                peak_output=args.peak_output,
             )
             print(
                 f"snapshot written: {args.output} "
@@ -805,6 +841,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"pullback snapshot written: {args.pullback_output}")
             if args.t0_output is not None:
                 print(f"T0 pattern snapshot written: {args.t0_output}")
+            if args.peak_output is not None:
+                print(f"peak exit snapshot written: {args.peak_output}")
         elif args.command == "validate-lookup":
             lookup = StockLookupSnapshot.model_validate_json(args.input.read_text(encoding="utf-8"))
             print(f"stock lookup valid: {args.input} (schema={lookup.schema_version}, stocks={len(lookup.stocks)})")
@@ -845,6 +883,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(
                 f"T0 pattern snapshot valid: {args.input} "
                 f"(schema={snapshot.schema_version}, candidates={len(snapshot.matched_low_candidates)})"
+            )
+        elif args.command == "validate-peak":
+            snapshot = validate_peak_command(args.input)
+            print(
+                f"peak exit snapshot valid: {args.input} "
+                f"(schema={snapshot.schema_version}, radar_items={len(snapshot.peak_radar_items)})"
             )
         elif args.command == "exit":
             snapshot = exit_command(

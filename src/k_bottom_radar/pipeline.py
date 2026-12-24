@@ -34,6 +34,8 @@ from .screener.stage1_filter import evaluate_stage1, filter_stage1
 from .screener.pullback import score_pullback
 from .t0_models import T0PatternSnapshot
 from .analysis.t0_pattern import build_t0_pattern_snapshot
+from .peak_models import PeakExitSnapshot
+from .analysis.peak_exit import build_peak_exit_snapshot as analyze_peak_exit_snapshot
 
 
 WON_PER_EOK = 100_000_000
@@ -1478,6 +1480,8 @@ def build_live_bundle(
         min_score=min_score,
         index_histories=index_histories,
     )
+    # Phase 15 & 16 consume the same daily and investor-flow records already
+    # collected for this run without making another provider request.
     t0_entries: list[dict[str, Any]] = []
     for entry in entries:
         t0_entries.append({
@@ -1519,6 +1523,7 @@ def build_live_bundle(
         "stocks": [entry["stock"] for entry in entries],
         "t0_entries": t0_entries,
         "t0_index_histories": t0_index_histories,
+        "peak_entries": t0_entries,
         "lookup_only_stocks": lookup_only_stocks,
         "reference_observations": reference_observations,
         "backtest_periods": backtest_periods,
@@ -1535,6 +1540,13 @@ def build_live_bundle(
         },
         "reference_groups": {"winners": len(winners), "controls": len(controls)},
     }
+
+
+def build_peak_exit_snapshot(
+    bundle: Mapping[str, Any], *, config: RadarConfig | None = None,
+) -> PeakExitSnapshot:
+    """Build Phase 16 from the existing live bundle without extra requests."""
+    return analyze_peak_exit_snapshot(bundle, config=config or RadarConfig.from_env())
 
 
 def build_pullback_snapshot(
