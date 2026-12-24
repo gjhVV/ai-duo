@@ -1,0 +1,133 @@
+{
+  "total_samples": 5620,
+  "hit_rate_20d_pct": 45.93,
+  "hit_rate_60d_pct": 33.83,
+  "tp1_hit_rate_60d_pct": 40.71,
+  "avg_return_20d_pct": -0.1198,
+  "avg_return_60d_pct": -5.254,
+  "offset_count": 12,
+  "t0_top_quartile_hit_rate_60d_pct": 30.82,
+  "t0_bottom_quartile_hit_rate_60d_pct": 39.43,
+  "periods": [
+    {
+      "offset": 70,
+      "market_date": "2026-09-11",
+      "total_samples": 389,
+      "hit_rate_20d_pct": 18.25,
+      "hit_rate_60d_pct": 27.76,
+      "tp1_hit_rate_60d_pct": 29.82,
+      "avg_return_20d_pct": -7.9059,
+      "avg_return_60d_pct": -6.6181
+    },
+    {
+      "offset": 85,
+      "market_date": "2026-08-21",
+      "total_samples": 492,
+      "hit_rate_20d_pct": 62.4,
+      "hit_rate_60d_pct": 20.93,
+      "tp1_hit_rate_60d_pct": 42.48,
+      "avg_return_20d_pct": 5.5292,
+      "avg_return_60d_pct": -9.1531
+    },
+    {
+      "offset": 100,
+      "market_date": "2026-07-30",
+      "total_samples": 734,
+      "hit_rate_20d_pct": 94.28,
+      "hit_rate_60d_pct": 66.35,
+      "tp1_hit_rate_60d_pct": 85.97,
+      "avg_return_20d_pct": 24.8675,
+      "avg_return_60d_pct": 14.7204
+    },
+    {
+      "offset": 115,
+      "market_date": "2026-07-08",
+      "total_samples": 605,
+      "hit_rate_20d_pct": 67.6,
+      "hit_rate_60d_pct": 70.41,
+      "tp1_hit_rate_60d_pct": 51.9,
+      "avg_return_20d_pct": 4.9191,
+      "avg_return_60d_pct": 12.5505
+    },
+    {
+      "offset": 130,
+      "market_date": "2026-06-17",
+      "total_samples": 646,
+      "hit_rate_20d_pct": 9.44,
+      "hit_rate_60d_pct": 25.54,
+      "tp1_hit_rate_60d_pct": 14.86,
+      "avg_return_20d_pct": -14.3784,
+      "avg_return_60d_pct": -8.6169
+    },
+    {
+      "offset": 145,
+      "market_date": "2026-05-26",
+      "total_samples": 538,
+      "hit_rate_20d_pct": 4.09,
+      "hit_rate_60d_pct": 12.27,
+      "tp1_hit_rate_60d_pct": 9.11,
+      "avg_return_20d_pct": -21.2516,
+      "avg_return_60d_pct": -19.5979
+    },
+    {
+      "offset": 160,
+      "market_date": "2026-04-30",
+      "total_samples": 297,
+      "hit_rate_20d_pct": 5.05,
+      "hit_rate_60d_pct": 4.04,
+      "tp1_hit_rate_60d_pct": 13.13,
+      "avg_return_20d_pct": -20.4458,
+      "avg_return_60d_pct": -36.6584
+    },
+    {
+      "offset": 175,
+      "market_date": "2026-04-09",
+      "total_samples": 414,
+      "hit_rate_20d_pct": 59.18,
+      "hit_rate_60d_pct": 9.42,
+      "tp1_hit_rate_60d_pct": 54.35,
+      "avg_return_20d_pct": 6.6075,
+      "avg_return_60d_pct": -24.7073
+    },
+    {
+      "offset": 190,
+      "market_date": "2026-03-19",
+      "total_samples": 459,
+      "hit_rate_20d_pct": 79.08,
+      "hit_rate_60d_pct": 16.34,
+      "tp1_hit_rate_60d_pct": 38.56,
+      "avg_return_20d_pct": 8.8427,
+      "avg_return_60d_pct": -12.3278
+    },
+    {
+      "offset": 205,
+      "market_date": "2026-02-25",
+      "total_samples": 305,
+      "hit_rate_20d_pct": 16.39,
+      "hit_rate_60d_pct": 20.33,
+      "tp1_hit_rate_60d_pct": 17.7,
+      "avg_return_20d_pct": -8.6304,
+      "avg_return_60d_pct": -11.9594
+    },
+    {
+      "offset": 220,
+      "market_date": "2026-01-30",
+      "total_samples": 346,
+      "hit_rate_20d_pct": 23.7,
+      "hit_rate_60d_pct": 49.13,
+      "tp1_hit_rate_60d_pct": 42.2,
+      "avg_return_20d_pct": -6.2095,
+      "avg_return_60d_pct": 7.2613
+    },
+    {
+      "offset": 235,
+      "market_date": "2026-01-09",
+      "total_samples": 395,
+      "hit_rate_20d_pct": 66.84,
+      "hit_rate_60d_pct": 47.59,
+      "tp1_hit_rate_60d_pct": 58.73,
+      "avg_return_20d_pct": 8.1856,
+      "avg_return_60d_pct": 8.0327
+    }
+  ]
+}
