@@ -1752,6 +1752,42 @@ body {
   border: 1px solid var(--border);
 }
 
+.phase-chip {
+  display: inline-block;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 99px;
+  white-space: nowrap;
+}
+
+.phase-pre_t0 {
+  background: var(--down-bg);
+  color: var(--down);
+  border: 1px solid rgba(27, 92, 168, 0.25);
+}
+
+.phase-launch {
+  background: var(--up-bg);
+  color: var(--up);
+  border: 1px solid rgba(198, 52, 40, 0.25);
+}
+
+.t0-sig-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.t0-sig-chip {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  color: var(--ink-secondary);
+}
+
 .footer-disclaimer {
   margin-top: 28px;
   padding-top: 16px;
