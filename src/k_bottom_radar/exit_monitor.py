@@ -6,6 +6,7 @@ from datetime import date, datetime, timedelta
 import logging
 import math
 from pathlib import Path
+import re
 from typing import Any, Mapping, Sequence
 
 from .collectors.cache import JsonCache
@@ -147,6 +148,47 @@ def _sector_for_profile(profile: Mapping[str, Any], listing: Mapping[str, Any], 
     return sector or "업종 미분류"
 
 
+def resolve_ticker_query(
+    query: str, listings: Sequence[Mapping[str, Any]]
+) -> tuple[str, str]:
+    """Resolve a six-digit ticker or a Korean listing name to code and name."""
+    text = str(query or "").strip()
+    if not text:
+        raise ValueError("종목명 또는 6자리 종목코드를 입력하세요")
+    listing_rows = [row for row in listings if isinstance(row, Mapping)]
+
+    def row_code(row: Mapping[str, Any]) -> str:
+        for key in ("ticker", "itemCode", "stockCode", "code"):
+            value = row.get(key)
+            if value is not None and str(value).strip():
+                return str(value).strip().zfill(6)
+        return ""
+
+    def row_name(row: Mapping[str, Any]) -> str:
+        for key in ("name", "stockName", "itemName"):
+            value = row.get(key)
+            if value is not None and str(value).strip():
+                return str(value).strip()
+        return ""
+
+    code_match = re.search(r"(?<!\d)(\d{6})(?!\d)", text)
+    if code_match:
+        ticker = code_match.group(1)
+        row = next((item for item in listing_rows if row_code(item) == ticker), None)
+        return ticker, row_name(row) if row and row_name(row) else text if text != ticker else ticker
+
+    normalized = text.casefold()
+    for row in listing_rows:
+        name = row_name(row)
+        if name.casefold() == normalized:
+            return row_code(row), name
+    for row in listing_rows:
+        name = row_name(row)
+        if normalized in name.casefold():
+            return row_code(row), name
+    raise ValueError(f"종목 마스터에서 '{text}' 종목을 찾을 수 없습니다")
+
+
 def _price_series(rows: Sequence[Mapping[str, Any]]) -> list[ExitPricePoint]:
     result: list[ExitPricePoint] = []
     start = max(0, len(rows) - 20)
@@ -171,7 +213,7 @@ def _reason_text(signals: ExitSignals, metrics: Mapping[str, float], position: W
         )
     if signals.trailing_stop_hit:
         reasons.append(
-            f"매수 이후 최고가 대비 {metrics['drawdown_pct']:.2f}%로 트레일링 스탑({position.trailing_stop_pct:.1f}%)을 이탈했습니다."
+            f"매수 이후 최고가 대비 {metrics['drawdown_pct']:.2f}%로 트레일링 스탑({metrics['effective_trailing_pct']:.1f}%)을 이탈했습니다."
         )
     if signals.below_ma20:
         reasons.append(
@@ -191,7 +233,11 @@ def _reason_text(signals: ExitSignals, metrics: Mapping[str, float], position: W
         reasons.append(
             f"보유 {int(metrics['holding_days'])}거래일 경과, 수익률 {metrics['return_pct']:+.2f}%와 20일 수급 부진으로 시간 손절 기준에 도달했습니다."
         )
-    if signals.take_profit_2_hit:
+    if signals.overheated_ma20:
+        reasons.append(
+            f"현재가가 20일선보다 {metrics['ma20_gap_pct']:.1f}% 높아 단기 과열 분할 익절 구간에 도달했습니다."
+        )
+    elif signals.take_profit_2_hit:
         reasons.append(
             f"매수가 대비 {metrics['return_pct']:+.2f}%로 2차 분할 익절 구간에 도달했습니다. 권고 비중 30%를 검토하세요."
         )
@@ -206,7 +252,16 @@ def _reason_text(signals: ExitSignals, metrics: Mapping[str, float], position: W
         reasons.append(
             f"최근 5일({metrics['flow_5d']:+.1f}억)·20일({metrics['flow_20d']:+.1f}억) 외인·기관 합산 수급을 확인하세요."
         )
-    if len(reasons) < 4:
+    if metrics["breakeven_lock_active"]:
+        lock_reason = (
+            f"최고/현재 수익률 +12% 도달로 본전 보호 잠금을 적용해 방어 손절선을 "
+            f"매수가의 +1%인 {metrics['breakeven_lock_price']:,.0f}원 이상으로 올렸습니다."
+        )
+        if len(reasons) >= 4:
+            reasons[-1] = lock_reason
+        else:
+            reasons.append(lock_reason)
+    elif len(reasons) < 4:
         reasons.append(
             f"자동 방어 손절선은 {metrics['stop_price']:,.0f}원이며, 매수 기준 손실 한도는 {position.stop_loss_pct:.1f}%입니다."
         )
@@ -224,6 +279,7 @@ def evaluate_position(
     market_cap_eok: float = 0.0,
     overhang_event_count: int = 0,
     name: str | None = None,
+    market_regime: str | None = None,
 ) -> ExitPosition:
     """Calculate one holding's nine exit signals and defensive stop price."""
     holding = position if isinstance(position, WatchlistPosition) else WatchlistPosition.model_validate(position)
@@ -238,6 +294,11 @@ def evaluate_position(
     current_price = float(current["close"])
     close_window = daily[-20:]
     ma20 = sum(float(row["close"]) for row in close_window) / len(close_window)
+    previous_window = daily[-21:-1]
+    previous_ma20 = (
+        sum(float(row["close"]) for row in previous_window[-20:]) / len(previous_window[-20:])
+        if previous_window else 0.0
+    )
     volume_history = daily[-21:-1]
     average_volume = (
         sum(float(row["volume"]) for row in volume_history) / len(volume_history)
@@ -268,20 +329,41 @@ def evaluate_position(
         (float(current["open"]) - current_price) / float(current["open"]) * 100
         if float(current["open"]) > 0 else 0.0
     )
+    below_ma20 = ma20 > 0 and (
+        current_price <= ma20 * 0.98
+        or (
+            len(daily) > 1
+            and current_price < ma20
+            and float(daily[-2]["close"]) < previous_ma20
+        )
+    )
+    effective_trailing_pct = holding.trailing_stop_pct
+    if market_regime == "BEAR":
+        effective_trailing_pct = min(-3.0, holding.trailing_stop_pct + 2.0)
+    ma20_gap_pct = (current_price / ma20 - 1) * 100 if ma20 > 0 else 0.0
+    overheated_ma20 = ma20 > 0 and ma20_gap_pct >= 25.0 - THRESHOLD_EPSILON
+    breakeven_lock_price = int(round(holding.avg_buy_price * 1.01))
+    breakeven_lock_active = (
+        peak_return_pct >= 12.0 - THRESHOLD_EPSILON
+        or return_pct >= 12.0 - THRESHOLD_EPSILON
+    )
 
     signals = ExitSignals(
         stop_loss_hit=return_pct <= holding.stop_loss_pct + THRESHOLD_EPSILON,
         trailing_stop_hit=(
             peak_return_pct >= 10.0 - THRESHOLD_EPSILON
-            and drawdown_pct <= holding.trailing_stop_pct + THRESHOLD_EPSILON
+            and drawdown_pct <= effective_trailing_pct + THRESHOLD_EPSILON
         ),
-        below_ma20=ma20 > 0 and current_price < ma20,
+        below_ma20=below_ma20,
         flow_reversal=(
             flow_5d < 0
             and flow_reversal_days >= 3
             and flow_5d_mcap_pct <= -0.3 + THRESHOLD_EPSILON
         ),
-        climax_volume=volume_ratio >= 3.0 and (change_1d_pct <= -2.0 or bearish_body_pct <= -3.0),
+        climax_volume=(
+            volume_ratio >= 3.0
+            and (change_1d_pct <= -2.0 or bearish_body_pct >= 3.0 - THRESHOLD_EPSILON)
+        ),
         overhang_alert=overhang_event_count >= 1,
         time_stop_hit=holding_days >= 25 and return_pct < 3.0 and flow_20d <= 0,
         take_profit_1_hit=return_pct >= holding.take_profit_1_pct - THRESHOLD_EPSILON,
@@ -292,6 +374,7 @@ def evaluate_position(
                 and dist_high_pct >= -8.0 - THRESHOLD_EPSILON
             )
         ),
+        overheated_ma20=overheated_ma20,
     )
     alert_active = any(getattr(signals, key) for key in EXIT_ALERT_SIGNALS)
     if alert_active:
@@ -307,6 +390,9 @@ def evaluate_position(
         }
         active_labels = [label for key, label in alert_labels.items() if getattr(signals, key)]
         action_label = f"🔴 {' · '.join(active_labels[:2])} 경보"
+    elif signals.overheated_ma20:
+        status = "TAKE_PROFIT"
+        action_label = "🟡 단기 과열 분할 익절 (MA20 +25%↑)"
     elif signals.take_profit_2_hit:
         status = "TAKE_PROFIT"
         action_label = "🟡 2차 분할 익절 (30% 권장)"
@@ -323,9 +409,11 @@ def evaluate_position(
     if peak_return_pct >= 10.0 - THRESHOLD_EPSILON:
         stop_price = max(
             stop_price,
-            int(round(peak_price * (1 + holding.trailing_stop_pct / 100))),
+            int(round(peak_price * (1 + effective_trailing_pct / 100))),
             int(round(ma20)) if ma20 > 0 else 0,
         )
+    if breakeven_lock_active:
+        stop_price = max(stop_price, breakeven_lock_price)
     stop_price = max(1, stop_price)
     metrics = {
         "return_pct": return_pct,
@@ -338,6 +426,10 @@ def evaluate_position(
         "volume_ratio": volume_ratio,
         "holding_days": float(holding_days),
         "stop_price": float(stop_price),
+        "effective_trailing_pct": effective_trailing_pct,
+        "ma20_gap_pct": ma20_gap_pct,
+        "breakeven_lock_active": float(breakeven_lock_active),
+        "breakeven_lock_price": float(breakeven_lock_price),
     }
     return ExitPosition(
         ticker=holding.ticker,
@@ -375,6 +467,7 @@ def _make_snapshot(
     market_date: date,
     data_sources: Sequence[str],
     data_mode: str = "live",
+    market_regime: str | None = None,
 ) -> ExitSnapshot:
     sorted_positions = sorted(
         positions,
@@ -399,6 +492,7 @@ def _make_snapshot(
             take_profit_count=counts["TAKE_PROFIT"],
             exit_alert_count=counts["EXIT_ALERT"],
             data_sources=list(data_sources),
+            market_regime=market_regime,
         ),
         positions=sorted_positions,
     )
@@ -444,6 +538,23 @@ def build_exit_snapshot(
                 industry_map = candidate_map
         except Exception as exc:
             LOGGER.warning("Naver industry mapping failed during exit monitor: %s", exc)
+
+    market_regime: str | None = None
+    get_index_data = getattr(naver, "get_index_daily_market_data", None)
+    if callable(get_index_data):
+        index_histories: dict[str, Any] = {}
+        for index_market in ("KOSPI", "KOSDAQ"):
+            try:
+                index_rows = get_index_data(index_market, as_of - timedelta(days=150), as_of)
+                if index_rows:
+                    index_histories[index_market] = index_rows
+            except Exception as exc:
+                LOGGER.warning("Naver %s index lookup failed during exit monitor: %s", index_market, exc)
+        if index_histories:
+            # Reuse the radar's regime aggregation so both commands apply the same rule.
+            from .pipeline import _combined_market_regime
+
+            market_regime = _combined_market_regime(index_histories)
 
     results: list[ExitPosition] = []
     data_sources = ["naver_stock_api"]
@@ -503,8 +614,11 @@ def build_exit_snapshot(
                 market_cap_eok=market_cap,
                 overhang_event_count=overhang_count,
                 name=str(profile.get("name") or listing.get("name") or position.name or ticker),
+                market_regime=market_regime,
             )
         )
     if dart_used:
         data_sources.append("opendart")
-    return _make_snapshot(results, market_date=as_of, data_sources=data_sources)
+    return _make_snapshot(
+        results, market_date=as_of, data_sources=data_sources, market_regime=market_regime
+    )
