@@ -21,6 +21,7 @@ EXIT_ALERT_SIGNALS = (
     "climax_volume",
     "overhang_alert",
     "time_stop_hit",
+    "zombie_stagnant",
 )
 TAKE_PROFIT_SIGNALS = ("take_profit_1_hit", "take_profit_2_hit", "overheated_ma20")
 EXIT_URGENCY = {"EXIT_ALERT": 0, "TAKE_PROFIT": 1, "HOLD": 2}
@@ -42,6 +43,7 @@ class WatchlistPosition(ExitContractModel):
     take_profit_1_pct: float = Field(default=18.0, ge=0)
     take_profit_2_pct: float = Field(default=40.0, ge=0)
     trailing_stop_pct: float = Field(default=-11.0, le=0)
+    use_atr_trailing: bool = False
     notes: str = ""
 
     @field_validator("ticker", mode="before")
@@ -63,6 +65,7 @@ class ExitSignals(ExitContractModel):
     climax_volume: bool = False
     overhang_alert: bool = False
     time_stop_hit: bool = False
+    zombie_stagnant: bool = False
     take_profit_1_hit: bool = False
     take_profit_2_hit: bool = False
     overheated_ma20: bool = False
@@ -86,6 +89,9 @@ class ExitPosition(ExitContractModel):
     current_price: int = Field(gt=0)
     change_1d_pct: float
     return_pct: float
+    net_return_pct: float | None = None
+    atr_20d_pct: float | None = Field(default=None, ge=0)
+    dynamic_trailing_stop_pct: float | None = Field(default=None, le=0)
     peak_price_since_buy: int = Field(gt=0)
     drawdown_from_peak_pct: float = Field(le=0)
     dist_from_52w_high_pct: float

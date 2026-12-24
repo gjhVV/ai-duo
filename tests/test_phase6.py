@@ -10,7 +10,7 @@ from pathlib import Path
 from k_bottom_radar import cli
 from k_bottom_radar.collectors.naver import WICS_UPJONG_NAMES
 from k_bottom_radar.config import RadarConfig
-from k_bottom_radar.ml.trainer import _load_active
+from k_bottom_radar.ml.trainer import _load_active, _predictions
 from k_bottom_radar.ml.ledger import append_snapshot_to_ledger, load_ledger
 from k_bottom_radar.ml_models import FEATURE_NAMES, MLFeatureVector, MLModelArtifact
 from k_bottom_radar.models import RadarSnapshot
@@ -138,7 +138,7 @@ def test_old_twelve_feature_rows_load_and_old_champion_is_ignored(tmp_path: Path
     old_features = MLFeatureVector.model_validate(old_payload)
     assert old_features.relative_strength_20d_pct is None
     assert old_features.market_regime_score is None
-    assert len(FEATURE_NAMES) == 14
+    assert len(FEATURE_NAMES) == 16
 
     artifact = MLModelArtifact(
         model_version="old-12-feature",
@@ -165,10 +165,48 @@ def test_old_twelve_feature_rows_load_and_old_champion_is_ignored(tmp_path: Path
     assert _load_active(path) is None
 
 
+def test_old_fourteen_feature_champion_still_loads_and_predicts(tmp_path: Path) -> None:
+    artifact = MLModelArtifact(
+        model_version="old-14-feature",
+        model_status="ACTIVE",
+        feature_names=list(FEATURE_NAMES[:14]),
+        imputation_medians=[0] * 14,
+        feature_means=[0] * 14,
+        feature_scales=[1] * 14,
+        weights=[0] * 14,
+        intercept=0.25,
+        l2_reg=1,
+        trained_at="2026-01-01T00:00:00+00:00",
+        train_samples=50,
+        oos_samples=12,
+        oos_hit_rate_60d_pct=60,
+        oos_avg_return_60d_pct=8,
+        brier_score=0.2,
+    )
+    path = tmp_path / "model_active.json"
+    path.write_text(artifact.model_dump_json(), encoding="utf-8")
+
+    active = _load_active(path)
+    snapshot = RadarSnapshot.model_validate_json(
+        (ROOT / "data/radar_snapshot.sample.json").read_text(encoding="utf-8")
+    )
+
+    assert active is not None
+    assert active.ensemble_blend_weight == 0
+    assert active.stumps == []
+    predictions = _predictions(snapshot, active)
+    assert len(predictions) == len(snapshot.candidates)
+    assert predictions[0].win_prob_60d_pct == 56.2
+
+
 def test_snapshot_ledger_records_rs_and_regime_features(tmp_path: Path) -> None:
     payload = json.loads((ROOT / "data/radar_snapshot.sample.json").read_text(encoding="utf-8"))
     payload["meta"]["market_regime"] = "BEAR"
-    payload["candidates"][0]["relative_strength_20d_pct"] = 4.5
+    payload["candidates"][0].update({
+        "relative_strength_20d_pct": 4.5,
+        "avg_range_20d_pct": 3.2,
+        "vol_dryup_10_60_ratio": 0.45,
+    })
     snapshot = RadarSnapshot.model_validate(payload)
     ledger_path = tmp_path / "picks.jsonl"
     append_snapshot_to_ledger(snapshot, ledger_path, allow_sample=True)
@@ -178,6 +216,8 @@ def test_snapshot_ledger_records_rs_and_regime_features(tmp_path: Path) -> None:
     )
     assert first.features.relative_strength_20d_pct == 4.5
     assert first.features.market_regime_score == -1.0
+    assert first.features.avg_range_20d_pct == 3.2
+    assert first.features.vol_dryup_10_60_ratio == 0.45
 
 
 def test_ml_feature_labels_include_phase6_features() -> None:

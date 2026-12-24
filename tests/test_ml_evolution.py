@@ -22,8 +22,11 @@ from k_bottom_radar.ml.ledger import (
 from k_bottom_radar.ml.trainer import (
     _decision_threshold,
     _metric_summary,
+    compute_roc_auc,
     fit_logistic_regression,
+    fit_residual_stumps,
     select_best_l2_reg,
+    select_ensemble_blend_weight,
     split_walk_forward,
     train_and_predict,
 )
@@ -157,7 +160,7 @@ def test_snapshot_tracking_is_idempotent_and_keeps_scored_outcomes(tmp_path: Pat
     assert append_snapshot_to_ledger(snapshot, path, allow_sample=True) == count
     entries = load_ledger(path)
     assert len(entries) == count
-    assert len(entries[0].features.model_dump()) == 14
+    assert len(entries[0].features.model_dump()) == 16
     assert entries[0].features.relative_strength_20d_pct is None
     assert entries[0].features.market_regime_score is None
 
@@ -228,6 +231,38 @@ def test_walk_forward_split_keeps_dates_in_one_fold_and_fit_uses_train_stats() -
     assert fit.scales[1] > 0
     assert fit.transform([[None, None]])[0].tolist() == pytest.approx([0.0, 0.0])
     assert max(abs(value) for value in fit.weights) > 0.1
+
+
+def test_roc_auc_uses_average_tie_ranks_and_returns_none_without_both_classes() -> None:
+    assert compute_roc_auc([0, 1], [0.5, 0.5]) == 0.5
+    assert compute_roc_auc([0, 1, 0, 1], [0.1, 0.1, 0.8, 0.5]) == 0.375
+    assert compute_roc_auc([1, 1], [0.2, 0.9]) is None
+    with pytest.raises(ValueError, match="binary labels"):
+        compute_roc_auc([0, 0.5], [0.1, 0.8])
+
+
+def test_residual_stumps_and_alpha_selection_are_deterministic_and_bounded() -> None:
+    entries = [
+        _entry(
+            date(2026, 1, 1) + timedelta(days=index),
+            f"{index:06d}",
+            outcome=index % 3 != 0,
+            return_60=12 if index % 3 else -5,
+            signal=float(index % 5),
+        )
+        for index in range(40)
+    ]
+    values = [trainer_module._feature_row(entry.features) for entry in entries[:30]]
+    labels = [trainer_module._label(entry) for entry in entries[:30]]
+    fit = fit_logistic_regression(values, labels, l2_reg=1.0)
+    ensemble_a = fit_residual_stumps(fit, values, labels)
+    ensemble_b = fit_residual_stumps(fit, values, labels)
+    alpha = select_ensemble_blend_weight(entries, l2_reg=1.0)
+
+    assert ensemble_a.stumps == ensemble_b.stumps
+    assert len(ensemble_a.stumps) <= 12
+    assert all(stump.feature_index < len(FEATURE_NAMES) for stump in ensemble_a.stumps)
+    assert alpha in (0.0, 0.2, 0.35)
 
 
 def test_select_best_l2_reg_uses_only_inner_train_split_and_brier_then_logloss(monkeypatch) -> None:
@@ -353,6 +388,32 @@ def test_walk_forward_challenger_promotes_when_it_matches_rule_baseline(tmp_path
     assert model_path.exists()
     assert result.predictions
     assert all(0 <= prediction.win_prob_60d_pct <= 100 for prediction in result.predictions)
+    assert result.validation.ensemble_blend_weight in (0.0, 0.2, 0.35)
+    saved = MLModelArtifact.model_validate_json(model_path.read_text(encoding="utf-8"))
+    assert saved.oos_auc == result.validation.oos_auc
+    assert saved.ensemble_blend_weight == result.validation.ensemble_blend_weight
+    assert len(saved.stumps) <= 12
+
+
+def test_oos_auc_is_written_for_both_outcome_classes(tmp_path: Path) -> None:
+    radar = RadarSnapshot.model_validate_json(RADAR_SAMPLE.read_text(encoding="utf-8"))
+    entries = [
+        _entry(
+            date(2026, 1, 1) + timedelta(days=index), f"{index:06d}",
+            outcome=index % 2 == 1, return_60=12 if index % 2 else -5,
+            signal=float(index % 4),
+        )
+        for index in range(48)
+    ]
+    model_path = tmp_path / "ml/model_active.json"
+
+    result = train_and_predict(entries, radar, model_path=model_path)
+
+    assert result.validation.oos_auc is not None
+    assert 0 <= result.validation.oos_auc <= 1
+    saved_path = model_path if model_path.exists() else model_path.with_name("model_shadow.json")
+    saved = MLModelArtifact.model_validate_json(saved_path.read_text(encoding="utf-8"))
+    assert saved.oos_auc == result.validation.oos_auc
 
 
 def test_brier_guardrail_rejects_challenger_and_preserves_champion(tmp_path: Path) -> None:

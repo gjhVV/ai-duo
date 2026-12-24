@@ -29,6 +29,7 @@ LOGGER = logging.getLogger(__name__)
 WON_PER_EOK = 100_000_000
 NAVER_STOCK_URL = "https://stock.naver.com/domestic/stock/{ticker}/price"
 THRESHOLD_EPSILON = 1e-9
+ROUND_TRIP_COST_PCT = 0.35
 
 
 def _as_date(value: date | datetime | str) -> date:
@@ -233,6 +234,11 @@ def _reason_text(signals: ExitSignals, metrics: Mapping[str, float], position: W
         reasons.append(
             f"보유 {int(metrics['holding_days'])}거래일 경과, 수익률 {metrics['return_pct']:+.2f}%와 20일 수급 부진으로 시간 손절 기준에 도달했습니다."
         )
+    if signals.zombie_stagnant:
+        reasons.append(
+            f"보유 {int(metrics['holding_days'])}거래일 경과에도 수익률 {metrics['return_pct']:+.2f}%로 "
+            "20일 횡보(좀비) 기준(+3.0% 미만)에 해당해 자금 회전 교체를 검토하세요."
+        )
     if signals.overheated_ma20:
         reasons.append(
             f"현재가가 20일선보다 {metrics['ma20_gap_pct']:.1f}% 높아 단기 과열 분할 익절 구간에 도달했습니다."
@@ -337,9 +343,32 @@ def evaluate_position(
             and float(daily[-2]["close"]) < previous_ma20
         )
     )
-    effective_trailing_pct = holding.trailing_stop_pct
-    if market_regime == "BEAR":
+    atr_rows = daily[-20:]
+    true_ranges: list[float] = []
+    for index, row in enumerate(atr_rows):
+        high = float(row["high"])
+        low = float(row["low"])
+        if index == 0:
+            true_range = high - low
+        else:
+            previous_close = float(atr_rows[index - 1]["close"])
+            true_range = max(high - low, abs(high - previous_close), abs(low - previous_close))
+        true_ranges.append(max(0.0, true_range))
+    atr_20d_pct = (
+        (sum(true_ranges) / len(true_ranges)) / current_price * 100
+        if current_price > 0 and true_ranges else 0.0
+    )
+    raw_dynamic_trailing_pct = -min(11.0, max(4.0, atr_20d_pct * 2.5))
+    dynamic_trailing_stop_pct = (
+        min(-3.0, raw_dynamic_trailing_pct + 2.0)
+        if market_regime == "BEAR" else raw_dynamic_trailing_pct
+    )
+    effective_trailing_pct = (
+        dynamic_trailing_stop_pct if holding.use_atr_trailing else holding.trailing_stop_pct
+    )
+    if market_regime == "BEAR" and not holding.use_atr_trailing:
         effective_trailing_pct = min(-3.0, holding.trailing_stop_pct + 2.0)
+    trailing_activation_pct = 8.0 if holding.use_atr_trailing else 10.0
     ma20_gap_pct = (current_price / ma20 - 1) * 100 if ma20 > 0 else 0.0
     overheated_ma20 = ma20 > 0 and ma20_gap_pct >= 25.0 - THRESHOLD_EPSILON
     breakeven_lock_price = int(round(holding.avg_buy_price * 1.01))
@@ -351,7 +380,7 @@ def evaluate_position(
     signals = ExitSignals(
         stop_loss_hit=return_pct <= holding.stop_loss_pct + THRESHOLD_EPSILON,
         trailing_stop_hit=(
-            peak_return_pct >= 10.0 - THRESHOLD_EPSILON
+            peak_return_pct >= trailing_activation_pct - THRESHOLD_EPSILON
             and drawdown_pct <= effective_trailing_pct + THRESHOLD_EPSILON
         ),
         below_ma20=below_ma20,
@@ -366,6 +395,7 @@ def evaluate_position(
         ),
         overhang_alert=overhang_event_count >= 1,
         time_stop_hit=holding_days >= 25 and return_pct < 3.0 and flow_20d <= 0,
+        zombie_stagnant=holding_days >= 20 and return_pct < 3.0,
         take_profit_1_hit=return_pct >= holding.take_profit_1_pct - THRESHOLD_EPSILON,
         take_profit_2_hit=(
             return_pct >= holding.take_profit_2_pct - THRESHOLD_EPSILON
@@ -387,6 +417,7 @@ def evaluate_position(
             "climax_volume": "거래량 폭증 음봉",
             "overhang_alert": "오버행 공시",
             "time_stop_hit": "시간 손절",
+            "zombie_stagnant": "20일 좀비 횡보",
         }
         active_labels = [label for key, label in alert_labels.items() if getattr(signals, key)]
         action_label = f"🔴 {' · '.join(active_labels[:2])} 경보"
@@ -406,7 +437,7 @@ def evaluate_position(
     stop_price = int(round(holding.avg_buy_price * (1 + holding.stop_loss_pct / 100)))
     if return_pct >= holding.take_profit_1_pct - THRESHOLD_EPSILON:
         stop_price = max(stop_price, holding.avg_buy_price)
-    if peak_return_pct >= 10.0 - THRESHOLD_EPSILON:
+    if peak_return_pct >= trailing_activation_pct - THRESHOLD_EPSILON:
         stop_price = max(
             stop_price,
             int(round(peak_price * (1 + effective_trailing_pct / 100))),
@@ -417,6 +448,9 @@ def evaluate_position(
     stop_price = max(1, stop_price)
     metrics = {
         "return_pct": return_pct,
+        "net_return_pct": return_pct - ROUND_TRIP_COST_PCT,
+        "atr_20d_pct": atr_20d_pct,
+        "dynamic_trailing_stop_pct": dynamic_trailing_stop_pct,
         "drawdown_pct": drawdown_pct,
         "current_price": current_price,
         "ma20": ma20,
@@ -443,6 +477,9 @@ def evaluate_position(
         current_price=int(round(current_price)),
         change_1d_pct=round(change_1d_pct, 4),
         return_pct=round(return_pct, 4),
+        net_return_pct=round(return_pct - ROUND_TRIP_COST_PCT, 4),
+        atr_20d_pct=round(atr_20d_pct, 4),
+        dynamic_trailing_stop_pct=round(dynamic_trailing_stop_pct, 4),
         peak_price_since_buy=int(round(peak_price)),
         drawdown_from_peak_pct=round(drawdown_pct, 4),
         dist_from_52w_high_pct=round(dist_high_pct, 4),

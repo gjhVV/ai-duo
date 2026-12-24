@@ -342,7 +342,7 @@ def test_ml_bootstrap_reset_replaces_existing_ledger_atomically(tmp_path: Path, 
     rebuilt = load_ledger(output)
     assert count == len(rebuilt) == 2
     assert "999999" not in {entry.ticker for entry in rebuilt}
-    assert all(len(entry.features.model_dump()) == 14 for entry in rebuilt)
+    assert all(len(entry.features.model_dump()) == 16 for entry in rebuilt)
 
 
 def test_bootstrap_applies_sector_cap_per_historical_offset(tmp_path: Path, monkeypatch) -> None:

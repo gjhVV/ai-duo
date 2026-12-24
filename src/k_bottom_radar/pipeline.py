@@ -370,8 +370,15 @@ def _build_stock_features(
 
     trailing20 = bars[-20:]
     trailing60 = bars[-60:]
+    trailing10 = bars[-10:]
     avg_value_20d = sum(float(row["trading_value"]) for row in trailing20) / len(trailing20) / WON_PER_EOK
     avg_volume20 = sum(float(row["volume"]) for row in trailing20) / len(trailing20)
+    avg_volume60 = sum(float(row["volume"]) for row in trailing60) / len(trailing60)
+    avg_volume10 = sum(float(row["volume"]) for row in trailing10) / len(trailing10)
+    avg_range20 = sum(
+        (float(row["high"]) - float(row["low"])) / float(row["close"]) * 100
+        for row in trailing20 if float(row["close"]) > 0
+    ) / max(1, sum(float(row["close"]) > 0 for row in trailing20))
     ratio = _rolling_volume_ratio(bars, len(bars) - 1)
     std20 = pstdev([float(row["volume"]) for row in trailing20]) if len(trailing20) > 1 else 0.0
     std60 = pstdev([float(row["volume"]) for row in trailing60]) if len(trailing60) > 1 else 0.0
@@ -465,6 +472,10 @@ def _build_stock_features(
         "dist_from_52w_low_pct": round(low_distance, 4),
         "dist_from_52w_high_pct": round(high_distance, 4),
         "volume_ratio_20d": round(ratio, 4),
+        "avg_range_20d_pct": round(avg_range20, 4),
+        "vol_dryup_10_60_ratio": (
+            round(avg_volume10 / avg_volume60, 6) if avg_volume60 > 0 else None
+        ),
         "relative_strength_20d_pct": relative_strength_20d_pct(
             bars, index_histories, str(master.get("market", "KOSPI"))
         ),

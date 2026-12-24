@@ -25,6 +25,8 @@ FEATURE_NAMES = (
     "op_margin_pct",
     "relative_strength_20d_pct",
     "market_regime_score",
+    "avg_range_20d_pct",
+    "vol_dryup_10_60_ratio",
 )
 
 FEATURE_LABELS = {
@@ -42,6 +44,8 @@ FEATURE_LABELS = {
     "op_margin_pct": "영업이익률",
     "relative_strength_20d_pct": "20D 지수 대비 상대강도",
     "market_regime_score": "시장 국면 점수",
+    "avg_range_20d_pct": "20D 평균 일중 변동폭(%)",
+    "vol_dryup_10_60_ratio": "10D/60D 거래량 응축비",
 }
 
 
@@ -64,6 +68,8 @@ class MLFeatureVector(MLContractModel):
     op_margin_pct: float | None = None
     relative_strength_20d_pct: float | None = None
     market_regime_score: float | None = None
+    avg_range_20d_pct: float | None = None
+    vol_dryup_10_60_ratio: float | None = None
 
 
 class LedgerEntry(MLContractModel):
@@ -129,6 +135,16 @@ class MLValidationSummary(MLContractModel):
     ml_oos_avg_return_60d_pct: float
     rule_oos_avg_return_60d_pct: float
     brier_score: float = Field(ge=0, le=1)
+    oos_auc: float | None = Field(default=None, ge=0, le=1)
+    ensemble_blend_weight: float | None = Field(default=None, ge=0, le=1)
+
+
+class DecisionStump(MLContractModel):
+    feature_index: int = Field(ge=0)
+    threshold: float
+    left_value: float
+    right_value: float
+    weight: float
 
 
 class MLSnapshotMeta(MLContractModel):
@@ -178,6 +194,9 @@ class MLModelArtifact(MLContractModel):
     oos_avg_return_60d_pct: float
     brier_score: float = Field(ge=0, le=1)
     decision_threshold: float = Field(default=0.5, ge=0.05, le=0.95)
+    oos_auc: float | None = Field(default=None, ge=0, le=1)
+    ensemble_blend_weight: float = Field(default=0.0, ge=0, le=1)
+    stumps: list[DecisionStump] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def vector_lengths_match(self) -> MLModelArtifact:
@@ -194,4 +213,6 @@ class MLModelArtifact(MLContractModel):
             raise ValueError("artifact preprocessing and weight vectors must match feature_names")
         if any(scale <= 0 for scale in self.feature_scales):
             raise ValueError("feature_scales must be positive")
+        if any(stump.feature_index >= length for stump in self.stumps):
+            raise ValueError("stump feature_index must match feature_names")
         return self
