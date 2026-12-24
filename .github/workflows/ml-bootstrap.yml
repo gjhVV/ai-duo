@@ -36,6 +36,11 @@ on:
         required: false
         default: "KOSPI,KOSDAQ"
         type: string
+      workers:
+        description: "병렬 수집 워커 수 (전 종목 기본 12)"
+        required: false
+        default: "12"
+        type: string
       reset:
         description: "기존 bootstrap_ledger.jsonl을 비우고 새로 구축할지 여부"
         required: false
@@ -53,7 +58,7 @@ jobs:
   bootstrap:
     name: Build Leakage-Safe ML Bootstrap Ledger
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
 
     steps:
       - name: Checkout repository
@@ -95,6 +100,7 @@ jobs:
           INPUT_TOP_PER_OFFSET: ${{ inputs.top_per_offset }}
           INPUT_OFFSETS: ${{ inputs.offsets }}
           INPUT_MARKETS: ${{ inputs.markets }}
+          INPUT_WORKERS: ${{ inputs.workers }}
           INPUT_RESET: ${{ inputs.reset }}
         run: |
           MAX_VAL="${INPUT_MAX_STOCKS:-all}"
@@ -107,6 +113,7 @@ jobs:
             "--output" "data/history/bootstrap_ledger.jsonl"
             "--markets" "${INPUT_MARKETS:-KOSPI,KOSDAQ}"
             "--max-stocks" "$MAX_ARG"
+            "--workers" "${INPUT_WORKERS:-12}"
             "--offsets" "${INPUT_OFFSETS:-70,85,100,115,130,145,160,175,190,205,220,235}"
             "--min-score" "${INPUT_MIN_SCORE:-0}"
             "--top-per-offset" "${INPUT_TOP_PER_OFFSET:-0}"
