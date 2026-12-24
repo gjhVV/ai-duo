@@ -113,6 +113,36 @@
     return `${badge}${chipsHtml}`;
   }
 
+  function formatEarningsStatusLabel(item) {
+    const raw = String(item?.fundamentals?.turnaround_label || "").trim();
+    if (raw && raw !== "자료 부족") return raw;
+    const quarters = Array.isArray(item?.quarterly_trend) ? item.quarterly_trend : [];
+    const confirmed = quarters.filter((q) => !q.is_consensus && q.op_profit_eok != null);
+    const series = confirmed.length >= 2 ? confirmed : quarters.filter((q) => q.op_profit_eok != null);
+    if (series.length >= 2) {
+      const prev = Number(series[series.length - 2].op_profit_eok);
+      const curr = Number(series[series.length - 1].op_profit_eok);
+      const margin = series[series.length - 1].op_margin_pct;
+      const marginTxt = margin != null ? ` · 영익률 ${Number(margin).toFixed(1)}%` : "";
+      if (curr > 0 && prev <= 0) return `분기 영업이익 흑자전환${marginTxt}`;
+      if (curr > 0 && prev > 0) {
+        if (curr > prev) {
+          const qoq = ((curr - prev) / Math.abs(prev)) * 100;
+          return `분기 영업이익 성장 (+${qoq.toFixed(1)}% QoQ${marginTxt})`;
+        }
+        return `분기 흑자 유지${marginTxt}`;
+      }
+      if (curr < 0 && prev > 0) return `분기 영업이익 적자전환 주의`;
+      return `분기 영업적자 지속 주의`;
+    }
+    const opm = item?.fundamentals?.op_margin_pct;
+    if (opm != null && Number.isFinite(Number(opm))) {
+      const val = Number(opm);
+      return val > 0 ? `연간 흑자 유지 (영익률 ${val.toFixed(1)}%)` : `연간 영업적자 (영익률 ${val.toFixed(1)}%)`;
+    }
+    return "실적 데이터 미제공";
+  }
+
   function renderQuarterlyTrendSection(quarters) {
     const rows = Array.isArray(quarters) ? quarters : [];
     if (!rows.length) {
@@ -859,7 +889,7 @@
           <strong>${escapeHtml(c.sector)}</strong> 대장주 <strong>${escapeHtml(c.sector_context.leader_name)}</strong>(${escapeHtml(c.sector_context.leader_ticker)})이 52주 최고가 대비
           <span class="mono"><strong>${formatSignedPct(c.sector_context.leader_dist_52w_high_pct, 1)}</strong></span> 수준인 반면, 본 종목은
           <span class="mono"><strong>${c.sector_context.catchup_gap_pct.toFixed(1)}%p</strong></span> 후발 할인 상태입니다.
-          <div style="margin-top:4px; color: var(--pass); font-weight:600;">• ${escapeHtml(c.fundamentals.turnaround_label)}</div>
+          <div style="margin-top:4px; color: var(--pass); font-weight:600;">• ${escapeHtml(formatEarningsStatusLabel(c))}</div>
         </div>
       </div>
 
@@ -2069,7 +2099,7 @@
           <div class="kv-cell"><span class="kv-label">업종 키맞추기</span><span class="kv-val">${hasDeepFlow ? `-${Number(s.sector_context?.catchup_gap_pct || 0).toFixed(1)}%p (${escapeHtml(s.sector_context?.leader_name || "-")})` : "미수집"}</span></div>
           <div class="kv-cell"><span class="kv-label">PBR / ROE</span><span class="kv-val">${f.pbr != null ? `${Number(f.pbr).toFixed(2)}x` : "-"} / ${f.roe_pct != null ? `${Number(f.roe_pct).toFixed(1)}%` : "-"}</span></div>
           <div class="kv-cell"><span class="kv-label">부채비율 / 영익률</span><span class="kv-val">${f.debt_ratio_pct != null ? `${Number(f.debt_ratio_pct).toFixed(0)}%` : "-"} / ${f.op_margin_pct != null ? `${Number(f.op_margin_pct).toFixed(1)}%` : "-"}</span></div>
-          <div class="kv-cell"><span class="kv-label">PER / 실적상태</span><span class="kv-val">${f.per != null ? `${Number(f.per).toFixed(1)}x` : "-"} / ${escapeHtml(f.turnaround_label || "-")}</span></div>
+          <div class="kv-cell"><span class="kv-label">PER / 실적상태</span><span class="kv-val">${f.per != null ? `${Number(f.per).toFixed(1)}x` : "-"} / ${escapeHtml(formatEarningsStatusLabel(s))}</span></div>
         </div>
       </div>
 
