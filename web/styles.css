@@ -1141,6 +1141,40 @@ body {
   color: var(--up);
 }
 
+.lookup-verdict {
+  margin-top: 12px;
+  padding: 11px 13px;
+  border-radius: var(--radius-md);
+  font-size: 13px;
+  line-height: 1.5;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  color: var(--ink);
+}
+
+.lookup-verdict.is-top {
+  background: var(--pass-bg);
+  border-color: rgba(17, 116, 86, 0.25);
+  color: var(--pass);
+}
+
+.lookup-verdict.is-fail {
+  background: var(--up-bg);
+  border-color: rgba(198, 52, 40, 0.25);
+  color: var(--up);
+}
+
+.lookup-verdict.is-warn {
+  background: var(--warn-bg);
+  border-color: rgba(154, 103, 0, 0.25);
+  color: var(--warn);
+}
+
+.lookup-send-exit-btn {
+  margin-top: 12px;
+  width: 100%;
+}
+
 @media (max-width: 960px) {
   .exit-analyzer-grid {
     grid-template-columns: 1fr 1fr;

@@ -1,0 +1,185 @@
+{
+  "schema_version": "1.0.0",
+  "meta": {
+    "generated_at": "2026-12-24T10:52:00+09:00",
+    "market_date": "2026-12-24",
+    "data_mode": "sample",
+    "market_regime": "NEUTRAL",
+    "effective_min_score": 50.0,
+    "total_stocks": 3
+  },
+  "stocks": [
+    {
+      "ticker": "005930",
+      "name": "삼성전자(샘플)",
+      "market": "KOSPI",
+      "sector": "반도체와반도체장비",
+      "current_price": 74500,
+      "change_1d_pct": 1.22,
+      "market_cap_eok": 4447500,
+      "avg_value_20d_eok": 11250.4,
+      "dist_from_52w_low_pct": 48.2,
+      "dist_from_52w_high_pct": -8.4,
+      "volume_ratio_20d": 1.15,
+      "relative_strength_20d_pct": 3.8,
+      "ma20": 72100.0,
+      "stage1_passed": true,
+      "stage1_failed_reasons": [],
+      "selection_status": "CUTOFF_LOW_HIGH",
+      "selection_summary": "52주 저점 대비 +48.2% 상승 및 고점 대비 -8.4% 구간으로 바닥 초입 컷오프(저점 +35% 이하 · 고점 -15% 이하)를 벗어났습니다.",
+      "rank": null,
+      "total_score": 56.4,
+      "grade": "B",
+      "scores": {
+        "stage2_price": 8.0,
+        "stage3_flow": 24.4,
+        "stage4_catalyst": 24.0
+      },
+      "flow_20d": {
+        "foreign_eok": 12450.2,
+        "inst_eok": 4820.5,
+        "smart_money_mcap_pct": 0.39,
+        "twin_buy_days": 6,
+        "divergence_detected": false
+      },
+      "smart_money_5d_eok": 3120.0,
+      "sector_context": {
+        "leader_name": "삼성전자(샘플)",
+        "leader_dist_52w_high_pct": -8.4,
+        "catchup_gap_pct": 0.0
+      },
+      "fundamentals": {
+        "per": 14.2,
+        "pbr": 1.38,
+        "roe_pct": 9.8,
+        "debt_ratio_pct": 26.4,
+        "op_margin_pct": 13.5,
+        "turnaround_label": "흑자 유지"
+      },
+      "evidence_reasons": [
+        "종가가 20일 이동평균선을 웃돌고 있습니다.",
+        "20D 지수 대비 상대강도 +3.8%p로 초과강세입니다.",
+        "최근 20거래일 외국인·기관 쌍끌이 매수가 6일 발생했습니다."
+      ],
+      "risk_notes": [
+        "고점 대비 낙폭이 15% 미만이라 저가 매력 구간으로 보기 어렵습니다."
+      ],
+      "naver_url": "https://stock.naver.com/domestic/stock/005930/price",
+      "recent_closes": [70800, 71000, 71200, 71500, 71800, 71600, 72000, 72300, 72100, 72500, 72800, 73000, 72900, 73200, 73500, 73400, 73800, 74000, 73600, 74500]
+    },
+    {
+      "ticker": "042700",
+      "name": "한미반도체(샘플)",
+      "market": "KOSPI",
+      "sector": "반도체와반도체장비",
+      "current_price": 84200,
+      "change_1d_pct": 3.44,
+      "market_cap_eok": 81500,
+      "avg_value_20d_eok": 942.0,
+      "dist_from_52w_low_pct": 14.6,
+      "dist_from_52w_high_pct": -41.2,
+      "volume_ratio_20d": 2.42,
+      "relative_strength_20d_pct": 6.4,
+      "ma20": 79800.0,
+      "stage1_passed": true,
+      "stage1_failed_reasons": [],
+      "selection_status": "TOP_CANDIDATE",
+      "selection_summary": "오늘 Top 20 최종 후보 1위로 선정되었습니다 (종합 88.5점 · S등급).",
+      "rank": 1,
+      "total_score": 88.5,
+      "grade": "S",
+      "scores": {
+        "stage2_price": 26.0,
+        "stage3_flow": 32.5,
+        "stage4_catalyst": 30.0
+      },
+      "flow_20d": {
+        "foreign_eok": 842.0,
+        "inst_eok": 521.0,
+        "smart_money_mcap_pct": 1.67,
+        "twin_buy_days": 8,
+        "divergence_detected": true
+      },
+      "smart_money_5d_eok": 412.0,
+      "sector_context": {
+        "leader_name": "SK하이닉스",
+        "leader_dist_52w_high_pct": -1.8,
+        "catchup_gap_pct": 39.4
+      },
+      "fundamentals": {
+        "per": 24.5,
+        "pbr": 5.2,
+        "roe_pct": 21.4,
+        "debt_ratio_pct": 32.0,
+        "op_margin_pct": 31.2,
+        "turnaround_label": "흑자 유지"
+      },
+      "evidence_reasons": [
+        "52주 저점 대비 +14.6%로 바닥권이고 고점 대비 -41.2% 할인 구간입니다.",
+        "최근 20일 외국인·기관 순매수는 시가총액 대비 +1.67%입니다.",
+        "20D 지수 대비 상대강도 +6.4%p로 초과강세입니다."
+      ],
+      "risk_notes": [],
+      "naver_url": "https://stock.naver.com/domestic/stock/042700/price",
+      "recent_closes": [76400, 76800, 77100, 77400, 77900, 78200, 78500, 78800, 79200, 79500, 79900, 80400, 80800, 81000, 81500, 81900, 82200, 82500, 81400, 84200]
+    },
+    {
+      "ticker": "999999",
+      "name": "샘플적자기업(샘플)",
+      "market": "KOSDAQ",
+      "sector": "제약",
+      "current_price": 4850,
+      "change_1d_pct": -2.41,
+      "market_cap_eok": 1240,
+      "avg_value_20d_eok": 18.2,
+      "dist_from_52w_low_pct": 8.4,
+      "dist_from_52w_high_pct": -64.0,
+      "volume_ratio_20d": 0.82,
+      "relative_strength_20d_pct": -8.2,
+      "ma20": 5120.0,
+      "stage1_passed": false,
+      "stage1_failed_reasons": [
+        "3년 연속 영업적자 또는 자본잠식 위험이 확인됐습니다.",
+        "최근 유상증자·전환사채 등 오버행 위험이 있습니다."
+      ],
+      "selection_status": "STAGE1_FAILED",
+      "selection_summary": "1단계 지뢰 제거 탈락: 3년 연속 영업적자 또는 자본잠식 위험이 확인됐습니다.",
+      "rank": null,
+      "total_score": 0.0,
+      "grade": "B",
+      "scores": {
+        "stage2_price": 0.0,
+        "stage3_flow": 0.0,
+        "stage4_catalyst": 0.0
+      },
+      "flow_20d": {
+        "foreign_eok": -12.4,
+        "inst_eok": -6.8,
+        "smart_money_mcap_pct": -1.55,
+        "twin_buy_days": 0,
+        "divergence_detected": false
+      },
+      "smart_money_5d_eok": -5.1,
+      "sector_context": {
+        "leader_name": "삼성바이오로직스",
+        "leader_dist_52w_high_pct": -4.2,
+        "catchup_gap_pct": 72.1
+      },
+      "fundamentals": {
+        "per": null,
+        "pbr": 3.4,
+        "roe_pct": -18.5,
+        "debt_ratio_pct": 245.0,
+        "op_margin_pct": -22.4,
+        "turnaround_label": "연속 적자"
+      },
+      "evidence_reasons": [],
+      "risk_notes": [
+        "3년 연속 영업적자 또는 자본잠식 위험이 확인됐습니다.",
+        "최근 유상증자·전환사채 등 오버행 위험이 있습니다."
+      ],
+      "naver_url": "https://stock.naver.com/domestic/stock/999999/price",
+      "recent_closes": [5400, 5350, 5300, 5280, 5250, 5220, 5200, 5180, 5150, 5140, 5120, 5100, 5080, 5050, 5030, 5010, 4980, 4960, 4970, 4850]
+    }
+  ]
+}
