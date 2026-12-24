@@ -249,6 +249,7 @@ def run_command(
             cache_dir=str(cache_dir) if cache_dir is not None else None,
             source=source,
             disable_dart=disable_dart,
+            include_undersized_common=lookup_output is not None,
             config=active_config,
         )
         stats = bundle.get("collection_stats")
