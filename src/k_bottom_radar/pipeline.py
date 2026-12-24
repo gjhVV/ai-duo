@@ -392,6 +392,26 @@ def _build_stock_features(
     ma60 = sum(closes[-60:]) / 60 if len(closes) >= 60 else 0.0
     previous_ma20 = sum(closes[-40:-20]) / 20 if len(closes) >= 40 else None
     ma20_slope_positive = previous_ma20 is not None and ma20 > previous_ma20
+    ma20_gap_pct = (price / ma20 - 1) * 100 if ma20 > 0 else None
+    ma20_slope_pct = (
+        (ma20 / previous_ma20 - 1) * 100
+        if ma20 > 0 and previous_ma20 is not None and previous_ma20 > 0 else None
+    )
+    vol_breakout_10d = 0.0
+    for bar_index in range(max(0, len(bars) - 10), len(bars)):
+        prior = bars[max(0, bar_index - 20):bar_index]
+        if len(prior) < 20:
+            continue
+        prior_avg_volume = sum(float(row["volume"]) for row in prior) / 20
+        bar = bars[bar_index]
+        if (
+            float(bar["open"]) > 0
+            and float(bar["close"]) >= float(bar["open"]) * 1.03
+            and prior_avg_volume > 0
+            and float(bar["volume"]) >= prior_avg_volume * 1.8
+        ):
+            vol_breakout_10d = 1.0
+            break
 
     recent_days = [row["date"] for row in trailing20]
     flow20_rows = [flow_by_day.get(day, {}) for day in recent_days]
@@ -491,6 +511,9 @@ def _build_stock_features(
         "volume_std_60d": round(std60, 4),
         "ma20": round(ma20, 4),
         "ma60": round(ma60, 4),
+        "ma20_gap_pct": round(ma20_gap_pct, 6) if ma20_gap_pct is not None else None,
+        "ma20_slope_pct": round(ma20_slope_pct, 6) if ma20_slope_pct is not None else None,
+        "vol_breakout_10d": vol_breakout_10d,
         "ma20_slope_positive": ma20_slope_positive,
         "above_ma60": bool(ma60 > 0 and price >= ma60),
         "new_52w_low": new_52w_low,
@@ -503,6 +526,7 @@ def _build_stock_features(
             "twin_buy_days": int(twin_days),
             "divergence_detected": False,
         },
+        "flow_available": any(day in flow_by_day for day in recent_days),
         "smart_money_5d_eok": round(smart_money_5d, 4),
         "prior_foreign_20d_eok": round(sum(float(row.get("foreign", 0.0)) for row in prior_rows), 4),
         "prior_inst_20d_eok": round(sum(float(row.get("institutional", 0.0)) for row in prior_rows), 4),
@@ -533,6 +557,10 @@ def _build_stock_features(
         "naver_url": f"https://stock.naver.com/domestic/stock/{str(master.get('ticker', '')).zfill(6)}/price",
     }
     stock["flow_20d"]["divergence_detected"] = flow_price_divergence_detected(stock)
+    from .analysis.t0_pattern import score_t0_launch_match
+    stock["t0_match_score"] = score_t0_launch_match(
+        stock, flow_available=bool(stock.get("flow_available"))
+    )
     return stock
 
 
@@ -600,6 +628,13 @@ def _assign_sector_context(entries: Sequence[dict[str, Any]]) -> None:
                 "catchup_gap_pct": round(min(100.0, max(0.0, leader_pos - own_pos)), 2),
                 "sector_high_count": high_count,
             }
+    from .analysis.t0_pattern import score_t0_launch_match
+    for entry in entries:
+        stock = entry.get("stock")
+        if isinstance(stock, dict):
+            stock["t0_match_score"] = score_t0_launch_match(
+                stock, flow_available=bool(stock.get("flow_available"))
+            )
 
 
 def _relative_52w_position(stock: Mapping[str, Any]) -> float:

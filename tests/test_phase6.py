@@ -138,7 +138,7 @@ def test_old_twelve_feature_rows_load_and_old_champion_is_ignored(tmp_path: Path
     old_features = MLFeatureVector.model_validate(old_payload)
     assert old_features.relative_strength_20d_pct is None
     assert old_features.market_regime_score is None
-    assert len(FEATURE_NAMES) == 16
+    assert len(FEATURE_NAMES) == 20
 
     artifact = MLModelArtifact(
         model_version="old-12-feature",
@@ -206,6 +206,10 @@ def test_snapshot_ledger_records_rs_and_regime_features(tmp_path: Path) -> None:
         "relative_strength_20d_pct": 4.5,
         "avg_range_20d_pct": 3.2,
         "vol_dryup_10_60_ratio": 0.45,
+        "ma20_gap_pct": 1.25,
+        "ma20_slope_pct": 0.8,
+        "vol_breakout_10d": 1.0,
+        "t0_match_score": 72.4,
     })
     snapshot = RadarSnapshot.model_validate(payload)
     ledger_path = tmp_path / "picks.jsonl"
@@ -218,6 +222,10 @@ def test_snapshot_ledger_records_rs_and_regime_features(tmp_path: Path) -> None:
     assert first.features.market_regime_score == -1.0
     assert first.features.avg_range_20d_pct == 3.2
     assert first.features.vol_dryup_10_60_ratio == 0.45
+    assert first.features.ma20_gap_pct == 1.25
+    assert first.features.ma20_slope_pct == 0.8
+    assert first.features.vol_breakout_10d == 1.0
+    assert first.features.t0_match_score == 72.4
 
 
 def test_ml_feature_labels_include_phase6_features() -> None:
@@ -225,6 +233,31 @@ def test_ml_feature_labels_include_phase6_features() -> None:
 
     assert FEATURE_LABELS["relative_strength_20d_pct"] == "20D 지수 대비 상대강도"
     assert FEATURE_LABELS["market_regime_score"] == "시장 국면 점수"
+    assert FEATURE_LABELS["ma20_gap_pct"] == "20일선 이격도(%)"
+    assert FEATURE_LABELS["t0_match_score"] == "T0 이륙 패턴 점수"
+
+
+def test_old_sixteen_feature_champion_still_loads_after_v3_expansion(tmp_path: Path) -> None:
+    artifact = MLModelArtifact(
+        model_version="old-16-feature",
+        model_status="ACTIVE",
+        feature_names=list(FEATURE_NAMES[:16]),
+        imputation_medians=[0] * 16,
+        feature_means=[0] * 16,
+        feature_scales=[1] * 16,
+        weights=[0] * 16,
+        intercept=0.25,
+        l2_reg=1,
+        trained_at="2026-01-01T00:00:00+00:00",
+        train_samples=50,
+        oos_samples=12,
+        oos_hit_rate_60d_pct=60,
+        oos_avg_return_60d_pct=8,
+        brier_score=0.2,
+    )
+    path = tmp_path / "model_active.json"
+    path.write_text(artifact.model_dump_json(), encoding="utf-8")
+    assert _load_active(path) is not None
 
 
 def test_build_snapshot_applies_bear_score_delta_and_sector_cap(monkeypatch) -> None:

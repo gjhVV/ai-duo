@@ -71,6 +71,10 @@ def _candidate_features(
         market_regime_score=market_regime_score,
         avg_range_20d_pct=candidate.avg_range_20d_pct,
         vol_dryup_10_60_ratio=candidate.vol_dryup_10_60_ratio,
+        ma20_gap_pct=candidate.ma20_gap_pct,
+        ma20_slope_pct=candidate.ma20_slope_pct,
+        vol_breakout_10d=candidate.vol_breakout_10d,
+        t0_match_score=candidate.t0_match_score,
     )
 
 

@@ -161,6 +161,10 @@ def _build_snapshot(
                 "rebound_signals": list(analysis.get("rebound_signals", [])),
                 "quarterly_trend": list(stock.get("quarterly_trend", []) or [])[-4:],
                 "recent_disclosures": list(stock.get("recent_disclosures", []) or [])[:5],
+                "ma20_gap_pct": stock.get("ma20_gap_pct"),
+                "ma20_slope_pct": stock.get("ma20_slope_pct"),
+                "vol_breakout_10d": stock.get("vol_breakout_10d"),
+                "t0_match_score": stock.get("t0_match_score"),
             }
         )
         prepared.append(candidate)
@@ -595,6 +599,18 @@ def validate_health_command(input_path: Path = Path("data/pipeline_health.json")
     return HealthReport.model_validate_json(input_path.read_text(encoding="utf-8"))
 
 
+def _parse_bootstrap_max_stocks(value: str) -> int | None:
+    if value.strip().lower() == "all":
+        return None
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("--max-stocks must be a positive integer, 0, or all") from exc
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("--max-stocks must be zero or a positive integer")
+    return parsed
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="k_bottom_radar")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -781,7 +797,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--output", type=Path, default=Path("data/history/bootstrap_ledger.jsonl")
     )
     bootstrap_parser.add_argument("--markets", default="KOSPI,KOSDAQ")
-    bootstrap_parser.add_argument("--max-stocks", type=int, default=200)
+    bootstrap_parser.add_argument("--max-stocks", type=_parse_bootstrap_max_stocks, default=200)
     bootstrap_parser.add_argument("--workers", type=int, default=4)
     bootstrap_parser.add_argument(
         "--offsets", default="70,90,110,130,150,170,190,210",
@@ -789,6 +805,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     bootstrap_parser.add_argument("--min-score", type=float, default=45.0)
     bootstrap_parser.add_argument("--top-per-offset", type=int, default=15)
+    bootstrap_parser.add_argument(
+        "--low-zone-all", action="store_true",
+        help="record every historical Stage 1 passing low-zone stock without score/flow/sector cuts",
+    )
+    bootstrap_parser.add_argument("--summary-output", type=Path)
     bootstrap_parser.add_argument(
         "--reset", action="store_true",
         help="replace the bootstrap ledger with newly collected records",
@@ -978,8 +999,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 source=args.source,
                 market_date=args.date,
                 reset=args.reset,
+                low_zone_all=args.low_zone_all,
+                summary_output=args.summary_output,
             )
             print(f"ML bootstrap ledger updated: {args.output} (upserted={count})")
+            if args.summary_output is not None:
+                print(f"ML bootstrap summary written: {args.summary_output}")
         elif args.command == "health":
             report = health_command(
                 args.data_dir, args.output, max_age_hours=args.max_age_hours

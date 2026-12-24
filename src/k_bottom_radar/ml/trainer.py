@@ -26,7 +26,7 @@ from ..models import RadarSnapshot
 from .ledger import compute_ledger_stats
 
 
-L2_REG_GRID = (0.5, 1.0, 3.0, 10.0, 30.0)
+L2_REG_GRID = (0.5, 1.0, 3.0, 10.0, 30.0, 100.0)
 DEFAULT_L2_REG = 1.0
 
 
@@ -281,6 +281,112 @@ def _blend_probabilities(
                    1e-6, 1.0 - 1e-6)
 
 
+def _calibrate_probabilities(
+    probabilities: Sequence[float] | np.ndarray,
+    slope: float,
+    intercept: float,
+) -> np.ndarray:
+    values = np.clip(np.asarray(probabilities, dtype=float), 1e-6, 1.0 - 1e-6)
+    logits = np.log(values / (1.0 - values))
+    calibrated_logits = np.clip(float(slope) * logits + float(intercept), -35.0, 35.0)
+    return 1.0 / (1.0 + np.exp(-calibrated_logits))
+
+
+def fit_platt_calibration(
+    probabilities: Sequence[float] | np.ndarray,
+    labels: Sequence[int | bool],
+    *,
+    max_iter: int = 120,
+) -> tuple[float, float]:
+    """Fit a positive-slope 1D Platt transform with small L2 regularization."""
+    values = np.clip(np.asarray(probabilities, dtype=float), 1e-6, 1.0 - 1e-6)
+    target = np.asarray(labels, dtype=float)
+    if (
+        values.ndim != 1 or target.shape != values.shape or len(values) < 4
+        or len(set(target.tolist())) < 2 or not np.isfinite(values).all()
+        or not np.isin(target, (0.0, 1.0)).all()
+    ):
+        return 1.0, 0.0
+    logits = np.log(values / (1.0 - values))
+    center = float(logits.mean())
+    design = np.column_stack((logits - center, np.ones(len(logits))))
+    theta = np.asarray([1.0, 0.0], dtype=float)
+    penalty = np.diag([1e-3, 1e-4])
+    prior = np.asarray([1.0, 0.0], dtype=float)
+    for _ in range(max_iter):
+        linear = np.clip(design @ theta, -35.0, 35.0)
+        fitted = 1.0 / (1.0 + np.exp(-linear))
+        gradient = design.T @ (fitted - target) / len(target) + penalty @ (theta - prior)
+        variance = np.maximum(fitted * (1.0 - fitted), 1e-8)
+        hessian = (design.T * variance) @ design / len(target) + penalty
+        try:
+            step = np.linalg.solve(hessian, gradient)
+        except np.linalg.LinAlgError:
+            break
+        next_theta = theta - step
+        next_theta[0] = max(1e-5, next_theta[0])
+        if np.max(np.abs(next_theta - theta)) < 1e-8:
+            theta = next_theta
+            break
+        theta = next_theta
+    if not np.isfinite(theta).all() or theta[0] <= 0:
+        return 1.0, 0.0
+    return float(theta[0]), float(theta[1] - theta[0] * center)
+
+
+def select_platt_calibration(
+    train_rows: Sequence[LedgerEntry],
+    *,
+    l2_reg: float,
+    ensemble_blend_weight: float = 0.0,
+) -> tuple[float, float, np.ndarray, list[LedgerEntry]]:
+    """Fit calibration on the chronological inner validation rows only."""
+    inner_train, validation = split_walk_forward(train_rows, train_fraction=0.75)
+    if len(validation) < 4 or len({_label(row) for row in inner_train}) < 2:
+        return 1.0, 0.0, np.asarray([], dtype=float), validation
+    train_values = [_feature_row(row.features) for row in inner_train]
+    train_labels = [_label(row) for row in inner_train]
+    validation_values = [_feature_row(row.features) for row in validation]
+    validation_labels = [_label(row) for row in validation]
+    fit = fit_logistic_regression(train_values, train_labels, l2_reg=l2_reg)
+    ensemble = fit_residual_stumps(fit, train_values, train_labels)
+    raw = _blend_probabilities(fit, ensemble, validation_values, ensemble_blend_weight)
+    slope, intercept = fit_platt_calibration(raw, validation_labels)
+    calibrated = _calibrate_probabilities(raw, slope, intercept)
+    target = np.asarray(validation_labels, dtype=float)
+    if float(np.mean((calibrated - target) ** 2)) >= float(np.mean((raw - target) ** 2)) - 1e-12:
+        return 1.0, 0.0, raw, validation
+    return slope, intercept, calibrated, validation
+
+
+def _inner_decision_threshold(
+    probabilities: Sequence[float] | np.ndarray,
+    validation_rows: Sequence[LedgerEntry],
+    *,
+    fallback: float,
+) -> float:
+    """Select the strongest inner-validation cutoff while retaining 15% rows."""
+    values = np.asarray(probabilities, dtype=float)
+    if len(values) < 10 or len(values) != len(validation_rows) or not np.isfinite(values).all():
+        return min(0.70, max(0.20, fallback))
+    labels = np.asarray([_label(row) for row in validation_rows], dtype=float)
+    returns = np.asarray([float(row.return_60d_pct or 0.0) for row in validation_rows], dtype=float)
+    candidates = {0.20, 0.35, 0.50, 0.60, 0.70}
+    candidates.update(float(np.quantile(values, q)) for q in (0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80))
+    best: tuple[float, float, float] | None = None
+    selected_threshold = min(0.70, max(0.20, fallback))
+    for candidate in candidates:
+        threshold = min(0.70, max(0.20, candidate))
+        selected = values >= threshold
+        if selected.mean() < 0.15:
+            continue
+        metric = (float(returns[selected].mean()), float(labels[selected].mean()), threshold)
+        if best is None or metric > best:
+            best = metric
+            selected_threshold = threshold
+    return selected_threshold
+
+
 def select_ensemble_blend_weight(
     train_rows: Sequence[LedgerEntry],
     *,
@@ -368,12 +474,14 @@ def _make_artifact(
     avg_return: float,
     brier: float,
     decision_threshold: float,
+    calibration_slope: float = 1.0,
+    calibration_intercept: float = 0.0,
     oos_auc: float | None = None,
     ensemble_blend_weight: float = 0.0,
     stumps: Sequence[DecisionStump] = (),
 ) -> MLModelArtifact:
     return MLModelArtifact(
-        model_version="ml-logreg-stump-v2",
+        model_version="ml-lowzone-v3",
         model_status=status,
         feature_names=list(FEATURE_NAMES),
         imputation_medians=fit.medians.tolist(),
@@ -389,6 +497,8 @@ def _make_artifact(
         oos_avg_return_60d_pct=avg_return,
         brier_score=brier,
         decision_threshold=decision_threshold,
+        calibration_slope=calibration_slope,
+        calibration_intercept=calibration_intercept,
         oos_auc=oos_auc,
         ensemble_blend_weight=ensemble_blend_weight,
         stumps=list(stumps),
@@ -412,7 +522,10 @@ def _artifact_probabilities(
     fit = _fit_from_artifact(artifact)
     values = [_feature_row(features, artifact.feature_names) for features in feature_vectors]
     ensemble = StumpEnsembleFit(tuple(artifact.stumps))
-    return _blend_probabilities(fit, ensemble, values, artifact.ensemble_blend_weight)
+    probabilities = _blend_probabilities(fit, ensemble, values, artifact.ensemble_blend_weight)
+    return _calibrate_probabilities(
+        probabilities, artifact.calibration_slope, artifact.calibration_intercept
+    )
 
 
 def _metric_summary(
@@ -456,6 +569,10 @@ def _candidate_features(
         market_regime_score=market_regime_score,
         avg_range_20d_pct=candidate.avg_range_20d_pct,
         vol_dryup_10_60_ratio=candidate.vol_dryup_10_60_ratio,
+        ma20_gap_pct=candidate.ma20_gap_pct,
+        ma20_slope_pct=candidate.ma20_slope_pct,
+        vol_breakout_10d=candidate.vol_breakout_10d,
+        t0_match_score=candidate.t0_match_score,
     )
 
 
@@ -524,7 +641,11 @@ def _load_active(path: Path) -> MLModelArtifact | None:
     artifact = MLModelArtifact.model_validate_json(path.read_text(encoding="utf-8"))
     if artifact.model_status != "ACTIVE":
         return None
-    compatible_feature_sets = (list(FEATURE_NAMES), list(FEATURE_NAMES[:14]))
+    compatible_feature_sets = (
+        list(FEATURE_NAMES[:14]),
+        list(FEATURE_NAMES[:16]),
+        list(FEATURE_NAMES),
+    )
     if artifact.feature_names not in compatible_feature_sets:
         return None
     return artifact
@@ -577,7 +698,7 @@ def train_and_predict(
                 "generated_at": now, "market_date": current_snapshot.meta.market_date,
                 "data_mode": current_snapshot.meta.data_mode,
                 "model_status": "ACTIVE" if champion else "SHADOW",
-                "model_version": champion.model_version if champion else "ml-logreg-stump-v2",
+                "model_version": champion.model_version if champion else "ml-lowzone-v3",
                 "last_trained_at": champion.trained_at if champion else None,
                 "promotion_verdict": "INSUFFICIENT_DATA",
                 "promotion_reason": reason,
@@ -602,9 +723,27 @@ def train_and_predict(
     train_labels = [_label(entry) for entry in train_rows]
     ensemble = fit_residual_stumps(fit, train_values, train_labels)
     train_probabilities = _blend_probabilities(fit, ensemble, train_values, blend_weight)
-    decision_threshold = _decision_threshold(train_probabilities)
+    calibration_slope, calibration_intercept, inner_probabilities, inner_rows = (
+        select_platt_calibration(
+            train_rows,
+            l2_reg=selected_l2_reg,
+            ensemble_blend_weight=blend_weight,
+        )
+    )
+    calibrated_train_probabilities = _calibrate_probabilities(
+        train_probabilities, calibration_slope, calibration_intercept
+    )
+    fallback_threshold = _decision_threshold(calibrated_train_probabilities)
+    decision_threshold = _inner_decision_threshold(
+        inner_probabilities,
+        inner_rows,
+        fallback=fallback_threshold,
+    )
     oos_values = [_feature_row(entry.features) for entry in oos_rows]
-    challenger_probabilities = _blend_probabilities(fit, ensemble, oos_values, blend_weight)
+    challenger_raw_probabilities = _blend_probabilities(fit, ensemble, oos_values, blend_weight)
+    challenger_probabilities = _calibrate_probabilities(
+        challenger_raw_probabilities, calibration_slope, calibration_intercept
+    )
     oos_auc = compute_roc_auc([_label(entry) for entry in oos_rows], challenger_probabilities)
     ml_hit, rule_hit, ml_return, rule_return, brier = _metric_summary(
         oos_rows, challenger_probabilities, threshold=decision_threshold
@@ -687,6 +826,8 @@ def train_and_predict(
             avg_return=ml_return,
             brier=brier,
             decision_threshold=decision_threshold,
+            calibration_slope=calibration_slope,
+            calibration_intercept=calibration_intercept,
             oos_auc=oos_auc,
             ensemble_blend_weight=blend_weight if final_ensemble.stumps else 0.0,
             stumps=final_ensemble.stumps,
@@ -708,7 +849,7 @@ def train_and_predict(
             "market_date": current_snapshot.meta.market_date,
             "data_mode": current_snapshot.meta.data_mode,
             "model_status": status,
-            "model_version": final_artifact.model_version if final_artifact else "ml-logreg-stump-v2",
+            "model_version": final_artifact.model_version if final_artifact else "ml-lowzone-v3",
             "last_trained_at": final_artifact.trained_at if final_artifact else now,
             "promotion_verdict": verdict,
             "promotion_reason": reason,

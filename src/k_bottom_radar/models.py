@@ -167,6 +167,10 @@ class CandidateStock(ContractModel):
     relative_strength_20d_pct: float | None = None
     avg_range_20d_pct: float | None = None
     vol_dryup_10_60_ratio: float | None = None
+    ma20_gap_pct: float | None = None
+    ma20_slope_pct: float | None = None
+    vol_breakout_10d: float | None = None
+    t0_match_score: float | None = None
     grade: Literal["S", "A", "B"]
     scores: StageScores
     stage1_checks: Stage1Checks
