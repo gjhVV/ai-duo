@@ -1811,9 +1811,20 @@
     const s3 = Number(s.scores?.stage3_flow || 0);
     const s4 = Number(s.scores?.stage4_catalyst || 0);
     const f = s.fundamentals || {};
+    const hasChart = Array.isArray(s.recent_closes) && s.recent_closes.length >= 2;
+    const hasDeepFlow =
+      Boolean(s.stage1_passed) ||
+      Number(s.total_score || 0) > 0 ||
+      Number(s.flow_20d?.foreign_eok || 0) !== 0 ||
+      Number(s.flow_20d?.inst_eok || 0) !== 0 ||
+      f.pbr != null ||
+      f.roe_pct != null;
+    const isRefScore = !s.stage1_passed && hasDeepFlow;
     const reasonsHtml = (s.evidence_reasons || []).length
       ? (s.evidence_reasons || []).map((r) => `<li>${escapeHtml(r)}</li>`).join("")
-      : `<li>충족된 가점 근거가 적습니다.</li>`;
+      : hasDeepFlow
+        ? `<li>충족된 가점 근거가 적습니다.</li>`
+        : `<li>경량 등록 항목으로 세부 근거는 '실시간 1종목 정밀 조회'에서 확인할 수 있습니다.</li>`;
     const riskList = [...(s.stage1_failed_reasons || []), ...(s.risk_notes || [])];
     const uniqueRisks = [...new Set(riskList)];
     const risksHtml = uniqueRisks.length
@@ -1853,27 +1864,32 @@
       >
         📌 이 종목 보유 중 → 매도 시그널(Exit) 즉시 분석으로 보내기
       </button>
+      ${
+        !hasDeepFlow
+          ? `<a class="btn-secondary lookup-live-inspect-btn" href="https://github.com/gjhVV/ai-duo/actions/workflows/stock-inspect.yml" target="_blank" rel="noopener noreferrer">🔍 이 종목 실시간 1종목 정밀 조회 (수급·재무·공시) ↗</a>`
+          : ""
+      }
 
       <div class="section-block" style="margin-top: 14px;">
         <div class="section-kicker">
-          <span>4단계 점수 분해</span>
-          <span class="mono" style="font-weight:700;">${Number(s.total_score || 0).toFixed(1)}점 (${escapeHtml(s.grade || "B")})</span>
+          <span>4단계 점수 분해${isRefScore ? `<span class="ref-score-tag">참고 점수 · 1단계 탈락</span>` : !hasDeepFlow ? `<span class="ref-score-tag">경량 등록 · 미수집</span>` : ""}</span>
+          <span class="mono" style="font-weight:700;">${hasDeepFlow ? `${Number(s.total_score || 0).toFixed(1)}점 (${escapeHtml(s.grade || "B")})` : "미수집"}</span>
         </div>
         <div class="score-bars">
           <div class="score-bar-row">
             <span>2단계 바닥·추세</span>
-            <div class="score-bar-track"><div class="score-bar-fill" style="width:${Math.min(100, (s2 / 30) * 100).toFixed(0)}%"></div></div>
-            <span class="score-bar-num">${s2.toFixed(1)} / 30</span>
+            <div class="score-bar-track"><div class="score-bar-fill${isRefScore ? " is-ref" : ""}" style="width:${Math.min(100, (s2 / 30) * 100).toFixed(0)}%"></div></div>
+            <span class="score-bar-num">${hasDeepFlow ? `${s2.toFixed(1)} / 30` : "-"}</span>
           </div>
           <div class="score-bar-row">
             <span>3단계 외인·기관 수급</span>
-            <div class="score-bar-track"><div class="score-bar-fill is-flow" style="width:${Math.min(100, (s3 / 35) * 100).toFixed(0)}%"></div></div>
-            <span class="score-bar-num">${s3.toFixed(1)} / 35</span>
+            <div class="score-bar-track"><div class="score-bar-fill is-flow${isRefScore ? " is-ref" : ""}" style="width:${Math.min(100, (s3 / 35) * 100).toFixed(0)}%"></div></div>
+            <span class="score-bar-num">${hasDeepFlow ? `${s3.toFixed(1)} / 35` : "-"}</span>
           </div>
           <div class="score-bar-row">
             <span>4단계 업종·실적·밸류</span>
-            <div class="score-bar-track"><div class="score-bar-fill is-catalyst" style="width:${Math.min(100, (s4 / 35) * 100).toFixed(0)}%"></div></div>
-            <span class="score-bar-num">${s4.toFixed(1)} / 35</span>
+            <div class="score-bar-track"><div class="score-bar-fill is-catalyst${isRefScore ? " is-ref" : ""}" style="width:${Math.min(100, (s4 / 35) * 100).toFixed(0)}%"></div></div>
+            <span class="score-bar-num">${hasDeepFlow ? `${s4.toFixed(1)} / 35` : "-"}</span>
           </div>
         </div>
       </div>
@@ -1884,12 +1900,12 @@
           <span class="mono ${chgClass}">${formatInt(s.current_price)}원 (${formatSignedPct(s.change_1d_pct, 2)})</span>
         </div>
         <div class="kv-grid">
-          <div class="kv-cell"><span class="kv-label">20D 지수대비 RS</span><span class="kv-val">${rsVal !== null ? `${rsVal >= 0 ? "+" : ""}${rsVal.toFixed(1)}%p` : "-"}</span></div>
-          <div class="kv-cell"><span class="kv-label">52주 저 / 고점</span><span class="kv-val">+${Number(s.dist_from_52w_low_pct || 0).toFixed(1)}% / ${Number(s.dist_from_52w_high_pct || 0).toFixed(1)}%</span></div>
-          <div class="kv-cell"><span class="kv-label">20D 외인 / 기관</span><span class="kv-val"><span class="${Number(s.flow_20d?.foreign_eok || 0) > 0 ? "is-up" : Number(s.flow_20d?.foreign_eok || 0) < 0 ? "is-down" : ""}">${Number(s.flow_20d?.foreign_eok || 0) >= 0 ? "+" : ""}${Number(s.flow_20d?.foreign_eok || 0).toFixed(1)}억</span> / <span class="${Number(s.flow_20d?.inst_eok || 0) > 0 ? "is-up" : Number(s.flow_20d?.inst_eok || 0) < 0 ? "is-down" : ""}">${Number(s.flow_20d?.inst_eok || 0) >= 0 ? "+" : ""}${Number(s.flow_20d?.inst_eok || 0).toFixed(1)}억</span></span></div>
-          <div class="kv-cell"><span class="kv-label">5D 합산 / 20D 시총비</span><span class="kv-val"><span class="${Number(s.smart_money_5d_eok || 0) > 0 ? "is-up" : Number(s.smart_money_5d_eok || 0) < 0 ? "is-down" : ""}">${Number(s.smart_money_5d_eok || 0) >= 0 ? "+" : ""}${Number(s.smart_money_5d_eok || 0).toFixed(1)}억</span> / ${formatSignedPct(s.flow_20d?.smart_money_mcap_pct || 0, 2)}</span></div>
-          <div class="kv-cell"><span class="kv-label">20D 거래대금 / 거래량</span><span class="kv-val">${Number(s.avg_value_20d_eok || 0).toFixed(1)}억 / ${Number(s.volume_ratio_20d || 0).toFixed(2)}x</span></div>
-          <div class="kv-cell"><span class="kv-label">업종 키맞추기</span><span class="kv-val">-${Number(s.sector_context?.catchup_gap_pct || 0).toFixed(1)}%p (${escapeHtml(s.sector_context?.leader_name || "-")})</span></div>
+          <div class="kv-cell"><span class="kv-label">20D 지수대비 RS</span><span class="kv-val">${rsVal !== null ? `${rsVal >= 0 ? "+" : ""}${rsVal.toFixed(1)}%p` : "미수집"}</span></div>
+          <div class="kv-cell"><span class="kv-label">52주 저 / 고점</span><span class="kv-val">${hasChart ? `+${Number(s.dist_from_52w_low_pct || 0).toFixed(1)}% / ${Number(s.dist_from_52w_high_pct || 0).toFixed(1)}%` : "미수집"}</span></div>
+          <div class="kv-cell"><span class="kv-label">20D 외인 / 기관</span><span class="kv-val">${hasDeepFlow ? `<span class="${Number(s.flow_20d?.foreign_eok || 0) > 0 ? "is-up" : Number(s.flow_20d?.foreign_eok || 0) < 0 ? "is-down" : ""}">${Number(s.flow_20d?.foreign_eok || 0) >= 0 ? "+" : ""}${Number(s.flow_20d?.foreign_eok || 0).toFixed(1)}억</span> / <span class="${Number(s.flow_20d?.inst_eok || 0) > 0 ? "is-up" : Number(s.flow_20d?.inst_eok || 0) < 0 ? "is-down" : ""}">${Number(s.flow_20d?.inst_eok || 0) >= 0 ? "+" : ""}${Number(s.flow_20d?.inst_eok || 0).toFixed(1)}억</span>` : "미수집"}</span></div>
+          <div class="kv-cell"><span class="kv-label">5D 합산 / 20D 시총비</span><span class="kv-val">${hasDeepFlow ? `<span class="${Number(s.smart_money_5d_eok || 0) > 0 ? "is-up" : Number(s.smart_money_5d_eok || 0) < 0 ? "is-down" : ""}">${Number(s.smart_money_5d_eok || 0) >= 0 ? "+" : ""}${Number(s.smart_money_5d_eok || 0).toFixed(1)}억</span> / ${formatSignedPct(s.flow_20d?.smart_money_mcap_pct || 0, 2)}` : "미수집"}</span></div>
+          <div class="kv-cell"><span class="kv-label">20D 거래대금 / 거래량</span><span class="kv-val">${hasChart ? `${Number(s.avg_value_20d_eok || 0).toFixed(1)}억 / ${Number(s.volume_ratio_20d || 0).toFixed(2)}x` : "미수집"}</span></div>
+          <div class="kv-cell"><span class="kv-label">업종 키맞추기</span><span class="kv-val">${hasDeepFlow ? `-${Number(s.sector_context?.catchup_gap_pct || 0).toFixed(1)}%p (${escapeHtml(s.sector_context?.leader_name || "-")})` : "미수집"}</span></div>
           <div class="kv-cell"><span class="kv-label">PBR / ROE</span><span class="kv-val">${f.pbr != null ? `${Number(f.pbr).toFixed(2)}x` : "-"} / ${f.roe_pct != null ? `${Number(f.roe_pct).toFixed(1)}%` : "-"}</span></div>
           <div class="kv-cell"><span class="kv-label">부채비율 / 영익률</span><span class="kv-val">${f.debt_ratio_pct != null ? `${Number(f.debt_ratio_pct).toFixed(0)}%` : "-"} / ${f.op_margin_pct != null ? `${Number(f.op_margin_pct).toFixed(1)}%` : "-"}</span></div>
           <div class="kv-cell"><span class="kv-label">PER / 실적상태</span><span class="kv-val">${f.per != null ? `${Number(f.per).toFixed(1)}x` : "-"} / ${escapeHtml(f.turnaround_label || "-")}</span></div>
@@ -1899,10 +1915,10 @@
       <div class="section-block">
         <div class="section-kicker">
           <span>최근 20거래일 종가 &amp; 20일선</span>
-          <span class="mono">MA20 ${formatInt(Math.round(Number(s.ma20 || 0)))}원</span>
+          <span class="mono">${hasChart && Number(s.ma20 || 0) > 0 ? `MA20 ${formatInt(Math.round(Number(s.ma20)))}원` : "미수집"}</span>
         </div>
         <div class="chart-box">
-          ${buildLookupSparklineSvg(s.recent_closes, s.ma20)}
+          ${hasChart ? buildLookupSparklineSvg(s.recent_closes, s.ma20) : `<div class="empty-state">경량 등록 항목(ETF·우선주·미수집)입니다. 위 '실시간 1종목 정밀 조회'로 차트·수급·재무를 즉시 확인할 수 있습니다.</div>`}
         </div>
       </div>
 
@@ -1950,6 +1966,9 @@
 
     const compareBySort = (a, b) => {
       if (sortBy === "total_score") {
+        if (filter !== "STAGE1_FAILED" && Boolean(a.stage1_passed) !== Boolean(b.stage1_passed)) {
+          return a.stage1_passed ? -1 : 1;
+        }
         if ((b.total_score || 0) !== (a.total_score || 0)) return (b.total_score || 0) - (a.total_score || 0);
         return (b.market_cap_eok || 0) - (a.market_cap_eok || 0);
       }
@@ -2017,6 +2036,15 @@
           rsVal !== null && Number.isFinite(rsVal)
             ? `<div class="rs-inline ${rsVal >= 0 ? "is-pos" : "is-neg"}">RS ${rsVal >= 0 ? "+" : ""}${rsVal.toFixed(1)}%p</div>`
             : "";
+        const rowHasChart = Array.isArray(s.recent_closes) && s.recent_closes.length >= 2;
+        const rowHasDeep =
+          s.stage1_passed ||
+          Number(s.total_score || 0) > 0 ||
+          Number(s.flow_20d?.foreign_eok || 0) !== 0 ||
+          Number(s.flow_20d?.inst_eok || 0) !== 0 ||
+          s.fundamentals?.pbr != null ||
+          s.fundamentals?.roe_pct != null;
+        const rowRef = !s.stage1_passed && rowHasDeep;
         return `
           <tr class="${isSelected ? "is-selected" : ""}" data-lookup-ticker="${escapeHtml(s.ticker)}">
             <td><span class="status-chip ${badge.cls}">${escapeHtml(badge.label)}</span></td>
@@ -2034,18 +2062,25 @@
               ${rsHtml}
             </td>
             <td class="align-right mono" style="font-size:12px;">
-              <div class="is-up">저 +${Number(s.dist_from_52w_low_pct || 0).toFixed(1)}%</div>
-              <div class="is-down">고 ${Number(s.dist_from_52w_high_pct || 0).toFixed(1)}%</div>
+              ${
+                rowHasChart
+                  ? `<div class="is-up">저 +${Number(s.dist_from_52w_low_pct || 0).toFixed(1)}%</div><div class="is-down">고 ${Number(s.dist_from_52w_high_pct || 0).toFixed(1)}%</div>`
+                  : `<span style="color:var(--muted);">미수집</span>`
+              }
             </td>
             <td class="align-right">
-              <div class="flow-main">${formatSignedPct(s.flow_20d?.smart_money_mcap_pct || 0, 2)}</div>
-              <div class="flow-sub">쌍끌이 ${s.flow_20d?.twin_buy_days || 0}일</div>
+              ${
+                rowHasDeep
+                  ? `<div class="flow-main">${formatSignedPct(s.flow_20d?.smart_money_mcap_pct || 0, 2)}</div><div class="flow-sub">쌍끌이 ${s.flow_20d?.twin_buy_days || 0}일</div>`
+                  : `<span style="color:var(--muted); font-size:12px;">미수집</span>`
+              }
             </td>
             <td class="align-right">
-              <span class="score-pill">
-                <span class="score-val">${Number(s.total_score || 0).toFixed(1)}</span>
-                <span class="grade-badge grade-${escapeHtml(s.grade || "B")}">${escapeHtml(s.grade || "B")}</span>
-              </span>
+              ${
+                rowHasDeep
+                  ? `<span class="score-pill"${rowRef ? ' title="1단계 지뢰 탈락 참고 점수"' : ""}><span class="score-val">${rowRef ? "참고 " : ""}${Number(s.total_score || 0).toFixed(1)}</span><span class="grade-badge grade-${escapeHtml(s.grade || "B")}">${escapeHtml(s.grade || "B")}</span></span>`
+                  : `<span style="color:var(--muted); font-size:12px;">미수집</span>`
+              }
             </td>
           </tr>
         `;
