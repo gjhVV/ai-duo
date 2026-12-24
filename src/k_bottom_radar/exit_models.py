@@ -5,7 +5,9 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl, model_validator
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_validator, model_validator
+
+from .models import normalize_ticker_code
 
 
 SchemaVersion = Literal["1.0.0"]
@@ -31,7 +33,7 @@ class ExitContractModel(BaseModel):
 
 
 class WatchlistPosition(ExitContractModel):
-    ticker: str = Field(pattern=r"^\d{6}$")
+    ticker: str = Field(pattern=r"^[0-9A-Z]{6}$")
     name: str = ""
     avg_buy_price: int = Field(gt=0)
     buy_date: date
@@ -41,6 +43,11 @@ class WatchlistPosition(ExitContractModel):
     take_profit_2_pct: float = Field(default=40.0, ge=0)
     trailing_stop_pct: float = Field(default=-11.0, le=0)
     notes: str = ""
+
+    @field_validator("ticker", mode="before")
+    @classmethod
+    def normalize_ticker(cls, value: object) -> object:
+        return normalize_ticker_code(value)
 
 
 class Watchlist(ExitContractModel):
@@ -68,7 +75,7 @@ class ExitPricePoint(ExitContractModel):
 
 
 class ExitPosition(ExitContractModel):
-    ticker: str = Field(pattern=r"^\d{6}$")
+    ticker: str = Field(pattern=r"^[0-9A-Z]{6}$")
     name: str
     market: Literal["KOSPI", "KOSDAQ"]
     sector: str
@@ -94,6 +101,11 @@ class ExitPosition(ExitContractModel):
     notes: str = ""
     naver_url: HttpUrl
     price_series: list[ExitPricePoint] = Field(min_length=1, max_length=20)
+
+    @field_validator("ticker", mode="before")
+    @classmethod
+    def normalize_ticker(cls, value: object) -> object:
+        return normalize_ticker_code(value)
 
     @model_validator(mode="after")
     def state_matches_signals(self) -> ExitPosition:

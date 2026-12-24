@@ -161,7 +161,7 @@ def resolve_ticker_query(
         for key in ("ticker", "itemCode", "stockCode", "code"):
             value = row.get(key)
             if value is not None and str(value).strip():
-                return str(value).strip().zfill(6)
+                return str(value).strip().upper().zfill(6)
         return ""
 
     def row_name(row: Mapping[str, Any]) -> str:
@@ -171,9 +171,9 @@ def resolve_ticker_query(
                 return str(value).strip()
         return ""
 
-    code_match = re.search(r"(?<!\d)(\d{6})(?!\d)", text)
-    if code_match:
-        ticker = code_match.group(1)
+    code_match = re.search(r"(?<![A-Za-z0-9])([A-Za-z0-9]{6})(?![A-Za-z0-9])", text)
+    if code_match and any(character.isdigit() for character in code_match.group(1)):
+        ticker = code_match.group(1).strip().upper().zfill(6)
         row = next((item for item in listing_rows if row_code(item) == ticker), None)
         return ticker, row_name(row) if row and row_name(row) else text if text != ticker else ticker
 
@@ -525,7 +525,7 @@ def build_exit_snapshot(
     earliest_needed = min(as_of - timedelta(days=370), min(start_dates))
     listing_rows = naver.get_market_master(as_of, ("KOSPI", "KOSDAQ"))
     listings = {
-        str(row.get("ticker", "")).zfill(6): dict(row)
+        str(row.get("ticker", "")).strip().upper().zfill(6): dict(row)
         for row in listing_rows
         if isinstance(row, Mapping) and row.get("ticker")
     }

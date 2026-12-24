@@ -5,7 +5,9 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from .models import normalize_ticker_code
 
 
 FEATURE_NAMES = (
@@ -66,7 +68,7 @@ class MLFeatureVector(MLContractModel):
 
 class LedgerEntry(MLContractModel):
     market_date: date
-    ticker: str = Field(pattern=r"^\d{6}$")
+    ticker: str = Field(pattern=r"^[0-9A-Z]{6}$")
     name: str
     data_mode: Literal["live", "sample"] = "live"
     entry_price: float = Field(gt=0)
@@ -81,6 +83,11 @@ class LedgerEntry(MLContractModel):
     evaluated_20d_at: date | None = None
     evaluated_60d_at: date | None = None
 
+    @field_validator("ticker", mode="before")
+    @classmethod
+    def normalize_ticker(cls, value: object) -> object:
+        return normalize_ticker_code(value)
+
 
 class FeatureImportance(MLContractModel):
     feature: str
@@ -90,11 +97,16 @@ class FeatureImportance(MLContractModel):
 
 
 class CandidatePrediction(MLContractModel):
-    ticker: str = Field(pattern=r"^\d{6}$")
+    ticker: str = Field(pattern=r"^[0-9A-Z]{6}$")
     name: str
     win_prob_60d_pct: float = Field(ge=0, le=100)
     confidence: Literal["LOW", "MEDIUM", "HIGH"]
     top_drivers: list[str] = Field(max_length=2)
+
+    @field_validator("ticker", mode="before")
+    @classmethod
+    def normalize_ticker(cls, value: object) -> object:
+        return normalize_ticker_code(value)
 
 
 class LedgerStats(MLContractModel):
