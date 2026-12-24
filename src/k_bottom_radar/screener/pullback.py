@@ -30,6 +30,9 @@ def pullback_gate_failures(
     high = number(stock.get("dist_from_52w_high_pct"), float("nan"))
     if not -20.0 <= high <= -5.0:
         failures.append("52주 고점 대비 눌림 이격 -20%~-5% 범위 밖")
+    change_1d_pct = number(stock.get("change_1d_pct"))
+    if change_1d_pct <= -4.0:
+        failures.append("당일 -4% 이하 급락 음봉 (하락 진정 확인 필요)")
     price = number(stock.get("current_price"))
     ma60 = number(stock.get("ma60"))
     if ma60 > 0 and price < ma60 * 0.98:
@@ -60,6 +63,7 @@ def score_pullback(
         allow_negative_flow=allow_negative_flow,
     )
     close = number(stock.get("current_price"))
+    change_1d_pct = number(stock.get("change_1d_pct"))
     high_distance = number(stock.get("dist_from_52w_high_pct"), -100.0)
     ma20 = number(stock.get("ma20"))
     ma60 = number(stock.get("ma60"))
@@ -74,10 +78,19 @@ def score_pullback(
         depth = 12.0 * (-5.0 - high_distance) / 2.0
     else:
         depth = 0.0
-    ma_support = 10.0 if ma20 > 0 and close >= ma20 else 6.0 if ma20 > 0 and close >= ma20 * 0.98 else 0.0
+    ma_support = (
+        10.0
+        if ma20 > 0 and close >= ma20
+        else 6.0 if ma20 > 0 and close >= ma20 * 0.98 else 0.0
+    )
     ma60_support = 5.0 if ma60 > 0 and close >= ma60 else 0.0
     rs_score = 8.0 if rs >= 5.0 else 5.0 if rs >= 0 else max(0.0, 5.0 + rs * 0.5)
-    trend = round(min(35.0, depth + ma_support + ma60_support + rs_score), 1)
+    trend = min(35.0, depth + ma_support + ma60_support + rs_score)
+    if change_1d_pct >= 12.0:
+        trend = max(0.0, trend - 10.0)
+    elif change_1d_pct >= 8.0:
+        trend = max(0.0, trend - 5.0)
+    trend = round(trend, 1)
 
     flow = _flow(stock)
     smart_pct = number(flow.get("smart_money_mcap_pct"))
@@ -117,9 +130,16 @@ def score_pullback(
     rebound_confirmed = bool(stock.get("rebound_confirmed", bool(rebound_signals)))
     rebound_score = min(14.0, len(rebound_signals) / 3.0 * 14.0) if rebound_signals else 0.0
     catalyst = round(min(30.0, earnings_score + rebound_score), 1)
-    total = round(trend + flow_score + catalyst, 1)
+    scores = {
+        "trend_pullback": trend,
+        "flow_dryup": flow_score,
+        "catalyst_rebound": catalyst,
+    }
+    # Sum the exported component values directly so the public equality
+    # invariant remains exact even for binary floating-point tenths.
+    total = sum(scores.values())
     close_ma20 = ma20 > 0 and close >= ma20 * 0.98
-    if total >= 76 and rebound_confirmed and smart_pct > 0:
+    if total >= 76 and rebound_confirmed and smart_pct > 0 and change_1d_pct < 12.0:
         tier = "A_DOUBLE_PASS"
     elif total >= 62 and close_ma20:
         tier = "B_TREND_READY"
@@ -137,17 +157,17 @@ def score_pullback(
     risks: list[str] = []
     if not rebound_confirmed:
         risks.append("아직 20일선 회복·거래량 기준봉·추세 양전환 반등 신호가 확인되지 않았습니다.")
+    if change_1d_pct >= 12.0:
+        risks.append("당일 +12% 이상 급등 슈팅 구간으로 추격 매수 리스크가 높습니다.")
+    elif change_1d_pct >= 8.0:
+        risks.append("당일 +8% 이상 단기 급등 구간이므로 눌림 재확인 후 분할 접근을 권장합니다.")
     if rs < 0:
         risks.append(f"20일 상대강도가 지수 대비 {rs:.1f}%p로 약합니다.")
     if not failures and total < 50:
         risks.append("눌림목 점수가 50점 미만이라 최종 관찰 후보에서 제외되었습니다.")
     return {
         "gate_failures": failures,
-        "scores": {
-            "trend_pullback": trend,
-            "flow_dryup": flow_score,
-            "catalyst_rebound": catalyst,
-        },
+        "scores": scores,
         "total_score": total,
         "grade": grade,
         "pullback_tier": tier,
