@@ -558,7 +558,7 @@ def test_pipeline_skips_dart_for_preferred_stock_and_reports_stage1_exclusions(t
     assert bundle["collection_stats"]["exclusions"]["common_stock"] == 1
 
 
-def test_two_pass_collection_skips_enrichment_for_small_and_low_liquidity_stocks() -> None:
+def test_two_pass_collection_skips_enrichment_for_small_and_low_liquidity_stocks(tmp_path) -> None:
     class TwoPassNaver:
         def __init__(self) -> None:
             self.rows = [
@@ -659,6 +659,13 @@ def test_two_pass_collection_skips_enrichment_for_small_and_low_liquidity_stocks
     lookup_rows = {item.ticker: item for item in lookup.stocks}
     assert set(lookup_rows) == {"000001", "005935", "000002", "000003", "000004"}
     assert all(lookup_rows[ticker].selection_status == "STAGE1_FAILED" for ticker in lookup_only)
+    lookup_path = tmp_path / "stock_lookup.json"
+    pipeline_module.write_lookup_snapshot(lookup, lookup_path)
+    written_rows = json.loads(lookup_path.read_text(encoding="utf-8"))["stocks"]
+    small_cap_row = next(row for row in written_rows if row["ticker"] == "000002")
+    assert small_cap_row["market_cap_eok"] == 100
+    assert small_cap_row["current_price"] == 1_000
+    assert small_cap_row["selection_status"] == "STAGE1_FAILED"
 
 
 def test_industry_code_uses_shared_name_map_then_code_fallback() -> None:
@@ -667,6 +674,10 @@ def test_industry_code_uses_shared_name_map_then_code_fallback() -> None:
             super().__init__()
             self.fail_profile_ticker = None
             self.industry_map_calls = 0
+            self.data_collector.specs["000004"] = {
+                "name": "신규산업기업", "market": "KOSDAQ", "low": 30,
+                "price": 40, "high": 50, "cap": 900,
+            }
 
         def get_industry_map(self, cache_date: date) -> dict[str, str]:
             self.industry_map_calls += 1
@@ -674,15 +685,17 @@ def test_industry_code_uses_shared_name_map_then_code_fallback() -> None:
 
         def get_stock_profile(self, ticker: str, *, cache_date: date) -> dict:
             profile = super().get_stock_profile(ticker, cache_date=cache_date)
-            profile.update({"sector": None, "industry_code": "278" if ticker == "000001" else "999"})
+            industry_codes = {
+                "000001": "278", "000002": "288", "000003": "324", "000004": "999",
+            }
+            profile.update({"sector": None, "industry_code": industry_codes[ticker]})
             return profile
 
     naver = CodeNaverCollector()
     bundle = build_live_bundle(
         naver_collector=naver,
         market_date=MARKET_DATE,
-        markets="KOSPI",
-        max_stocks=2,
+        markets="KOSPI,KOSDAQ",
         source="naver",
         config=RadarConfig(opendart_api_key=None),
     )
@@ -691,7 +704,9 @@ def test_industry_code_uses_shared_name_map_then_code_fallback() -> None:
     assert naver.industry_map_calls == 1
     assert sectors == {
         "000001": "반도체와반도체장비",
-        "000002": "업종#999",
+        "000002": "건강관리기술",
+        "000003": "상업서비스와공급품",
+        "000004": "업종#999",
     }
 
 

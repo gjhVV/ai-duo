@@ -18,7 +18,7 @@ from typing import Any, Iterable, Mapping, Sequence
 from .analysis.retrospective import classify_reference_groups
 from .collectors.cache import JsonCache
 from .collectors.krx import KRXCollector
-from .collectors.naver import NaverCollector
+from .collectors.naver import NaverCollector, WICS_UPJONG_NAMES
 from .config import RadarConfig
 from .models import RadarSnapshot, StageScores, normalize_ticker_code
 from .lookup_models import (
@@ -1230,6 +1230,9 @@ def build_live_bundle(
                     industry_map.get(industry_code)
                     or industry_map.get(normalized_code)
                     or industry_map.get(padded_code)
+                    or WICS_UPJONG_NAMES.get(industry_code)
+                    or WICS_UPJONG_NAMES.get(normalized_code)
+                    or WICS_UPJONG_NAMES.get(padded_code)
                     or f"업종#{industry_code}"
                 )
             feature_naver_row = dict(naver_row)
