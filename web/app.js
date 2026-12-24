@@ -1886,10 +1886,13 @@
         <div class="kv-grid">
           <div class="kv-cell"><span class="kv-label">20D 지수대비 RS</span><span class="kv-val">${rsVal !== null ? `${rsVal >= 0 ? "+" : ""}${rsVal.toFixed(1)}%p` : "-"}</span></div>
           <div class="kv-cell"><span class="kv-label">52주 저 / 고점</span><span class="kv-val">+${Number(s.dist_from_52w_low_pct || 0).toFixed(1)}% / ${Number(s.dist_from_52w_high_pct || 0).toFixed(1)}%</span></div>
-          <div class="kv-cell"><span class="kv-label">20D 수급(시총비)</span><span class="kv-val">${formatSignedPct(s.flow_20d?.smart_money_mcap_pct || 0, 2)}</span></div>
+          <div class="kv-cell"><span class="kv-label">20D 외인 / 기관</span><span class="kv-val"><span class="${Number(s.flow_20d?.foreign_eok || 0) > 0 ? "is-up" : Number(s.flow_20d?.foreign_eok || 0) < 0 ? "is-down" : ""}">${Number(s.flow_20d?.foreign_eok || 0) >= 0 ? "+" : ""}${Number(s.flow_20d?.foreign_eok || 0).toFixed(1)}억</span> / <span class="${Number(s.flow_20d?.inst_eok || 0) > 0 ? "is-up" : Number(s.flow_20d?.inst_eok || 0) < 0 ? "is-down" : ""}">${Number(s.flow_20d?.inst_eok || 0) >= 0 ? "+" : ""}${Number(s.flow_20d?.inst_eok || 0).toFixed(1)}억</span></span></div>
+          <div class="kv-cell"><span class="kv-label">5D 합산 / 20D 시총비</span><span class="kv-val"><span class="${Number(s.smart_money_5d_eok || 0) > 0 ? "is-up" : Number(s.smart_money_5d_eok || 0) < 0 ? "is-down" : ""}">${Number(s.smart_money_5d_eok || 0) >= 0 ? "+" : ""}${Number(s.smart_money_5d_eok || 0).toFixed(1)}억</span> / ${formatSignedPct(s.flow_20d?.smart_money_mcap_pct || 0, 2)}</span></div>
+          <div class="kv-cell"><span class="kv-label">20D 거래대금 / 거래량</span><span class="kv-val">${Number(s.avg_value_20d_eok || 0).toFixed(1)}억 / ${Number(s.volume_ratio_20d || 0).toFixed(2)}x</span></div>
+          <div class="kv-cell"><span class="kv-label">업종 키맞추기</span><span class="kv-val">-${Number(s.sector_context?.catchup_gap_pct || 0).toFixed(1)}%p (${escapeHtml(s.sector_context?.leader_name || "-")})</span></div>
           <div class="kv-cell"><span class="kv-label">PBR / ROE</span><span class="kv-val">${f.pbr != null ? `${Number(f.pbr).toFixed(2)}x` : "-"} / ${f.roe_pct != null ? `${Number(f.roe_pct).toFixed(1)}%` : "-"}</span></div>
           <div class="kv-cell"><span class="kv-label">부채비율 / 영익률</span><span class="kv-val">${f.debt_ratio_pct != null ? `${Number(f.debt_ratio_pct).toFixed(0)}%` : "-"} / ${f.op_margin_pct != null ? `${Number(f.op_margin_pct).toFixed(1)}%` : "-"}</span></div>
-          <div class="kv-cell"><span class="kv-label">업종 키맞추기</span><span class="kv-val">-${Number(s.sector_context?.catchup_gap_pct || 0).toFixed(1)}%p (${escapeHtml(s.sector_context?.leader_name || "-")})</span></div>
+          <div class="kv-cell"><span class="kv-label">PER / 실적상태</span><span class="kv-val">${f.per != null ? `${Number(f.per).toFixed(1)}x` : "-"} / ${escapeHtml(f.turnaround_label || "-")}</span></div>
         </div>
       </div>
 

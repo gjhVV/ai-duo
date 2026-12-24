@@ -69,6 +69,7 @@ jobs:
           INPUT_MARKET_DATE: ${{ inputs.market_date }}
           INPUT_DISABLE_DART: ${{ inputs.disable_dart }}
         run: |
+          export RADAR_MIN_MARKET_CAP_EOK="300"
           INSPECT_ARGS=("--query" "$INPUT_QUERY" "--cache-dir" "data/cache" "--output" "/tmp/stock_inspect.json")
           if [ -n "$INPUT_MARKET_DATE" ]; then
             INSPECT_ARGS+=("--date" "$INPUT_MARKET_DATE")
