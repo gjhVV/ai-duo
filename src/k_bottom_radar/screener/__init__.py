@@ -18,8 +18,12 @@ def score_candidate(
     """Run the hard gate and all three score stages for one normalized stock."""
     gate = evaluate_stage1(stock, config)
     if not gate.passed:
-        empty = StageResult(0.0, 30.0)
-        return analyze_candidate(stock, gate, empty, StageResult(0.0, 35.0), StageResult(0.0, 35.0))
+        # Stage 1 remains a hard score gate, but report the independently
+        # observable rebound signals for lookup and inspection consumers.
+        stage2 = score_stage2(stock, config)
+        return analyze_candidate(
+            stock, gate, stage2, StageResult(0.0, 35.0), StageResult(0.0, 35.0)
+        )
     return analyze_candidate(
         stock,
         gate,

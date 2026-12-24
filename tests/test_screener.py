@@ -120,8 +120,32 @@ def test_stage2_scores_optimal_bottom_breakout_and_trend(safe_stock: dict) -> No
     result = score_stage2(safe_stock)
 
     assert result.score == 30
-    assert result.details == {"bottom_position": 12, "volume_breakout": 10, "trend_reversal": 8}
+    assert result.details == {
+        "bottom_position": 12,
+        "volume_breakout": 10,
+        "trend_reversal": 8,
+        "rebound_confirmed": True,
+        "rebound_signals": ("20일선 회복", "거래량 기준봉", "추세 양전환"),
+        "rebound_penalty": 0.0,
+    }
     assert len(result.evidence) >= 3
+
+
+def test_stage2_penalizes_stocks_without_a_rebound_signal(safe_stock: dict) -> None:
+    safe_stock.update({"dist_from_52w_low_pct": 5, "dist_from_52w_high_pct": -30})
+
+    stage = score_stage2(safe_stock)
+    failed_gate = dict(safe_stock, is_common_stock=False)
+    candidate = score_candidate(failed_gate)
+
+    assert stage.score == 6.0
+    assert stage.details["rebound_confirmed"] is False
+    assert stage.details["rebound_signals"] == ()
+    assert "아직 20일선 회복" in stage.risks[0]
+    assert candidate["total_score"] == 0.0  # Stage 1 hard-gate contract stays intact.
+    assert candidate["rebound_confirmed"] is False
+    assert candidate["rebound_signals"] == []
+    assert any("아직 20일선 회복" in note for note in candidate["risk_notes"])
 
 
 @pytest.mark.parametrize(("distance", "expected_min"), [(0, 4), (4.9, 7), (25.1, 7), (35, 4)])

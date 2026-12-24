@@ -115,14 +115,41 @@ def score_stage2(stock: Mapping[str, Any], config: RadarConfig = DEFAULT_CONFIG)
     position_score, position_evidence, position_risks = _bottom_position(stock, config)
     volume_score, volume_evidence, volume_risks = _volume_breakout(stock, config)
     trend_score, trend_evidence, trend_risks = _trend_reversal(stock)
+    current_price = number(stock.get("current_price"))
+    ma20 = number(stock.get("ma20"))
+    ma60 = number(stock.get("ma60"))
+    rebound_signals: list[str] = []
+    if ma20 > 0 and current_price >= ma20:
+        rebound_signals.append("20일선 회복")
+    if volume_score > 0:
+        rebound_signals.append("거래량 기준봉")
+    if (
+        bool(stock.get("ma20_slope_positive"))
+        or bool(stock.get("above_ma60"))
+        or (ma60 > 0 and current_price >= ma60)
+    ):
+        rebound_signals.append("추세 양전환")
+    rebound_confirmed = bool(rebound_signals)
+    raw_score = position_score + volume_score + trend_score
+    rebound_penalty = 0.0 if rebound_confirmed else 6.0
+    score = max(0.0, raw_score - rebound_penalty)
+    risks = position_risks + volume_risks + trend_risks
+    if not rebound_confirmed:
+        risks = [
+            "아직 20일선 회복·거래량 기준봉·추세 전환 등 실제 반등 신호가 확인되지 않았습니다.",
+            *risks,
+        ]
     return StageResult(
-        score=round(position_score + volume_score + trend_score, 1),
+        score=round(score, 1),
         maximum=30.0,
         evidence=tuple(position_evidence + volume_evidence + trend_evidence),
-        risks=tuple(position_risks + volume_risks + trend_risks),
+        risks=tuple(risks),
         details={
             "bottom_position": position_score,
             "volume_breakout": volume_score,
             "trend_reversal": trend_score,
+            "rebound_confirmed": rebound_confirmed,
+            "rebound_signals": tuple(rebound_signals),
+            "rebound_penalty": rebound_penalty,
         },
     )

@@ -357,6 +357,14 @@ def test_naver_quarter_finance_parses_confirmed_margin_change_and_turnaround() -
                                 "2026Q1": {"value": "999"},
                             },
                         },
+                        {
+                            "title": "매출액",
+                            "columns": {
+                                "2025Q3": {"value": "1000"},
+                                "2025Q4": {"value": "1200"},
+                                "2026Q1": {"value": "1400"},
+                            },
+                        },
                     ],
                 }
             }
@@ -368,11 +376,73 @@ def test_naver_quarter_finance_parses_confirmed_margin_change_and_turnaround() -
     )
 
     assert metrics == {
+        "quarterly_trend": [
+            {
+                "period": "2025.09", "revenue_eok": 1000.0,
+                "op_profit_eok": -100.0, "op_margin_pct": 2.0,
+                "is_consensus": False,
+            },
+            {
+                "period": "2025.12", "revenue_eok": 1200.0,
+                "op_profit_eok": 50.0, "op_margin_pct": 6.0,
+                "is_consensus": False,
+            },
+            {
+                "period": "2026.03", "revenue_eok": 1400.0,
+                "op_profit_eok": 999.0, "op_margin_pct": 20.0,
+                "is_consensus": True,
+            },
+        ],
         "op_margin_change_qoq_pct": 4.0,
         "quarterly_turnaround": True,
     }
     assert client.calls[0][1]["namespace"] == "naver-finance-quarter"
     assert client.calls[0][1]["cache_date"] == iso_week_cache_date(date(2026, 12, 24))
+
+
+def test_naver_quarter_trend_keeps_latest_four_periods_oldest_to_newest() -> None:
+    class FakeClient:
+        def get_json(self, url: str, **kwargs: Any) -> Any:
+            return {
+                "financeInfo": {
+                    "trTitleList": [
+                        {"title": "2025 Q1", "key": "2025Q1"},
+                        {"title": "2025 Q2", "key": "2025Q2"},
+                        {"title": "2025 Q3", "key": "2025Q3"},
+                        {"title": "2025 Q4", "key": "2025Q4"},
+                        {"title": "2026 Q1(E)", "key": "2026Q1", "isConsensus": "Y"},
+                    ],
+                    "rowList": [
+                        {"title": "매출액", "columns": {
+                            "2025Q1": {"value": "100"}, "2025Q2": {"value": "200"},
+                            "2025Q3": {"value": "300"}, "2025Q4": {"value": "400"},
+                            "2026Q1": {"value": "500"},
+                        }},
+                        {"title": "영업이익", "columns": {
+                            "2025Q1": {"value": "10"}, "2025Q2": {"value": "20"},
+                            "2025Q3": {"value": "30"}, "2025Q4": {"value": "40"},
+                            "2026Q1": {"value": "50"},
+                        }},
+                        {"title": "영업이익률", "columns": {
+                            "2025Q1": {"value": "10%"}, "2025Q2": {"value": "10%"},
+                            "2025Q3": {"value": "10%"}, "2025Q4": {"value": "10%"},
+                            "2026Q1": {"value": "10%"},
+                        }},
+                    ],
+                }
+            }
+
+    metrics = NaverCollector(client=FakeClient()).get_quarterly_financial_metrics(
+        "005930", cache_date=date(2026, 12, 24)
+    )
+
+    trend = metrics["quarterly_trend"]
+    assert [point["period"] for point in trend] == [
+        "2025.06", "2025.09", "2025.12", "2026.03"
+    ]
+    assert [point["revenue_eok"] for point in trend] == [200, 300, 400, 500]
+    assert [point["op_profit_eok"] for point in trend] == [20, 30, 40, 50]
+    assert trend[-1]["is_consensus"] is True
 
 
 def test_naver_profile_keeps_industry_code_without_per_stock_basic_request() -> None:
