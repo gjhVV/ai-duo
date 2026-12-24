@@ -75,8 +75,16 @@ def _daily(entry: Mapping[str, Any]) -> list[dict[str, Any]]:
         if day is None or close <= 0:
             continue
         opening = _num(value.get("open"), close)
-        high = max(close, opening, _num(value.get("high"), close))
-        low = min(close, opening, _num(value.get("low"), close))
+        high = _num(value.get("high"), close)
+        low = _num(value.get("low"), close)
+        if opening <= 0:
+            opening = close
+        if high <= 0:
+            high = close
+        if low <= 0:
+            low = close
+        high = max(high, opening, close)
+        low = min(low, opening, close)
         rows.append({
             "date": day,
             "open": opening,
@@ -304,8 +312,8 @@ def _metric_rows(peaked: Sequence[Mapping[str, Any]], continued: Sequence[Mappin
                 if value is not None and math.isfinite(float(value)):
                     values.append(float(value))
             values_by_group.append(values)
-        peaked_median = float(median(values_by_group[0])) if values_by_group[0] else 0.0
-        continued_median = float(median(values_by_group[1])) if values_by_group[1] else 0.0
+        peaked_median = round(float(median(values_by_group[0])), 3) if values_by_group[0] else 0.0
+        continued_median = round(float(median(values_by_group[1])), 3) if values_by_group[1] else 0.0
         diff = round(peaked_median - continued_median, 3)
         direction: Literal["higher", "lower", "neutral"] = (
             "higher" if diff > 0 else "lower" if diff < 0 else "neutral"
@@ -317,8 +325,8 @@ def _metric_rows(peaked: Sequence[Mapping[str, Any]], continued: Sequence[Mappin
             insight = f"천장 하락군의 {label} 중앙값이 추세 유지군보다 {abs(diff):.2f}{unit} {side}."
         result.append(PeakPhaseMetric(
             id=metric_id, phase=phase, label=label, unit=unit,
-            peaked_median=round(peaked_median, 3),
-            continued_median=round(continued_median, 3),
+            peaked_median=peaked_median,
+            continued_median=continued_median,
             diff=diff, direction=direction, insight=insight,
         ))
     return result
@@ -566,7 +574,7 @@ def _case_study(sample: Mapping[str, Any], artistic_capture: float | None) -> Pe
     metrics = sample["metrics"]
     t0 = int(sample["t0_index"])
     peak_date = bars[peak]["date"]
-    peak_price = int(round(_num(sample["peak_high"])))
+    peak_price = max(1, int(round(_num(sample["peak_high"]))))
     ma_gap = _num(metrics.get("peak_ma20_gap_pct"))
     signals: list[str] = []
     if ma_gap >= 8:
@@ -622,7 +630,7 @@ def _radar_state(entry: Mapping[str, Any]) -> dict[str, Any] | None:
         "name": str(stock.get("name") or master.get("name") or ""),
         "market": str(master.get("market") or stock.get("market") or "KOSPI").upper(),
         "sector": str(stock.get("sector") or profile.get("sector") or "업종 미분류"),
-        "current_price": int(round(price)),
+        "current_price": max(1, int(round(price))),
         "change_1d_pct": (price / previous_close - 1) * 100 if previous_close > 0 else 0.0,
         "market_cap_eok": market_cap,
         "dist_from_52w_high_pct": (price / high - 1) * 100 if high > 0 else 0.0,
@@ -744,9 +752,10 @@ def _radar_items(entries: Sequence[Mapping[str, Any]], config: RadarConfig) -> l
         state["distribution_candle"] = distribution
         state["distribution_volume_ratio"] = distribution_ratio
         score, signals = _risk_components(state)
-        stage, action = _sell_stage(score)
+        rounded_score = round(score, 1)
+        stage, action = _sell_stage(rounded_score)
         rows.append({
-            **state, "peak_risk_score": round(score, 1), "sell_stage": stage,
+            **state, "peak_risk_score": rounded_score, "sell_stage": stage,
             "recommended_action": action, "triggered_signals": signals,
         })
     selected = sorted(rows, key=lambda row: (-row["peak_risk_score"], row["ticker"]))[:20]
@@ -802,7 +811,16 @@ def build_peak_exit_snapshot(
         peak_samples,
         key=lambda sample: _num(sample["metrics"].get("post_peak_drawdown_60d_pct"), _num(sample["drawdown_low_60d_pct"])),
     )[:10]
-    case_rows = [_case_study(sample, artistic.get(_parts(sample["entry"])[0].get("ticker"))) for sample in cases]
+    case_rows = [
+        _case_study(
+            sample,
+            artistic.get(normalize_ticker_code(
+                _parts(sample["entry"])[0].get("ticker")
+                or _parts(sample["entry"])[1].get("ticker")
+            )),
+        )
+        for sample in cases
+    ]
     radar = _radar_items(entries, active_config)
     market_date = _as_day(bundle.get("market_date")) or date.today()
     mode = bundle.get("data_mode", "live")
