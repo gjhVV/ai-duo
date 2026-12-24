@@ -32,7 +32,7 @@ on:
         default: "KOSPI,KOSDAQ"
         type: string
       reset:
-        description: "기존 bootstrap_ledger.jsonl을 비우고 14피처로 새로 구축할지 여부"
+        description: "기존 bootstrap_ledger.jsonl을 비우고 16피처로 새로 구축할지 여부"
         required: false
         default: false
         type: boolean
