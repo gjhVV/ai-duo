@@ -70,6 +70,15 @@
           발굴 후보 레이더
         </button>
         <button
+          id="tab-btn-lookup"
+          class="tab-btn"
+          role="tab"
+          aria-selected="false"
+          data-tab="lookup"
+        >
+          🔍 종목 조회·진단
+        </button>
+        <button
           id="tab-btn-exit"
           class="tab-btn"
           role="tab"
@@ -174,6 +183,62 @@
           </div>
 
           <aside id="inspector-panel" class="sheet inspector" aria-label="선택 종목 상세 근거 카드"></aside>
+        </div>
+      </section>
+
+      <!-- TAB 1.5: Instant Stock Lookup & 4-Stage Diagnosis -->
+      <section id="panel-lookup" class="tab-panel" aria-labelledby="tab-btn-lookup">
+        <div id="lookup-status-bar" class="exit-notice"></div>
+
+        <div class="toolbar">
+          <div class="toolbar-left">
+            <input
+              id="lookup-query-input"
+              class="input-search"
+              style="min-width: 280px;"
+              type="search"
+              placeholder="궁금한 종목명 또는 6자리 코드 검색 (예: 삼성전자, 카카오, 005930)"
+              aria-label="전 종목 진단 검색"
+            />
+            <select id="lookup-status-filter" class="select-control" aria-label="진단 상태 필터">
+              <option value="ALL">전체 종목</option>
+              <option value="TOP_CANDIDATE">✅ 오늘 Top 20 선정</option>
+              <option value="STAGE1_PASSED">🟢 1단계 지뢰 통과</option>
+              <option value="STAGE1_FAILED">🔴 1단계 지뢰 탈락</option>
+            </select>
+          </div>
+          <div class="toolbar-right">
+            <span id="lookup-result-counter" class="result-counter">0개 종목</span>
+            <a
+              class="btn-secondary"
+              href="https://github.com/gjhVV/ai-duo/actions/workflows/stock-inspect.yml"
+              target="_blank"
+              rel="noopener noreferrer"
+              title="인덱스에 없는 초소형주·장중 실시간 종목을 네이버·OpenDART에서 직접 조회"
+            >실시간 1종목 정밀 조회 ↗</a>
+          </div>
+        </div>
+
+        <div class="radar-layout">
+          <div class="sheet">
+            <div class="table-wrap">
+              <table class="radar-table" aria-label="전 종목 즉시 조회 목록">
+                <thead>
+                  <tr>
+                    <th>판정</th>
+                    <th>종목 / 업종</th>
+                    <th class="align-right">현재가 / 20D RS</th>
+                    <th class="align-right">52주 저·고점</th>
+                    <th class="align-right">20D 수급</th>
+                    <th class="align-right">종합 점수</th>
+                  </tr>
+                </thead>
+                <tbody id="lookup-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <aside id="lookup-inspector" class="sheet inspector" aria-label="선택 종목 4단계 종합 진단 카드"></aside>
         </div>
       </section>
 

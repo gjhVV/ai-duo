@@ -7,6 +7,10 @@
     exitSnapshot: null,
     selectedExitTicker: null,
     customExitHoldings: [],
+    lookupSnapshot: null,
+    lookupQuery: "",
+    lookupStatusFilter: "ALL",
+    selectedLookupTicker: null,
     mlSnapshot: null,
     search: "",
     market: "ALL",
@@ -40,6 +44,12 @@
     sectorDiversityBar: document.getElementById("sector-diversity-bar"),
     candidatesTbody: document.getElementById("candidates-tbody"),
     inspectorPanel: document.getElementById("inspector-panel"),
+    lookupStatusBar: document.getElementById("lookup-status-bar"),
+    lookupQueryInput: document.getElementById("lookup-query-input"),
+    lookupStatusFilter: document.getElementById("lookup-status-filter"),
+    lookupResultCounter: document.getElementById("lookup-result-counter"),
+    lookupTbody: document.getElementById("lookup-tbody"),
+    lookupInspector: document.getElementById("lookup-inspector"),
     exitTabBadge: document.getElementById("exit-tab-badge"),
     exitModeBar: document.getElementById("exit-mode-bar"),
     exitAnalyzerForm: document.getElementById("exit-analyzer-form"),
@@ -154,6 +164,29 @@
         if (res.ok) {
           const data = await res.json();
           if (data && data.meta && Array.isArray(data.feature_importances)) {
+            return { data, loadedFrom: url };
+          }
+        }
+      } catch (_) {
+        // Fallback to next URL
+      }
+    }
+    return null;
+  }
+
+  async function loadLookupSnapshot() {
+    const urls = [
+      "./data/stock_lookup.json",
+      "../data/stock_lookup.json",
+      "./data/stock_lookup.sample.json",
+      "../data/stock_lookup.sample.json",
+    ];
+    for (const url of urls) {
+      try {
+        const res = await fetch(url, { cache: "no-store" });
+        if (res.ok) {
+          const data = await res.json();
+          if (data && data.meta && Array.isArray(data.stocks)) {
             return { data, loadedFrom: url };
           }
         }
@@ -872,6 +905,11 @@
         map.set(p.ticker, { source: "exit", data: p });
       }
     });
+    (state.lookupSnapshot?.stocks || []).forEach((s) => {
+      if (!map.has(s.ticker)) {
+        map.set(s.ticker, { source: "lookup", data: s });
+      }
+    });
     return map;
   }
 
@@ -902,6 +940,7 @@
     if (!els.exitStockDatalist) return;
     const catalog = buildKnownStockCatalog();
     els.exitStockDatalist.innerHTML = [...catalog.values()]
+      .slice(0, 2000)
       .map(({ data }) => `<option value="${escapeHtml(data.name)} (${escapeHtml(data.ticker)})"></option>`)
       .join("");
   }
@@ -961,7 +1000,7 @@
           overheated_ma20: false,
         },
         reasons: [
-          "오늘 Top 20 레이더 스냅샷 바깥의 종목입니다. 상단 'watchlist.json 복사' 또는 '전 종목 정밀 분석 ↗'으로 실시간 네이버 시세·수급·OpenDART 공시를 조회하세요.",
+          "일일 스냅샷 인덱스에 없는 초소형·저유동성 종목입니다. 상단 '전 종목 정밀 분석 ↗' 또는 'watchlist.json 복사'로 실시간 네이버 시세·수급·OpenDART 공시를 조회하세요.",
           `설정된 기준: 손절 ${stopLossPct}% (${formatInt(stopPrice)}원) · 1차 익절 +${tp1Pct}% · 2차 익절 +${tp2Pct}%`,
         ],
         notes: holding.notes || `사용자 추가 (${holding.preset === "standard" ? "중대형주" : "옵션 C 스몰캡"} 프리셋)`,
@@ -974,10 +1013,17 @@
 
     const d = known.data;
     const currentPrice = Number(d.current_price);
-    const rawSeries = Array.isArray(d.price_series) ? d.price_series : [];
+    const rawSeries = Array.isArray(d.price_series)
+      ? d.price_series
+      : Array.isArray(d.recent_closes)
+        ? d.recent_closes.map((close, idx, arr) => ({
+            date: `D-${arr.length - 1 - idx}`,
+            close: Number(close),
+          }))
+        : [];
     const closes = rawSeries.map((pt) => Number(pt.close)).filter((v) => v > 0);
     const ma20 =
-      known.source === "exit" && Number(d.ma20) > 0
+      Number(d.ma20) > 0
         ? Number(d.ma20)
         : closes.length
           ? closes.reduce((a, b) => a + b, 0) / closes.length
@@ -994,7 +1040,12 @@
       known.source === "exit"
         ? Number(d.flow_20d_eok || 0)
         : Number(d.flow_20d?.foreign_eok || 0) + Number(d.flow_20d?.inst_eok || 0);
-    let flow5Eok = known.source === "exit" ? Number(d.flow_5d_eok || 0) : 0;
+    let flow5Eok =
+      known.source === "exit"
+        ? Number(d.flow_5d_eok || 0)
+        : known.source === "lookup"
+          ? Number(d.smart_money_5d_eok || 0)
+          : 0;
     if (known.source === "radar" && rawSeries.length >= 6) {
       flow5Eok =
         Number(rawSeries[rawSeries.length - 1].cum_smart_flow_eok || 0) -
@@ -1378,6 +1429,7 @@
         });
         const captions = {
           radar: "종목을 클릭하면 오른쪽에서 바닥 수급 차트와 선정 근거를 확인할 수 있습니다.",
+          lookup: "오늘 Top 20에 없는 궁금한 종목도 이름·코드로 검색해 4단계 점수·지뢰 여부·미선정 사유를 즉시 진단할 수 있습니다.",
           exit: "보유 종목의 🟢 유지 / 🟡 분할 익절 / 🔴 20일선·수급·오버행 경보를 매일 장 마감 후 자동 점검합니다.",
           retro: "52주 신고가 성공군과 저가 정체 대조군의 바닥 구간 차이를 비교한 변별력 지표입니다.",
           ml: "매일 추천 원장(picks_ledger.jsonl)을 누적·자동 채점해 L2 로지스틱 회귀 모델을 워크포워드 가드레일로 검증합니다.",
@@ -1528,6 +1580,313 @@
         renderCandidatesTable();
       });
     }
+
+    if (els.lookupQueryInput) {
+      els.lookupQueryInput.addEventListener("input", (e) => {
+        state.lookupQuery = e.target.value;
+        renderLookupPanel();
+      });
+    }
+
+    if (els.lookupStatusFilter) {
+      els.lookupStatusFilter.addEventListener("change", (e) => {
+        state.lookupStatusFilter = e.target.value;
+        renderLookupPanel();
+      });
+    }
+
+    if (els.lookupTbody) {
+      els.lookupTbody.addEventListener("click", (e) => {
+        const row = e.target.closest("tr[data-lookup-ticker]");
+        if (!row) return;
+        state.selectedLookupTicker = row.dataset.lookupTicker;
+        renderLookupPanel();
+      });
+    }
+
+    if (els.lookupInspector) {
+      els.lookupInspector.addEventListener("click", (e) => {
+        const btn = e.target.closest("button[data-send-exit-ticker]");
+        if (!btn) return;
+        const ticker = btn.dataset.sendExitTicker;
+        const name = btn.dataset.sendExitName || "";
+        const price = btn.dataset.sendExitPrice || "";
+        const mcap = Number(btn.dataset.sendExitMcap || 0);
+        const exitTabBtn = document.getElementById("tab-btn-exit");
+        if (exitTabBtn) exitTabBtn.click();
+        if (els.exitQueryInput) els.exitQueryInput.value = `${name} (${ticker})`;
+        if (els.exitBuyPriceInput && price) els.exitBuyPriceInput.value = price;
+        if (els.exitPresetSelect) {
+          els.exitPresetSelect.value = mcap >= 3000 ? "standard" : "smallcap";
+        }
+        if (els.exitQueryInput) els.exitQueryInput.focus();
+      });
+    }
+  }
+
+  function buildLookupSparklineSvg(closes, ma20) {
+    if (!Array.isArray(closes) || closes.length < 2) {
+      return `<div class="empty-state">최근 20일 종가 데이터가 부족합니다.</div>`;
+    }
+    const w = 420;
+    const h = 118;
+    const padL = 10;
+    const padR = 10;
+    const padT = 12;
+    const padB = 18;
+    const plotW = w - padL - padR;
+    const plotH = h - padT - padB;
+    const nums = closes.map(Number).filter((v) => v > 0);
+    const all = ma20 > 0 ? [...nums, Number(ma20)] : nums;
+    const minP = Math.min(...all) * 0.985;
+    const maxP = Math.max(...all) * 1.015;
+    const xOf = (i) => padL + (i / Math.max(nums.length - 1, 1)) * plotW;
+    const yOf = (v) => padT + plotH - ((v - minP) / Math.max(maxP - minP, 1)) * plotH;
+    const path = nums.map((v, i) => `${i === 0 ? "M" : "L"}${xOf(i).toFixed(1)},${yOf(v).toFixed(1)}`).join(" ");
+    const maLine =
+      ma20 > 0
+        ? `<line x1="${padL}" y1="${yOf(ma20).toFixed(1)}" x2="${w - padR}" y2="${yOf(ma20).toFixed(1)}" stroke="#1b5ca8" stroke-dasharray="4 3" stroke-width="1.4" />`
+        : "";
+    return `
+      <svg class="chart-svg" style="height:118px;" viewBox="0 0 ${w} ${h}" role="img" aria-label="최근 20거래일 종가 추이 및 20일 이동평균선">
+        ${maLine}
+        <path d="${path}" fill="none" stroke="#141923" stroke-width="2.1" stroke-linejoin="round" />
+        <circle cx="${xOf(nums.length - 1).toFixed(1)}" cy="${yOf(nums[nums.length - 1]).toFixed(1)}" r="3.5" fill="#141923" />
+        <text x="${padL}" y="${h - 4}" font-size="10" fill="#626c7a" font-family="IBM Plex Mono, monospace">20일 전</text>
+        <text x="${w - padR}" y="${h - 4}" text-anchor="end" font-size="10" fill="#626c7a" font-family="IBM Plex Mono, monospace">최근 종가</text>
+      </svg>
+    `;
+  }
+
+  function lookupStatusBadge(status) {
+    const map = {
+      TOP_CANDIDATE: { label: "✅ Top 20", cls: "status-HOLD", box: "is-top" },
+      STAGE1_FAILED: { label: "🔴 지뢰탈락", cls: "status-EXIT_ALERT", box: "is-fail" },
+      CUTOFF_LOW_HIGH: { label: "🟡 바닥권외", cls: "status-TAKE_PROFIT", box: "is-warn" },
+      CUTOFF_FLOW: { label: "🟡 수급미달", cls: "status-TAKE_PROFIT", box: "is-warn" },
+      CUTOFF_SCORE: { label: "🟡 점수미달", cls: "status-TAKE_PROFIT", box: "is-warn" },
+      SECTOR_CAPPED: { label: "🟡 업종캡", cls: "status-TAKE_PROFIT", box: "is-warn" },
+      RANK_OUTSIDE_TOP20: { label: "🟡 20위밖", cls: "status-TAKE_PROFIT", box: "is-warn" },
+    };
+    return map[status] || { label: status || "-", cls: "status-TAKE_PROFIT", box: "is-warn" };
+  }
+
+  function renderLookupInspector(s) {
+    if (!els.lookupInspector) return;
+    if (!s) {
+      els.lookupInspector.innerHTML = `<div class="empty-state">왼쪽 검색 결과에서 종목을 선택하면 4단계 종합 진단 카드가 표시됩니다.</div>`;
+      return;
+    }
+    const badge = lookupStatusBadge(s.selection_status);
+    const chgClass = s.change_1d_pct > 0 ? "is-up" : s.change_1d_pct < 0 ? "is-down" : "";
+    const rsVal = s.relative_strength_20d_pct != null ? Number(s.relative_strength_20d_pct) : null;
+    const s2 = Number(s.scores?.stage2_price || 0);
+    const s3 = Number(s.scores?.stage3_flow || 0);
+    const s4 = Number(s.scores?.stage4_catalyst || 0);
+    const f = s.fundamentals || {};
+    const reasonsHtml = (s.evidence_reasons || []).length
+      ? (s.evidence_reasons || []).map((r) => `<li>${escapeHtml(r)}</li>`).join("")
+      : `<li>충족된 가점 근거가 적습니다.</li>`;
+    const riskList = [...(s.stage1_failed_reasons || []), ...(s.risk_notes || [])];
+    const uniqueRisks = [...new Set(riskList)];
+    const risksHtml = uniqueRisks.length
+      ? `<div class="risk-box"><strong>주의 · 탈락 리스크</strong>${uniqueRisks.map((r) => `<div>• ${escapeHtml(r)}</div>`).join("")}</div>`
+      : "";
+
+    els.lookupInspector.innerHTML = `
+      <div class="inspector-head">
+        <div>
+          <div class="inspector-title-row">
+            <h2 class="inspector-name">${escapeHtml(s.name)}</h2>
+            <span class="status-chip ${badge.cls}">${escapeHtml(badge.label)}</span>
+          </div>
+          <div class="inspector-meta">
+            <span class="mono">${escapeHtml(s.ticker)}</span>
+            <span>${escapeHtml(s.market)} · ${escapeHtml(s.sector)}</span>
+            <span>시총 ${formatInt(s.market_cap_eok)}억</span>
+          </div>
+        </div>
+        <a class="naver-link" href="${escapeHtml(s.naver_url)}" target="_blank" rel="noopener noreferrer">
+          네이버 증권 ↗
+        </a>
+      </div>
+
+      <div class="lookup-verdict ${badge.box}">
+        <strong>진단 판정${s.rank ? ` (오늘 Top ${s.rank}위)` : ""}</strong><br />
+        ${escapeHtml(s.selection_summary || "")}
+      </div>
+
+      <button
+        type="button"
+        class="btn-primary lookup-send-exit-btn"
+        data-send-exit-ticker="${escapeHtml(s.ticker)}"
+        data-send-exit-name="${escapeHtml(s.name)}"
+        data-send-exit-price="${Math.round(Number(s.current_price) || 0)}"
+        data-send-exit-mcap="${Math.round(Number(s.market_cap_eok) || 0)}"
+      >
+        📌 이 종목 보유 중 → 매도 시그널(Exit) 즉시 분석으로 보내기
+      </button>
+
+      <div class="section-block" style="margin-top: 14px;">
+        <div class="section-kicker">
+          <span>4단계 점수 분해</span>
+          <span class="mono" style="font-weight:700;">${Number(s.total_score || 0).toFixed(1)}점 (${escapeHtml(s.grade || "B")})</span>
+        </div>
+        <div class="score-bars">
+          <div class="score-bar-row">
+            <span>2단계 바닥·추세</span>
+            <div class="score-bar-track"><div class="score-bar-fill" style="width:${Math.min(100, (s2 / 30) * 100).toFixed(0)}%"></div></div>
+            <span class="score-bar-num">${s2.toFixed(1)} / 30</span>
+          </div>
+          <div class="score-bar-row">
+            <span>3단계 외인·기관 수급</span>
+            <div class="score-bar-track"><div class="score-bar-fill is-flow" style="width:${Math.min(100, (s3 / 35) * 100).toFixed(0)}%"></div></div>
+            <span class="score-bar-num">${s3.toFixed(1)} / 35</span>
+          </div>
+          <div class="score-bar-row">
+            <span>4단계 업종·실적·밸류</span>
+            <div class="score-bar-track"><div class="score-bar-fill is-catalyst" style="width:${Math.min(100, (s4 / 35) * 100).toFixed(0)}%"></div></div>
+            <span class="score-bar-num">${s4.toFixed(1)} / 35</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="section-block">
+        <div class="section-kicker">
+          <span>핵심 지표</span>
+          <span class="mono ${chgClass}">${formatInt(s.current_price)}원 (${formatSignedPct(s.change_1d_pct, 2)})</span>
+        </div>
+        <div class="kv-grid">
+          <div class="kv-cell"><span class="kv-label">20D 지수대비 RS</span><span class="kv-val">${rsVal !== null ? `${rsVal >= 0 ? "+" : ""}${rsVal.toFixed(1)}%p` : "-"}</span></div>
+          <div class="kv-cell"><span class="kv-label">52주 저 / 고점</span><span class="kv-val">+${Number(s.dist_from_52w_low_pct || 0).toFixed(1)}% / ${Number(s.dist_from_52w_high_pct || 0).toFixed(1)}%</span></div>
+          <div class="kv-cell"><span class="kv-label">20D 수급(시총비)</span><span class="kv-val">${formatSignedPct(s.flow_20d?.smart_money_mcap_pct || 0, 2)}</span></div>
+          <div class="kv-cell"><span class="kv-label">PBR / ROE</span><span class="kv-val">${f.pbr != null ? `${Number(f.pbr).toFixed(2)}x` : "-"} / ${f.roe_pct != null ? `${Number(f.roe_pct).toFixed(1)}%` : "-"}</span></div>
+          <div class="kv-cell"><span class="kv-label">부채비율 / 영익률</span><span class="kv-val">${f.debt_ratio_pct != null ? `${Number(f.debt_ratio_pct).toFixed(0)}%` : "-"} / ${f.op_margin_pct != null ? `${Number(f.op_margin_pct).toFixed(1)}%` : "-"}</span></div>
+          <div class="kv-cell"><span class="kv-label">업종 키맞추기</span><span class="kv-val">-${Number(s.sector_context?.catchup_gap_pct || 0).toFixed(1)}%p (${escapeHtml(s.sector_context?.leader_name || "-")})</span></div>
+        </div>
+      </div>
+
+      <div class="section-block">
+        <div class="section-kicker">
+          <span>최근 20거래일 종가 &amp; 20일선</span>
+          <span class="mono">MA20 ${formatInt(Math.round(Number(s.ma20 || 0)))}원</span>
+        </div>
+        <div class="chart-box">
+          ${buildLookupSparklineSvg(s.recent_closes, s.ma20)}
+        </div>
+      </div>
+
+      <div class="section-block">
+        <div class="section-kicker"><span>세부 근거 및 리스크</span></div>
+        <ul class="evidence-list">${reasonsHtml}</ul>
+        ${risksHtml}
+      </div>
+    `;
+  }
+
+  function renderLookupPanel() {
+    if (!els.lookupTbody || !els.lookupStatusBar) return;
+    const snap = state.lookupSnapshot;
+    if (!snap || !Array.isArray(snap.stocks)) {
+      els.lookupStatusBar.innerHTML = `<span>전 종목 조회 인덱스(<code>data/stock_lookup.json</code>)를 불러오지 못했습니다.</span>`;
+      els.lookupTbody.innerHTML = `<tr><td colspan="6" class="empty-state">조회 가능한 종목 데이터가 없습니다.</td></tr>`;
+      renderLookupInspector(null);
+      return;
+    }
+
+    const { meta, stocks } = snap;
+    const isLive = meta.data_mode === "live";
+    els.lookupStatusBar.innerHTML = isLive
+      ? `<span><strong>LIVE 전 종목 즉시 진단</strong> (${escapeHtml(meta.market_date)} 기준 · 총 <strong>${formatInt(meta.total_stocks)}개</strong> 보통주 인덱싱) — Top 20 바깥의 어떤 종목도 이름·코드로 즉시 진단할 수 있습니다.</span><span class="mono">lookup v${escapeHtml(snap.schema_version)}</span>`
+      : `<span><strong>SAMPLE 미리보기</strong> (${formatInt(meta.total_stocks)}개) — 다음 자동 실행 시 전 종목(1,200~1,600개+) 실데이터 인덱스가 자동 연결됩니다.</span><span class="mono">lookup sample</span>`;
+
+    const q = state.lookupQuery.trim().toLowerCase();
+    const filter = state.lookupStatusFilter;
+    const matched = stocks.filter((s) => {
+      if (filter === "TOP_CANDIDATE" && s.selection_status !== "TOP_CANDIDATE") return false;
+      if (filter === "STAGE1_PASSED" && !s.stage1_passed) return false;
+      if (filter === "STAGE1_FAILED" && s.stage1_passed) return false;
+      if (q) {
+        const hay = `${s.name} ${s.ticker} ${s.sector}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    if (q) {
+      matched.sort((a, b) => {
+        const aExact = a.name.toLowerCase() === q || a.ticker === q ? 0 : a.name.toLowerCase().startsWith(q) ? 1 : 2;
+        const bExact = b.name.toLowerCase() === q || b.ticker === q ? 0 : b.name.toLowerCase().startsWith(q) ? 1 : 2;
+        if (aExact !== bExact) return aExact - bExact;
+        return (b.market_cap_eok || 0) - (a.market_cap_eok || 0);
+      });
+    }
+
+    const visible = matched.slice(0, 60);
+    if (els.lookupResultCounter) {
+      els.lookupResultCounter.textContent =
+        matched.length > visible.length
+          ? `${formatInt(matched.length)}개 중 상위 ${visible.length}개 표시`
+          : `${formatInt(matched.length)}개 종목`;
+    }
+
+    if (!visible.length) {
+      els.lookupTbody.innerHTML = `<tr><td colspan="6" class="empty-state">검색어와 일치하는 종목이 없습니다. 초소형주·신규상장주는 오른쪽 '실시간 1종목 정밀 조회 ↗'를 이용해 주세요.</td></tr>`;
+      renderLookupInspector(null);
+      return;
+    }
+
+    if (!visible.some((s) => s.ticker === state.selectedLookupTicker)) {
+      state.selectedLookupTicker = visible[0].ticker;
+    }
+
+    els.lookupTbody.innerHTML = visible
+      .map((s) => {
+        const isSelected = s.ticker === state.selectedLookupTicker;
+        const badge = lookupStatusBadge(s.selection_status);
+        const chgClass = s.change_1d_pct > 0 ? "is-up" : s.change_1d_pct < 0 ? "is-down" : "";
+        const rsVal = s.relative_strength_20d_pct != null ? Number(s.relative_strength_20d_pct) : null;
+        const rsHtml =
+          rsVal !== null && Number.isFinite(rsVal)
+            ? `<div class="rs-inline ${rsVal >= 0 ? "is-pos" : "is-neg"}">RS ${rsVal >= 0 ? "+" : ""}${rsVal.toFixed(1)}%p</div>`
+            : "";
+        return `
+          <tr class="${isSelected ? "is-selected" : ""}" data-lookup-ticker="${escapeHtml(s.ticker)}">
+            <td><span class="status-chip ${badge.cls}">${escapeHtml(badge.label)}</span></td>
+            <td>
+              <div class="stock-title"><span>${escapeHtml(s.name)}</span></div>
+              <div class="stock-sub">
+                <span class="market-badge">${escapeHtml(s.market)}</span>
+                <span class="mono">${escapeHtml(s.ticker)}</span>
+                <span>· ${escapeHtml(s.sector)}</span>
+              </div>
+            </td>
+            <td class="align-right">
+              <div class="price-main">${formatInt(s.current_price)}원</div>
+              <div class="price-chg ${chgClass}">${formatSignedPct(s.change_1d_pct, 2)}</div>
+              ${rsHtml}
+            </td>
+            <td class="align-right mono" style="font-size:12px;">
+              <div class="is-up">저 +${Number(s.dist_from_52w_low_pct || 0).toFixed(1)}%</div>
+              <div class="is-down">고 ${Number(s.dist_from_52w_high_pct || 0).toFixed(1)}%</div>
+            </td>
+            <td class="align-right">
+              <div class="flow-main">${formatSignedPct(s.flow_20d?.smart_money_mcap_pct || 0, 2)}</div>
+              <div class="flow-sub">쌍끌이 ${s.flow_20d?.twin_buy_days || 0}일</div>
+            </td>
+            <td class="align-right">
+              <span class="score-pill">
+                <span class="score-val">${Number(s.total_score || 0).toFixed(1)}</span>
+                <span class="grade-badge grade-${escapeHtml(s.grade || "B")}">${escapeHtml(s.grade || "B")}</span>
+              </span>
+            </td>
+          </tr>
+        `;
+      })
+      .join("");
+
+    const selected = visible.find((s) => s.ticker === state.selectedLookupTicker) || visible[0];
+    renderLookupInspector(selected);
   }
 
   async function init() {
@@ -1537,20 +1896,23 @@
     }
     bindEvents();
     try {
-      const [{ data }, exitLoaded, mlLoaded] = await Promise.all([
+      const [{ data }, exitLoaded, mlLoaded, lookupLoaded] = await Promise.all([
         loadSnapshot(),
         loadExitSnapshot(),
         loadMLSnapshot(),
+        loadLookupSnapshot(),
       ]);
       state.snapshot = data;
       state.exitSnapshot = exitLoaded?.data || null;
       state.mlSnapshot = mlLoaded?.data || null;
+      state.lookupSnapshot = lookupLoaded?.data || null;
       if (els.exitBuyDateInput && data?.meta?.market_date) {
         els.exitBuyDateInput.value = data.meta.market_date;
       }
       renderHeaderAndBanner(data);
       renderFunnel(data);
       renderCandidatesTable();
+      renderLookupPanel();
       renderRetrospective(data);
       renderExitMonitor(state.exitSnapshot);
       renderMLPanel(state.mlSnapshot);
