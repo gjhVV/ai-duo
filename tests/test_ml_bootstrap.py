@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -183,6 +184,130 @@ class LowZoneReplayKRX(ReplayKRX):
         return rows
 
 
+class TwoPassReplayKRX(ReplayKRX):
+    def __init__(self) -> None:
+        super().__init__()
+        self.trend_calls: list[tuple[str, date, date]] = []
+
+    def get_market_master(self, market_date: date) -> list[dict[str, str]]:
+        return [
+            {"ticker": "000001", "name": "신고가대장", "market": "KOSPI"},
+            {"ticker": "000002", "name": "저가전자", "market": "KOSPI"},
+            {"ticker": "000003", "name": "시총미달", "market": "KOSPI"},
+            {"ticker": "000004", "name": "비저가전자", "market": "KOSPI"},
+        ]
+
+    def get_daily_market_data(self, ticker: str, start_date: date, end_date: date) -> list[dict]:
+        available = [day for day in self.days if start_date <= day <= end_date]
+        rows = []
+        for index, day in enumerate(available):
+            if ticker == "000001":
+                close, high, low, cap = 160.0, 160.0, 90.0, 2_000
+            elif ticker == "000002":
+                close, high, low, cap = 100.0, 160.0 if index >= 220 else 110.0, 90.0, 1_000
+            elif ticker == "000003":
+                close, high, low, cap = 100.0, 160.0, 90.0, 100
+            else:
+                close, high, low, cap = 100.0, 110.0, 90.0, 1_200
+            rows.append({
+                "date": day.isoformat(),
+                "open": close,
+                "high": high,
+                "low": low,
+                "close": close,
+                "volume": 1_000,
+                "trading_value": 10 * WON_PER_EOK,
+                "market_cap": cap * WON_PER_EOK,
+            })
+        return rows
+
+    def get_investor_trading_value(self, ticker: str, start_date: date, end_date: date) -> list[dict]:
+        self.trend_calls.append((ticker, start_date, end_date))
+        return super().get_investor_trading_value(ticker, start_date, end_date)
+
+
+class TwoPassReplayNaver(ReplayNaver):
+    def __init__(self, market_data: TwoPassReplayKRX) -> None:
+        super().__init__()
+        self.market_data = market_data
+        self.trend_requests: list[tuple[str, date, date, int]] = []
+
+    def get_market_stocks(self, market: str, *, cache_date: date, max_pages: int = 1000) -> list[dict]:
+        caps = {"000001": 2_000, "000002": 1_000, "000003": 100, "000004": 1_200}
+        names = {
+            "000001": "신고가대장", "000002": "저가전자",
+            "000003": "시총미달", "000004": "비저가전자",
+        }
+        return [
+            {
+                "ticker": ticker, "name": names[ticker], "market": market,
+                "sector": "전자", "market_cap": caps[ticker] * WON_PER_EOK,
+            }
+            for ticker in names
+        ]
+
+    def get_stock_profile(self, ticker: str, *, cache_date: date) -> dict:
+        self.profile_calls.append(ticker)
+        names = {
+            "000001": "신고가대장", "000002": "저가전자",
+            "000003": "시총미달", "000004": "비저가전자",
+        }
+        return {
+            "name": names[ticker], "sector": "전자", "is_common_stock": True,
+            "security_type": "common", "normal_listing": True,
+        }
+
+    def get_investor_trading_value(
+        self, ticker: str, start_date: date, end_date: date, *, max_pages: int = 1
+    ) -> list[dict]:
+        self.trend_requests.append((ticker, start_date, end_date, max_pages))
+        self.trend_pages.append(max_pages)
+        return self.market_data.get_investor_trading_value(ticker, start_date, end_date)
+
+
+def _run_two_pass_bootstrap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str):
+    monkeypatch.setattr(
+        bootstrap_module,
+        "score_candidate",
+        lambda stock, config: {"passed": True, "total_score": 70.0},
+    )
+    krx = TwoPassReplayKRX()
+    naver = TwoPassReplayNaver(krx)
+    observed_raw_flows: dict[str, dict] = {}
+    original_assign = bootstrap_module._assign_sector_context
+
+    def record_raw_flows(entries):
+        for item in entries:
+            ticker = str(item["stock"]["ticker"])
+            observed_raw_flows.setdefault(ticker, item["entry"]["flows"])
+        original_assign(entries)
+
+    monkeypatch.setattr(bootstrap_module, "_assign_sector_context", record_raw_flows)
+    output = tmp_path / f"{suffix}.jsonl"
+    count = run_ml_bootstrap(
+        output_path=output,
+        markets="KOSPI",
+        max_stocks=0,
+        workers=1,
+        offsets="70,110,210",
+        min_score=99,
+        top_per_offset=0,
+        source="naver",
+        market_date=END_DAY,
+        naver_collector=naver,
+        low_zone_all=True,
+        config=RadarConfig(
+            min_candidate_score=99,
+            max_candidate_low_distance_pct=1,
+            max_candidate_high_distance_pct=-80,
+            max_candidates_per_sector=1,
+            require_positive_smart_flow=True,
+            opendart_api_key=None,
+        ),
+    )
+    return krx, naver, observed_raw_flows, count, load_ledger(output)
+
+
 def _entry(day: date, ticker: str, *, positive: bool, return60: float) -> LedgerEntry:
     return LedgerEntry(
         market_date=day,
@@ -340,6 +465,38 @@ def test_low_zone_all_records_winners_and_losers_without_score_flow_or_sector_ca
     assert report["periods"][0]["offset"] == 70
 
 
+def test_bootstrap_two_pass_skips_trend_for_stage1_fail_and_non_low_zone_stocks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, naver, raw_flows, count, ledger = _run_two_pass_bootstrap(tmp_path, monkeypatch, "two-pass")
+
+    assert count == len(ledger) == 2
+    assert {row.ticker for row in ledger} == {"000002"}
+    assert naver.profile_calls == ["000001", "000002", "000004"]
+    assert [request[0] for request in naver.trend_requests] == ["000002"]
+    assert raw_flows["000001"] == {}
+    assert raw_flows["000004"] == {}
+    assert "000003" not in naver.profile_calls
+
+
+def test_bootstrap_dynamic_trend_pages_keep_non_lowzone_sector_leader_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    krx, naver, _, _, ledger = _run_two_pass_bootstrap(tmp_path, monkeypatch, "dynamic-trend")
+
+    assert len(naver.trend_requests) == 1
+    ticker, trend_start, trend_end, max_pages = naver.trend_requests[0]
+    assert ticker == "000002"
+    assert max_pages == min(bootstrap_module.FULL_TREND_MAX_PAGES, math.ceil((110 + 30) / 50))
+    available = [day for day in krx.days if END_DAY - timedelta(days=550) <= day <= END_DAY]
+    oldest_anchor_day = available[len(available) - 110 - 1]
+    assert trend_start == max(END_DAY - timedelta(days=550), oldest_anchor_day - timedelta(days=45))
+    assert trend_end == END_DAY
+    assert len(ledger) == 2
+    assert all(row.features.leader_dist_52w_high_pct == pytest.approx(0.0) for row in ledger)
+    assert all(row.features.catchup_gap_pct > 0 for row in ledger)
+
+
 def test_live_60d_sample_count_switches_to_live_only_training(tmp_path: Path) -> None:
     radar = RadarSnapshot.model_validate_json(RADAR_SAMPLE.read_text(encoding="utf-8"))
     actual = [
@@ -362,7 +519,7 @@ def test_live_60d_sample_count_switches_to_live_only_training(tmp_path: Path) ->
     assert "실전 표본만 사용" in result.meta.promotion_reason
 
 
-def test_naver_bootstrap_requests_full_trend_history(tmp_path: Path, monkeypatch) -> None:
+def test_naver_bootstrap_requests_only_needed_trend_pages(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(
         bootstrap_module,
         "score_candidate",
@@ -391,7 +548,7 @@ def test_naver_bootstrap_requests_full_trend_history(tmp_path: Path, monkeypatch
         ),
     )
 
-    assert naver.trend_pages == [10, 10]
+    assert naver.trend_pages == [2, 2]
 
 
 def test_ml_bootstrap_reset_replaces_existing_ledger_atomically(tmp_path: Path, monkeypatch) -> None:
@@ -493,6 +650,7 @@ def test_naver_missing_daily_market_cap_is_backfilled_by_historical_close(
         market_date=END_DAY,
         naver_collector=naver,
         config=RadarConfig(
+            min_market_cap_eok=400,
             min_candidate_score=0,
             max_candidate_low_distance_pct=100,
             max_candidate_high_distance_pct=0,

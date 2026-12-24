@@ -23,6 +23,7 @@ from ..pipeline import (
     _daily_rows,
     _flow_rows,
     _is_common_stock,
+    _market_cap_eok,
     _latest_market_master,
     _market_allocations,
     _sample_market_master,
@@ -181,6 +182,47 @@ def _finite_number(value: Any) -> float | None:
     return parsed if math.isfinite(parsed) else None
 
 
+def _historical_replay_checks(
+    daily: Sequence[Mapping[str, Any]],
+    offsets: Sequence[int],
+    naver_row: Mapping[str, Any],
+    config: RadarConfig,
+) -> list[dict[str, Any]]:
+    """Check historical Stage 1 and low-zone membership from bars alone."""
+    checks: list[dict[str, Any]] = []
+    for offset in offsets:
+        anchor_index = len(daily) - offset - 1
+        if anchor_index < 60 or anchor_index + 60 >= len(daily):
+            continue
+        as_of = daily[:anchor_index + 1]
+        trailing20 = as_of[-20:]
+        if len(trailing20) < 20:
+            continue
+        market_cap_eok = _market_cap_eok(as_of, naver_row)
+        avg_value_20d_eok = (
+            sum(float(row.get("trading_value", 0.0)) for row in trailing20)
+            / 20 / WON_PER_EOK
+        )
+        passed_stage1 = (
+            market_cap_eok >= config.min_market_cap_eok
+            and avg_value_20d_eok >= config.min_avg_value_20d_eok
+        )
+        recent252 = as_of[-252:]
+        close = float(as_of[-1].get("close", 0.0))
+        low = min(float(row.get("low", close)) for row in recent252)
+        high = max(float(row.get("high", close)) for row in recent252)
+        dist_low = (close / low - 1) * 100 if low > 0 else 0.0
+        dist_high = (close / high - 1) * 100 if high > 0 else 0.0
+        checks.append({
+            "offset": offset,
+            "anchor_index": anchor_index,
+            "anchor_day": as_of[-1]["date"],
+            "stage1_passed": passed_stage1,
+            "low_zone": 2.0 <= dist_low <= 35.0 and dist_high <= -25.0,
+        })
+    return checks
+
+
 def _resolve_source(source: str, krx_collector: Any | None) -> str:
     if source not in {"auto", "naver", "krx"}:
         raise ValueError("source must be auto, naver, or krx")
@@ -311,13 +353,35 @@ def _collect_bootstrap_entries(
             _fill_missing_historical_market_caps(daily, naver_row)
             if len(daily) < min(offsets) + 61:
                 return None
-            if active_source == "naver":
-                flow_rows = primary.get_investor_trading_value(
-                    ticker, start_day, end_day, max_pages=FULL_TREND_MAX_PAGES
+            replay_checks = _historical_replay_checks(
+                daily, offsets, naver_row, active_config
+            )
+            stage1_checks = [row for row in replay_checks if row["stage1_passed"]]
+            if not stage1_checks:
+                return None
+            trend_checks = (
+                [row for row in stage1_checks if row["low_zone"]]
+                if low_zone_all else stage1_checks
+            )
+            flows: dict[date, dict[str, float]] = {}
+            if trend_checks:
+                oldest = max(trend_checks, key=lambda row: row["offset"])
+                max_matched_offset = int(oldest["offset"])
+                oldest_anchor_day = oldest["anchor_day"]
+                trend_start = max(start_day, oldest_anchor_day - timedelta(days=45))
+                needed_pages = min(
+                    FULL_TREND_MAX_PAGES,
+                    max(1, math.ceil((max_matched_offset + 30) / 50)),
                 )
-            else:
-                flow_rows = primary.get_investor_trading_value(ticker, start_day, end_day)
-            flows = _flow_rows(flow_rows)
+                if active_source == "naver":
+                    flow_rows = primary.get_investor_trading_value(
+                        ticker, trend_start, end_day, max_pages=needed_pages
+                    )
+                else:
+                    flow_rows = primary.get_investor_trading_value(
+                        ticker, trend_start, end_day
+                    )
+                flows = _flow_rows(flow_rows)
             try:
                 raw_profile = naver.get_stock_profile(ticker, cache_date=end_day)
                 profile = dict(raw_profile) if isinstance(raw_profile, Mapping) else {}
