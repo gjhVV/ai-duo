@@ -16,6 +16,7 @@ from pydantic import ValidationError
 from .analysis.backtest import run_backtest
 from .analysis.retrospective import analyze_retrospective, classify_reference_groups
 from .collectors.cache import JsonCache
+from .collectors.kis import KISCollector, has_kis_credentials, sync_watchlist
 from .collectors.naver import NaverCollector
 from .config import RadarConfig
 from .exit_models import ExitSnapshot, Watchlist, WatchlistPosition
@@ -32,10 +33,12 @@ from .ml.trainer import train_and_predict
 from .ml_models import MLSnapshot
 from .lookup_models import StockLookupSnapshot
 from .models import CandidateStock, RadarSnapshot
+from .pullback_models import PullbackSnapshot
 from .pipeline import (
     _passes_candidate_cutoffs,
     apply_sector_cap,
     build_live_bundle,
+    build_pullback_snapshot,
     build_lookup_snapshot,
     calibrated_scores,
     candidate_explanations,
@@ -49,6 +52,7 @@ from .screener.stage3_flow import flow_price_divergence_detected
 
 SAMPLE_PATH = Path(__file__).resolve().parents[2] / "data" / "radar_snapshot.sample.json"
 EXIT_SAMPLE_PATH = Path(__file__).resolve().parents[2] / "data" / "exit_snapshot.sample.json"
+PULLBACK_SAMPLE_PATH = Path(__file__).resolve().parents[2] / "data" / "pullback_snapshot.sample.json"
 
 
 def _build_snapshot(
@@ -212,6 +216,7 @@ def run_command(
     max_per_sector: int | None = None,
     min_price: int | None = None,
     lookup_output: Path | None = None,
+    pullback_output: Path | None = None,
 ) -> RadarSnapshot:
     """Run a prepared bundle, validate a snapshot, or use the sample fixture.
 
@@ -240,8 +245,9 @@ def run_command(
     if min_rs is not None:
         active_config = replace(active_config, min_candidate_rs_20d_pct=min_rs)
     bundle = None
-    if lookup_output is not None and output_path.resolve() == lookup_output.resolve():
-        raise ValueError("--output and --lookup-output must be different paths")
+    output_paths = [path.resolve() for path in (output_path, lookup_output, pullback_output) if path is not None]
+    if len(output_paths) != len(set(output_paths)):
+        raise ValueError("snapshot output paths must be different")
     if live:
         if input_path is not None:
             raise ValueError("--input cannot be combined with --live")
@@ -284,13 +290,81 @@ def run_command(
         if bundle is None:
             raise ValueError("--lookup-output requires --live or a prepared --input bundle with stocks")
         lookup = build_lookup_snapshot(bundle, snapshot, config=active_config)
+    pullback = None
+    if pullback_output is not None:
+        if bundle is None:
+            if input_path is not None:
+                raise ValueError("--pullback-output requires a collected or prepared bundle")
+            pullback = PullbackSnapshot.model_validate_json(
+                PULLBACK_SAMPLE_PATH.read_text(encoding="utf-8")
+            )
+        else:
+            pullback = build_pullback_snapshot(
+                bundle, allow_negative_flow=allow_negative_flow, config=active_config
+            )
     output_path.parent.mkdir(parents=True, exist_ok=True)
     temporary = output_path.with_name(f".{output_path.name}.tmp")
     temporary.write_text(snapshot.model_dump_json(indent=2) + "\n", encoding="utf-8")
     temporary.replace(output_path)
     if lookup is not None:
         write_lookup_snapshot(lookup, lookup_output)
+    if pullback is not None:
+        pullback_output.parent.mkdir(parents=True, exist_ok=True)
+        temporary = pullback_output.with_name(f".{pullback_output.name}.tmp")
+        temporary.write_text(pullback.model_dump_json(indent=2) + "\n", encoding="utf-8")
+        temporary.replace(pullback_output)
     return snapshot
+
+
+def validate_pullback_command(input_path: Path) -> PullbackSnapshot:
+    """Validate a saved Track B pullback snapshot."""
+    return PullbackSnapshot.model_validate_json(input_path.read_text(encoding="utf-8"))
+
+
+def kis_sync_command(
+    watchlist_path: Path,
+    *,
+    preset: str = "smallcap",
+    market_date: date | None = None,
+    replace_all: bool = False,
+    dry_run: bool = False,
+    environ: dict[str, str] | None = None,
+    session: object | None = None,
+) -> dict[str, int | str]:
+    """Read KIS balances and safely merge them into the local watchlist."""
+    import os
+
+    env = os.environ if environ is None else environ
+    if preset not in {"smallcap", "standard"}:
+        raise ValueError("preset must be 'smallcap' or 'standard'")
+    environment = str(env.get("KIS_ENV", "VTS")).strip().upper() or "VTS"
+    if environment not in {"VTS", "REAL"}:
+        raise ValueError("KIS_ENV must be VTS or REAL")
+    if environment == "REAL" and env.get("KIS_CONFIRM_REAL") != "YES_I_UNDERSTAND":
+        return {"status": "BLOCKED_REAL_CONFIRM", "holdings": 0, "added": 0, "updated": 0, "removed": 0}
+    if not has_kis_credentials(env):
+        return {"status": "SKIPPED_NO_CREDENTIALS", "holdings": 0, "added": 0, "updated": 0, "removed": 0}
+    if watchlist_path.exists():
+        watchlist = Watchlist.model_validate_json(watchlist_path.read_text(encoding="utf-8"))
+    else:
+        watchlist = Watchlist(schema_version="1.0.0", positions=[])
+    collector = KISCollector.from_env(environ=env, session=session)
+    if collector is None:
+        return {"status": "SKIPPED_NO_CREDENTIALS", "holdings": 0, "added": 0, "updated": 0, "removed": 0}
+    holdings = collector.get_holdings()
+    merged, counts = sync_watchlist(
+        watchlist,
+        holdings,
+        market_date=market_date or date.today(),
+        preset=preset,
+        replace_all=replace_all,
+    )
+    if not dry_run:
+        watchlist_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = watchlist_path.with_name(f".{watchlist_path.name}.tmp")
+        temporary.write_text(merged.model_dump_json(indent=2) + "\n", encoding="utf-8")
+        temporary.replace(watchlist_path)
+    return {"status": "DRY_RUN" if dry_run else "SYNCED", "holdings": len(holdings), **counts}
 
 
 def validate_command(input_path: Path) -> RadarSnapshot:
@@ -513,6 +587,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--disable-dart", action="store_true", help="skip OpenDART even when an API key is configured"
     )
     run_parser.add_argument("--lookup-output", type=Path, help="write all collected stocks to a lookup JSON")
+    run_parser.add_argument(
+        "--pullback-output", type=Path,
+        help="write the Track B 52-week high pullback snapshot from the same collection",
+    )
     lookup_parser = subparsers.add_parser("validate-lookup", help="validate a stock lookup JSON")
     lookup_parser.add_argument("--input", type=Path, required=True, help="lookup JSON path")
     inspect_parser = subparsers.add_parser("inspect", help="diagnose one live stock by name or six-digit ticker")
@@ -523,6 +601,13 @@ def build_parser() -> argparse.ArgumentParser:
     inspect_parser.add_argument("--output", type=Path, help="optional one-stock lookup JSON path")
     validate_parser = subparsers.add_parser("validate", help="validate a snapshot JSON file")
     validate_parser.add_argument("--input", type=Path, required=True, help="snapshot JSON path")
+    validate_pullback_parser = subparsers.add_parser(
+        "validate-pullback", help="validate a Track B pullback snapshot"
+    )
+    validate_pullback_parser.add_argument(
+        "--input", type=Path, default=Path("data/pullback_snapshot.json"),
+        help="pullback snapshot JSON path",
+    )
     exit_parser = subparsers.add_parser("exit", help="generate or copy an Exit Monitor snapshot")
     exit_parser.add_argument("--live", action="store_true", help="collect current Naver and optional OpenDART data")
     exit_parser.add_argument(
@@ -540,6 +625,17 @@ def build_parser() -> argparse.ArgumentParser:
     exit_parser.add_argument("--disable-dart", action="store_true", help="skip OpenDART disclosure checks")
     validate_exit_parser = subparsers.add_parser("validate-exit", help="validate an Exit Monitor snapshot")
     validate_exit_parser.add_argument("--input", type=Path, required=True, help="Exit Monitor JSON path")
+    kis_sync_parser = subparsers.add_parser(
+        "kis-sync", help="read KIS account holdings into the Exit Monitor watchlist"
+    )
+    kis_sync_parser.add_argument(
+        "--watchlist", type=Path, default=Path("data/watchlist.json"),
+        help="watchlist JSON path",
+    )
+    kis_sync_parser.add_argument("--preset", choices=("smallcap", "standard"), default="smallcap")
+    kis_sync_parser.add_argument("--date", type=date.fromisoformat)
+    kis_sync_parser.add_argument("--replace-all", action="store_true")
+    kis_sync_parser.add_argument("--dry-run", action="store_true")
     exit_check_parser = subparsers.add_parser(
         "exit-check", help="analyze one stock by its name or six-digit ticker"
     )
@@ -649,6 +745,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 max_per_sector=args.max_per_sector,
                 min_price=args.min_price,
                 lookup_output=args.lookup_output,
+                pullback_output=args.pullback_output,
             )
             print(
                 f"snapshot written: {args.output} "
@@ -656,6 +753,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             if args.lookup_output is not None:
                 print(f"stock lookup written: {args.lookup_output}")
+            if args.pullback_output is not None:
+                print(f"pullback snapshot written: {args.pullback_output}")
         elif args.command == "validate-lookup":
             lookup = StockLookupSnapshot.model_validate_json(args.input.read_text(encoding="utf-8"))
             print(f"stock lookup valid: {args.input} (schema={lookup.schema_version}, stocks={len(lookup.stocks)})")
@@ -685,6 +784,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"snapshot valid: {args.input} "
                 f"(schema={snapshot.schema_version}, candidates={len(snapshot.candidates)})"
             )
+        elif args.command == "validate-pullback":
+            snapshot = validate_pullback_command(args.input)
+            print(
+                f"pullback snapshot valid: {args.input} "
+                f"(schema={snapshot.schema_version}, candidates={len(snapshot.candidates)})"
+            )
         elif args.command == "exit":
             snapshot = exit_command(
                 args.output,
@@ -703,6 +808,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(
                 f"exit snapshot valid: {args.input} "
                 f"(schema={snapshot.schema_version}, positions={len(snapshot.positions)})"
+            )
+        elif args.command == "kis-sync":
+            result = kis_sync_command(
+                args.watchlist,
+                preset=args.preset,
+                market_date=args.date,
+                replace_all=args.replace_all,
+                dry_run=args.dry_run,
+            )
+            print(
+                f"KIS sync {result['status']} | holdings={result['holdings']} | "
+                f"added={result['added']} updated={result['updated']} removed={result['removed']}"
             )
         elif args.command == "exit-check":
             snapshot = exit_check_command(
