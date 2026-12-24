@@ -191,6 +191,7 @@ def test_mock_live_pipeline_builds_contract_snapshot_and_backtest() -> None:
     assert snapshot.meta.universe_count == 3
     assert bundle["reference_observations"]
     assert bundle["backtest_periods"]
+    assert bundle["backtest_lookback_label"] == "70·95·120·145·170거래일 전 워크포워드 컷오프 검증"
     assert snapshot.backtest.sample_picks > 0
     assert {candidate.ticker for candidate in snapshot.candidates} == {"000002"}
 
@@ -899,7 +900,7 @@ def test_backtest_periods_apply_final_candidate_cutoffs(monkeypatch) -> None:
 
     periods = _make_backtest_periods(entries, {}, config=RadarConfig())
 
-    assert len(periods) == 3
+    assert len(periods) == 5
     assert all(
         [pick["ticker"] for pick in period["picks"]] == ["000001", "000002"]
         for period in periods
@@ -934,7 +935,7 @@ def test_backtest_only_applies_flow_cutoff_when_anchor_window_has_flow_records(m
     monkeypatch.setattr(pipeline_module, "_build_stock_features", fake_features)
     monkeypatch.setattr(
         pipeline_module, "score_candidate",
-        lambda stock, config: {"passed": True, "total_score": 60.0},
+        lambda stock, config: {"passed": True, "total_score": 40.0},
     )
     days = _trading_days(MARKET_DATE, 350)
     daily = [{"date": day, "close": 100, "high": 101, "low": 99} for day in days]
@@ -942,17 +943,18 @@ def test_backtest_only_applies_flow_cutoff_when_anchor_window_has_flow_records(m
         "master": {"ticker": "000001", "name": "검증기업", "market": "KOSPI"},
         "daily": daily, "profile": {}, "naver_row": {},
     }
-    config = RadarConfig(min_candidate_score=0, max_candidates_per_sector=0)
+    config = RadarConfig(min_candidate_score=50, max_candidates_per_sector=0)
 
     no_flow_periods = _make_backtest_periods(
         [{**base_entry, "flows": {}}], {}, config=config,
     )
-    assert len(no_flow_periods) == 3
+    assert len(no_flow_periods) == 5
     assert all(period["picks"][0]["ticker"] == "000001" for period in no_flow_periods)
 
     negative_flows = {day: {"foreign": -10.0, "institutional": -5.0} for day in days}
     negative_periods = _make_backtest_periods(
-        [{**base_entry, "flows": negative_flows}], {}, config=config,
+        [{**base_entry, "flows": negative_flows}], {},
+        config=RadarConfig(min_candidate_score=0, max_candidates_per_sector=0),
     )
     assert negative_periods == []
 

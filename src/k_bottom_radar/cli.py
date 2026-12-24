@@ -34,11 +34,13 @@ from .ml_models import MLSnapshot
 from .lookup_models import StockLookupSnapshot
 from .models import CandidateStock, RadarSnapshot
 from .pullback_models import PullbackSnapshot
+from .t0_models import T0PatternSnapshot
 from .pipeline import (
     _passes_candidate_cutoffs,
     apply_sector_cap,
     build_live_bundle,
     build_pullback_snapshot,
+    build_t0_snapshot,
     build_lookup_snapshot,
     calibrated_scores,
     candidate_explanations,
@@ -53,6 +55,7 @@ from .screener.stage3_flow import flow_price_divergence_detected
 SAMPLE_PATH = Path(__file__).resolve().parents[2] / "data" / "radar_snapshot.sample.json"
 EXIT_SAMPLE_PATH = Path(__file__).resolve().parents[2] / "data" / "exit_snapshot.sample.json"
 PULLBACK_SAMPLE_PATH = Path(__file__).resolve().parents[2] / "data" / "pullback_snapshot.sample.json"
+T0_SAMPLE_PATH = Path(__file__).resolve().parents[2] / "data" / "t0_pattern_snapshot.sample.json"
 
 
 def _build_snapshot(
@@ -217,6 +220,7 @@ def run_command(
     min_price: int | None = None,
     lookup_output: Path | None = None,
     pullback_output: Path | None = None,
+    t0_output: Path | None = None,
 ) -> RadarSnapshot:
     """Run a prepared bundle, validate a snapshot, or use the sample fixture.
 
@@ -245,7 +249,11 @@ def run_command(
     if min_rs is not None:
         active_config = replace(active_config, min_candidate_rs_20d_pct=min_rs)
     bundle = None
-    output_paths = [path.resolve() for path in (output_path, lookup_output, pullback_output) if path is not None]
+    output_paths = [
+        path.resolve()
+        for path in (output_path, lookup_output, pullback_output, t0_output)
+        if path is not None
+    ]
     if len(output_paths) != len(set(output_paths)):
         raise ValueError("snapshot output paths must be different")
     if live:
@@ -305,6 +313,21 @@ def run_command(
                 config=active_config,
                 max_per_sector=2 if max_per_sector is None else max_per_sector,
             )
+    t0_snapshot = None
+    if t0_output is not None:
+        if bundle is None:
+            if input_path is not None:
+                raise ValueError("--t0-output requires a collected or prepared bundle")
+            t0_snapshot = T0PatternSnapshot.model_validate_json(
+                T0_SAMPLE_PATH.read_text(encoding="utf-8")
+            )
+        else:
+            t0_snapshot = build_t0_snapshot(
+                bundle,
+                config=active_config,
+                allow_negative_flow=allow_negative_flow,
+                max_per_sector=2 if max_per_sector is None else max_per_sector,
+            )
     output_path.parent.mkdir(parents=True, exist_ok=True)
     temporary = output_path.with_name(f".{output_path.name}.tmp")
     temporary.write_text(snapshot.model_dump_json(indent=2) + "\n", encoding="utf-8")
@@ -316,12 +339,22 @@ def run_command(
         temporary = pullback_output.with_name(f".{pullback_output.name}.tmp")
         temporary.write_text(pullback.model_dump_json(indent=2) + "\n", encoding="utf-8")
         temporary.replace(pullback_output)
+    if t0_snapshot is not None:
+        t0_output.parent.mkdir(parents=True, exist_ok=True)
+        temporary = t0_output.with_name(f".{t0_output.name}.tmp")
+        temporary.write_text(t0_snapshot.model_dump_json(indent=2) + "\n", encoding="utf-8")
+        temporary.replace(t0_output)
     return snapshot
 
 
 def validate_pullback_command(input_path: Path) -> PullbackSnapshot:
     """Validate a saved Track B pullback snapshot."""
     return PullbackSnapshot.model_validate_json(input_path.read_text(encoding="utf-8"))
+
+
+def validate_t0_command(input_path: Path) -> T0PatternSnapshot:
+    """Validate a saved T0 analysis snapshot."""
+    return T0PatternSnapshot.model_validate_json(input_path.read_text(encoding="utf-8"))
 
 
 def kis_sync_command(
@@ -594,6 +627,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--pullback-output", type=Path,
         help="write the Track B 52-week high pullback snapshot from the same collection",
     )
+    run_parser.add_argument(
+        "--t0-output", type=Path,
+        help="write T0 pattern analysis and low-match snapshot from the same collection",
+    )
     lookup_parser = subparsers.add_parser("validate-lookup", help="validate a stock lookup JSON")
     lookup_parser.add_argument("--input", type=Path, required=True, help="lookup JSON path")
     inspect_parser = subparsers.add_parser("inspect", help="diagnose one live stock by name or six-digit ticker")
@@ -610,6 +647,13 @@ def build_parser() -> argparse.ArgumentParser:
     validate_pullback_parser.add_argument(
         "--input", type=Path, default=Path("data/pullback_snapshot.json"),
         help="pullback snapshot JSON path",
+    )
+    validate_t0_parser = subparsers.add_parser(
+        "validate-t0", help="validate a T0 pattern snapshot"
+    )
+    validate_t0_parser.add_argument(
+        "--input", type=Path, default=Path("data/t0_pattern_snapshot.json"),
+        help="T0 pattern snapshot JSON path",
     )
     exit_parser = subparsers.add_parser("exit", help="generate or copy an Exit Monitor snapshot")
     exit_parser.add_argument("--live", action="store_true", help="collect current Naver and optional OpenDART data")
@@ -749,6 +793,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 min_price=args.min_price,
                 lookup_output=args.lookup_output,
                 pullback_output=args.pullback_output,
+                t0_output=args.t0_output,
             )
             print(
                 f"snapshot written: {args.output} "
@@ -758,6 +803,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"stock lookup written: {args.lookup_output}")
             if args.pullback_output is not None:
                 print(f"pullback snapshot written: {args.pullback_output}")
+            if args.t0_output is not None:
+                print(f"T0 pattern snapshot written: {args.t0_output}")
         elif args.command == "validate-lookup":
             lookup = StockLookupSnapshot.model_validate_json(args.input.read_text(encoding="utf-8"))
             print(f"stock lookup valid: {args.input} (schema={lookup.schema_version}, stocks={len(lookup.stocks)})")
@@ -792,6 +839,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(
                 f"pullback snapshot valid: {args.input} "
                 f"(schema={snapshot.schema_version}, candidates={len(snapshot.candidates)})"
+            )
+        elif args.command == "validate-t0":
+            snapshot = validate_t0_command(args.input)
+            print(
+                f"T0 pattern snapshot valid: {args.input} "
+                f"(schema={snapshot.schema_version}, candidates={len(snapshot.matched_low_candidates)})"
             )
         elif args.command == "exit":
             snapshot = exit_command(
