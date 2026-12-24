@@ -66,6 +66,17 @@
 - `run` 서브커맨드에 선택 옵션 `--pullback-output PATH` 추가 (미지정 시 기존 동작과 100% 동일, 지정 시 `data/pullback_snapshot.json` 동시 저장; 샘플 모드 시 `data/pullback_snapshot.sample.json` 복사).
 - `validate-pullback [--input data/pullback_snapshot.json]` 추가.
 
+### 1.6 Phase 14.1 — Track B 실전 정밀 튜닝 (3대 방어 필터)
+최초 실전 배포 검증에서 확인된 테마 편중 및 당일 급등·급락 혼재를 차단하기 위해 다음 3가지 규칙을 추가합니다.
+1. **당일 급락 장대음봉 Hard Gate (`pullback_gate_failures`)**:
+   - `change_1d_pct <= -4.0`이면 Hard Gate 탈락 (`"당일 -4% 이하 급락 음봉 (하락 진정 확인 필요)"`) — 투매 진행 중인 당일 진입을 차단하고 진정·반등 시 재편입.
+2. **당일 급등 추격 과열 제어 (`score_pullback`)**:
+   - `change_1d_pct >= 12.0`: `trend_pullback`에서 `-10.0`점 감점(최저 `0.0`), `pullback_tier` 최대 `B_TREND_READY`로 제한(`A_DOUBLE_PASS` 불가), 리스크 문구 `"당일 +12% 이상 급등 슈팅 구간으로 추격 매수 리스크가 높습니다."` 추가.
+   - `8.0 <= change_1d_pct < 12.0`: `trend_pullback`에서 `-5.0`점 감점(최저 `0.0`), 리스크 문구 `"당일 +8% 이상 단기 급등 구간이므로 눌림 재확인 후 분할 접근을 권장합니다."` 추가.
+   - 감점은 `trend_pullback`에 반영한 뒤 `total_score = round(trend + flow + catalyst, 1)`로 합산하므로 `total_score == sum(scores)` 불변식이 그대로 유지됩니다.
+3. **업종 분산 캡 (`pipeline.py`)**:
+   - Track A와 동일하게 Track B 최종 후보(Top 20) 선정에도 `max_per_sector` (기본값 `2`, `0`이면 무제한) 업종 분산 캡을 적용해 단일 테마 과다 편중을 방지합니다.
+
 ---
 
 ## 2. 자산 ⑤ — KIS (한국투자증권) 보유종목 자동 동기화 브릿지 (`kis-sync` CLI)

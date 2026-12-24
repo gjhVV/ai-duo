@@ -63,6 +63,7 @@
     pullbackTierFilter: document.getElementById("pullback-tier-filter"),
     pullbackReboundOnlyToggle: document.getElementById("pullback-rebound-only-toggle"),
     pullbackResultCounter: document.getElementById("pullback-result-counter"),
+    pullbackSectorBar: document.getElementById("pullback-sector-bar"),
     pullbackTbody: document.getElementById("pullback-tbody"),
     pullbackInspector: document.getElementById("pullback-inspector"),
     lookupTabCount: document.getElementById("lookup-tab-count"),
@@ -2014,7 +2015,29 @@
         const isLive = snap.meta?.data_mode === "live";
         const modeLabel = isLive ? "LIVE Track B" : "SAMPLE 미리보기";
         const regimeTxt = snap.meta?.market_regime ? ` · 국면 ${snap.meta.market_regime}` : "";
-        els.pullbackStatusBar.innerHTML = `<span><strong>${modeLabel}</strong> (${escapeHtml(snap.meta?.market_date || "-")}${escapeHtml(regimeTxt)}) — 52주 신고가 돌파 후 건전한 <strong>-20% ~ -5%</strong> 눌림 + 60일선 지지 + 외인·기관 수급 종목입니다.</span><span class="mono">조건 통과 ${formatInt(snap.meta?.pullback_qualified_count || all.length)} → Top ${all.length}</span>`;
+        els.pullbackStatusBar.innerHTML = `<span><strong>${modeLabel}</strong> (${escapeHtml(snap.meta?.market_date || "-")}${escapeHtml(regimeTxt)}) — -20%~-5% 건전 눌림 + 60일선 지지 + 수급 · <strong>급락 음봉(-4%↓) 제외 · 업종당 최대 2종목</strong></span><span class="mono">조건 통과 ${formatInt(snap.meta?.pullback_qualified_count || all.length)} → Top ${all.length}</span>`;
+      }
+    }
+
+    if (els.pullbackSectorBar) {
+      if (!all.length) {
+        els.pullbackSectorBar.hidden = true;
+      } else {
+        const counts = new Map();
+        all.forEach((c) => {
+          const sec = c.sector || "업종 미분류";
+          counts.set(sec, (counts.get(sec) || 0) + 1);
+        });
+        const entries = [...counts.entries()].sort((a, b) => b[1] - a[1]);
+        const curQ = state.pullbackQuery.trim();
+        els.pullbackSectorBar.hidden = false;
+        els.pullbackSectorBar.innerHTML = [
+          `<button type="button" class="sector-chip ${curQ === "" ? "is-active" : ""}" data-pb-sector="">전체 업종 (${all.length})</button>`,
+          ...entries.map(
+            ([sector, count]) =>
+              `<button type="button" class="sector-chip ${curQ === sector ? "is-active" : ""}" data-pb-sector="${escapeHtml(sector)}">${escapeHtml(sector)} ${count}</button>`
+          ),
+        ].join("");
       }
     }
 
@@ -2046,6 +2069,10 @@
         const isSelected = c.ticker === state.selectedPullbackTicker;
         const tier = pullbackTierInfo(c.pullback_tier);
         const chgClass = c.change_1d_pct > 0 ? "is-up" : c.change_1d_pct < 0 ? "is-down" : "";
+        const chaseBadge =
+          Number(c.change_1d_pct || 0) >= 8.0
+            ? `<span class="rebound-badge is-waiting" title="당일 +8% 이상 단기 급등 추격 주의">⚠️ 추격주의</span>`
+            : "";
         const rsVal = c.relative_strength_20d_pct != null ? Number(c.relative_strength_20d_pct) : null;
         const rsHtml =
           rsVal !== null && Number.isFinite(rsVal)
@@ -2058,7 +2085,7 @@
             <td class="rank-cell">${c.rank}</td>
             <td><span class="tier-chip ${tier.cls}">${escapeHtml(tier.label)}</span></td>
             <td>
-              <div class="stock-title"><span>${escapeHtml(c.name)}</span>${renderReboundBadge(c)}</div>
+              <div class="stock-title"><span>${escapeHtml(c.name)}</span>${renderReboundBadge(c)}${chaseBadge}</div>
               <div class="stock-sub">
                 <span class="market-badge">${escapeHtml(c.market)}</span>
                 <span class="mono">${escapeHtml(c.ticker)}</span>
@@ -2132,6 +2159,17 @@
         const row = e.target.closest("tr[data-pullback-ticker]");
         if (!row) return;
         state.selectedPullbackTicker = row.dataset.pullbackTicker;
+        renderPullbackPanel();
+      });
+    }
+
+    if (els.pullbackSectorBar) {
+      els.pullbackSectorBar.addEventListener("click", (e) => {
+        const chip = e.target.closest("button[data-pb-sector]");
+        if (!chip) return;
+        const sec = chip.dataset.pbSector || "";
+        state.pullbackQuery = sec;
+        if (els.pullbackSearchInput) els.pullbackSearchInput.value = sec;
         renderPullbackPanel();
       });
     }
