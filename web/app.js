@@ -98,6 +98,7 @@
     peakCasesTbody: document.getElementById("peak-cases-tbody"),
     mlStatusBar: document.getElementById("ml-status-bar"),
     mlKpis: document.getElementById("ml-kpis"),
+    mlFeaturesTitle: document.getElementById("ml-features-title"),
     mlValidationSubtitle: document.getElementById("ml-validation-subtitle"),
     mlAucPill: document.getElementById("ml-auc-pill"),
     mlBrierPill: document.getElementById("ml-brier-pill"),
@@ -2217,6 +2218,9 @@
       )
       .join("");
 
+    if (els.mlFeaturesTitle && Array.isArray(feats) && feats.length > 0) {
+      els.mlFeaturesTitle.textContent = `학습된 핵심 팩터 영향도 (${feats.length}피처 L2 로지스틱 · 앙상블)`;
+    }
     const blendText =
       val.ensemble_blend_weight != null && Number(val.ensemble_blend_weight) > 0
         ? ` · 앙상블(스텀프 ${Math.round(Number(val.ensemble_blend_weight) * 100)}%)`
