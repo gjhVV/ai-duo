@@ -49,9 +49,11 @@ def test_wics_fallback_maps_additional_all_stocks_codes() -> None:
         "274": "섬유,의류,신발,호화품",
         "279": "건설",
         "281": "건강관리장비와용품",
+        "288": "건강관리기술",
         "292": "핸드셋",
         "294": "통신장비",
         "313": "석유와가스",
+        "324": "상업서비스와공급품",
         "329": "상업서비스와공급품",
         "334": "무역회사와판매업체",
     }
@@ -676,25 +678,32 @@ def test_naver_investor_trend_parses_actual_bizdate_and_pure_buy_quant_keys() ->
 
 def test_naver_index_and_market_master_use_common_market_shape() -> None:
     class FakeClient:
+        def __init__(self) -> None:
+            self.urls: list[str] = []
+
         def get_json(self, url: str, *, params: dict[str, Any] | None = None, **kwargs: Any) -> Any:
+            self.urls.append(url)
             if "/stocks/marketValue/" in url:
                 return {
                     "stocks": [
                         {"itemCode": "5930", "stockName": "삼성전자", "marketValue": "420조",
-                         "industryName": "반도체", "fluctuationsRatio": "1.3"}
+                         "industryName": "반도체", "closePrice": "72,500", "fluctuationsRatio": "1.3"}
                     ]
                 }
             return {"priceInfos": [{"localDate": "20261222", "closePrice": "2,550.5"}]}
 
-    collector = NaverCollector(client=FakeClient(), chart_base_url="https://chart.test/domestic")
+    client = FakeClient()
+    collector = NaverCollector(client=client, chart_base_url="https://chart.test/domestic")
 
     master = collector.get_market_master(date(2026, 12, 22), "KOSPI")
+    assert len(client.urls) == 1
     index = collector.get_index_daily_market_data("KOSPI", date(2026, 12, 1), date(2026, 12, 22))
 
     assert master == [
         {
             "ticker": "005930", "name": "삼성전자", "market": "KOSPI",
-            "market_cap": 420_000_000_000_000.0, "sector": "반도체", "change_1d_pct": 1.3,
+            "market_cap": 420_000_000_000_000.0, "sector": "반도체",
+            "current_price": 72500.0, "change_1d_pct": 1.3,
         }
     ]
     assert index == [{"date": "2026-12-22", "close": 2550.5}]

@@ -36,10 +36,12 @@ WICS_UPJONG_NAMES = {
     "279": "건설",
     "281": "건강관리장비와용품",
     "282": "전자장비와기기",
+    "288": "건강관리기술",
     "292": "핸드셋",
     "294": "통신장비",
     "299": "기계",
     "313": "석유와가스",
+    "324": "상업서비스와공급품",
     "329": "상업서비스와공급품",
     "334": "무역회사와판매업체",
 }
@@ -670,6 +672,7 @@ class NaverCollector:
                         "market": market,
                         "market_cap": cap,
                         "sector": stock.get("sector"),
+                        "current_price": stock.get("current_price"),
                         "change_1d_pct": stock.get("change_1d_pct"),
                     }
                 )
