@@ -95,6 +95,7 @@ class LedgerEntry(MLContractModel):
     features: MLFeatureVector
     return_20d_pct: float | None = None
     return_60d_pct: float | None = None
+    benchmark_return_60d_pct: float | None = None
     max_return_60d_pct: float | None = None
     min_return_60d_pct: float | None = None
     hit_tp1_60d: bool | None = None

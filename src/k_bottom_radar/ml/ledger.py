@@ -116,7 +116,7 @@ def upsert_ledger_entries(
         if old is not None:
             update = entry.model_dump()
             for field in (
-                "return_20d_pct", "return_60d_pct", "max_return_60d_pct",
+                "return_20d_pct", "return_60d_pct", "benchmark_return_60d_pct", "max_return_60d_pct",
                 "min_return_60d_pct", "hit_tp1_60d", "evaluated_20d_at", "evaluated_60d_at",
             ):
                 if update[field] is None:
@@ -167,11 +167,31 @@ def evaluate_ledger_outcomes(
     """Fill available 20/60-session outcomes using bars after each pick date."""
     path = Path(ledger_path)
     entries = load_ledger(path)
+    benchmark_closes: dict[date, float] = {}
+    index_getter = getattr(collector, "get_index_daily_market_data", None)
+    pending = [entry.market_date for entry in entries if entry.benchmark_return_60d_pct is None]
+    if callable(index_getter) and pending:
+        try:
+            index_rows = index_getter("KOSPI", min(pending), as_of_date)
+            for row in index_rows:
+                try:
+                    day = date.fromisoformat(str(row["date"])[:10])
+                    close = float(row["close"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if close > 0:
+                    benchmark_closes[day] = close
+        except Exception:
+            benchmark_closes = {}
     updated = 0
     for index, entry in enumerate(entries):
         if as_of_date <= entry.market_date:
             continue
-        if entry.return_20d_pct is not None and entry.return_60d_pct is not None:
+        if (
+            entry.return_20d_pct is not None
+            and entry.return_60d_pct is not None
+            and (entry.benchmark_return_60d_pct is not None or not benchmark_closes)
+        ):
             continue
         rows = collector.get_daily_market_data(entry.ticker, entry.market_date, as_of_date)
         future_rows = []
@@ -209,6 +229,17 @@ def evaluate_ledger_outcomes(
                 }
             )
             changed = True
+        if entry.benchmark_return_60d_pct is None and benchmark_closes:
+            evaluation_day = entry.evaluated_60d_at
+            if evaluation_day is None and len(future_rows) >= 60:
+                evaluation_day = future_rows[59][0]
+            start_close = benchmark_closes.get(entry.market_date)
+            end_close = benchmark_closes.get(evaluation_day) if evaluation_day else None
+            if start_close is not None and end_close is not None and start_close > 0:
+                entries[index] = entries[index].model_copy(update={
+                    "benchmark_return_60d_pct": round((end_close / start_close - 1) * 100, 4),
+                })
+                changed = True
         if changed:
             updated += 1
     if updated:

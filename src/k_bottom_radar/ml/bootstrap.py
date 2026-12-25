@@ -13,7 +13,7 @@ from typing import Any, Iterable, Mapping, Sequence
 
 from ..collectors.cache import JsonCache
 from ..collectors.krx import KRXCollector
-from ..collectors.naver import NaverCollector
+from ..collectors.naver import NaverCollector, WICS_UPJONG_NAMES
 from ..config import RadarConfig
 from ..ml_models import LedgerEntry, MLFeatureVector
 from ..pipeline import (
@@ -139,6 +139,24 @@ def _masked_profile(profile: Mapping[str, Any]) -> dict[str, Any]:
     for field in ("market_cap", "market_cap_eok"):
         result.pop(field, None)
     return result
+
+
+def _industry_name(
+    industry_code: str, industry_map: Mapping[str, str] | None = None
+) -> str | None:
+    code = str(industry_code or "").strip()
+    if not code:
+        return None
+    normalized = code.lstrip("0") or "0"
+    mapping = industry_map if isinstance(industry_map, Mapping) else {}
+    return (
+        mapping.get(code)
+        or mapping.get(normalized)
+        or mapping.get(code.zfill(4))
+        or WICS_UPJONG_NAMES.get(code)
+        or WICS_UPJONG_NAMES.get(normalized)
+        or WICS_UPJONG_NAMES.get(code.zfill(3))
+    )
 
 
 def _fill_missing_historical_market_caps(
@@ -388,13 +406,11 @@ def _collect_bootstrap_entries(
             except Exception:
                 profile = {}
             industry_code = str(profile.get("industry_code") or "").strip()
-            if not profile.get("sector") and industry_code and isinstance(industry_map, Mapping):
-                normalized = industry_code.lstrip("0") or "0"
+            if (
+                not profile.get("sector") or profile.get("sector") == "업종 미분류"
+            ) and industry_code and isinstance(industry_map, Mapping):
                 profile["sector"] = (
-                    industry_map.get(industry_code)
-                    or industry_map.get(normalized)
-                    or industry_map.get(industry_code.zfill(4))
-                    or f"업종#{industry_code}"
+                    _industry_name(industry_code, industry_map) or f"업종#{industry_code}"
                 )
             profile.setdefault("name", master_row.get("name"))
             profile.setdefault("sector", naver_row.get("sector") or "업종 미분류")
@@ -470,6 +486,18 @@ def _collect_bootstrap_entries(
             if len(future) < 60:
                 continue
             outcome = score_future_bars(entry_price, future)
+            kospi = index_histories.get("KOSPI", {})
+            benchmark_start = kospi.get(daily[anchor]["date"])
+            benchmark_end = kospi.get(daily[anchor + 60]["date"])
+            benchmark_return = (
+                round((benchmark_end / benchmark_start - 1) * 100, 4)
+                if (
+                    benchmark_start is not None
+                    and benchmark_end is not None
+                    and benchmark_start > 0
+                )
+                else None
+            )
             picks.append(
                 LedgerEntry(
                     market_date=daily[anchor]["date"],
@@ -481,6 +509,7 @@ def _collect_bootstrap_entries(
                     grade=grade_for_score(score),
                     features=_feature_vector(stock),
                     **outcome,
+                    benchmark_return_60d_pct=benchmark_return,
                     evaluated_20d_at=daily[anchor + 20]["date"],
                     evaluated_60d_at=daily[anchor + 60]["date"],
                 )
