@@ -1060,7 +1060,7 @@
             </div>
             <span class="mono">거래량 ${c.volume_ratio_20d.toFixed(2)}x</span>
           </div>
-          ${buildDualChartSvg(c.price_series)}
+          <div id="inspector-echarts-chart" class="echarts-box">${buildDualChartSvg(c.price_series)}</div>
         </div>
       </div>
 
@@ -1080,6 +1080,8 @@
 
       ${renderDisclosuresSection(c.recent_disclosures, c.ticker, c.name)}
 
+      ${renderAIBriefSection(c.ai_brief)}
+
       <div class="section-block">
         <div class="section-kicker">
           <span>업종 52주 신고가 키맞추기 &amp; 실적</span>
@@ -1097,6 +1099,84 @@
         <ul class="evidence-list">${reasonsHtml}</ul>
         ${riskHtml}
         ${renderInvestDisciplineBox()}
+      </div>
+    `;
+    mountInspectorEChart(c.price_series);
+  }
+
+  function mountInspectorEChart(series) {
+    const el = document.getElementById("inspector-echarts-chart");
+    if (!el || typeof window.echarts === "undefined" || !Array.isArray(series) || series.length < 2) {
+      return;
+    }
+    const existing = window.echarts.getInstanceByDom(el);
+    if (existing) existing.dispose();
+    const chart = window.echarts.init(el);
+    chart.setOption({
+      animationDuration: 280,
+      tooltip: { trigger: "axis" },
+      grid: { left: 48, right: 48, top: 14, bottom: 24 },
+      xAxis: {
+        type: "category",
+        data: series.map((p) => p.date),
+        axisLabel: { fontSize: 10, color: "#64748b" },
+      },
+      yAxis: [
+        {
+          type: "value",
+          scale: true,
+          axisLabel: { fontSize: 10, color: "#64748b", formatter: (v) => `${Math.round(v).toLocaleString()}` },
+          splitLine: { lineStyle: { color: "#eef2f6" } },
+        },
+        {
+          type: "value",
+          scale: true,
+          axisLabel: { fontSize: 10, color: "#0f766e", formatter: (v) => `${v >= 0 ? "+" : ""}${v.toFixed(0)}억` },
+          splitLine: { show: false },
+        },
+      ],
+      series: [
+        {
+          name: "종가",
+          type: "line",
+          smooth: true,
+          showSymbol: false,
+          lineStyle: { width: 2.2, color: "#1d4ed8" },
+          itemStyle: { color: "#1d4ed8" },
+          data: series.map((p) => p.close),
+        },
+        {
+          name: "누적수급(억)",
+          type: "line",
+          yAxisIndex: 1,
+          smooth: true,
+          showSymbol: false,
+          lineStyle: { width: 1.8, type: "dashed", color: "#0f766e" },
+          itemStyle: { color: "#0f766e" },
+          areaStyle: { color: "rgba(15,118,110,0.08)" },
+          data: series.map((p) => Number(p.cum_smart_flow_eok || 0)),
+        },
+      ],
+    });
+  }
+
+  function renderAIBriefSection(brief) {
+    if (!brief || typeof brief !== "object") return "";
+    const bulls = (brief.bull_points || []).map((x) => `<li>${escapeHtml(x)}</li>`).join("");
+    const bears = (brief.bear_points || []).map((x) => `<li>${escapeHtml(x)}</li>`).join("");
+    const news = (brief.news_summary || []).map((x) => `<div>• ${escapeHtml(x)}</div>`).join("");
+    return `
+      <div class="section-block">
+        <div class="section-kicker">
+          <span>🤖 AI Bull vs Bear 반론 · 요약</span>
+          <span class="mono">${escapeHtml(brief.model_name || "gemini")}</span>
+        </div>
+        <div class="ai-brief-grid">
+          <div class="ai-brief-col is-bull"><strong>매수 찬성 (Bull)</strong><ul>${bulls}</ul></div>
+          <div class="ai-brief-col is-bear"><strong>핵심 반론 (Bear)</strong><ul>${bears}</ul></div>
+        </div>
+        ${news ? `<div class="ai-brief-news">${news}</div>` : ""}
+        ${brief.action_plan ? `<div class="ai-brief-plan">실행 전략: ${escapeHtml(brief.action_plan)}</div>` : ""}
       </div>
     `;
   }

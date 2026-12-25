@@ -1871,3 +1871,30 @@ tr.is-recommended-row {
     width: 100%;
   }
 }
+
+.echarts-box {
+  width: 100%;
+  min-height: 155px;
+}
+
+.ai-brief-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.ai-brief-col {
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+}
+
+.ai-brief-col.is-bull { border-left: 3px solid var(--pass); }
+.ai-brief-col.is-bear { border-left: 3px solid var(--danger); }
+.ai-brief-col ul { margin: 4px 0 0 14px; padding: 0; }
+.ai-brief-news { margin-top: 6px; font-size: 12px; color: var(--muted); }
+.ai-brief-plan { margin-top: 6px; font-size: 12px; font-weight: 600; color: var(--ink); }
+

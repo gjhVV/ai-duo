@@ -98,6 +98,7 @@ jobs:
       - name: Run live K-Bottom Radar pipeline
         env:
           OPENDART_API_KEY: ${{ secrets.OPENDART_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           INPUT_MAX_STOCKS: ${{ inputs.max_stocks }}
           INPUT_MIN_SCORE: ${{ inputs.min_score }}
           INPUT_MIN_MARKET_CAP: ${{ inputs.min_market_cap }}
@@ -474,6 +475,37 @@ jobs:
             ISSUE_NUM="${ISSUE_URL##*/}"
           fi
           gh issue comment "$ISSUE_NUM" --body-file /tmp/radar_report.md
+
+      - name: Send Telegram / Discord daily push (optional)
+        if: env.TELEGRAM_BOT_TOKEN != '' || env.DISCORD_WEBHOOK_URL != ''
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          python - <<'PY'
+          import json, os, requests
+          from pathlib import Path
+
+          data = json.loads(Path("data/radar_snapshot.json").read_text(encoding="utf-8"))
+          top5 = data.get("candidates", [])[:5]
+          lines = [f"📊 K-Bottom Radar ({data['meta']['market_date']} · {data['meta'].get('market_regime') or '-'})"]
+          for c in top5:
+              lines.append(f"{c['rank']}. {c['name']}({c['ticker']}) {c['current_price']:,}원 ({c['change_1d_pct']:+.1f}%) | {c['total_score']:.1f}점")
+          exit_path = Path("data/exit_snapshot.json")
+          if exit_path.exists():
+              ex = json.loads(exit_path.read_text(encoding="utf-8"))
+              alerts = [p for p in ex.get("positions", []) if p.get("status") != "HOLD"]
+              if alerts:
+                  lines.append("🚨 Exit 경보: " + ", ".join(f"{p['name']}({p['status']})" for p in alerts[:5]))
+          text = "\n".join(lines)
+          tg_token, tg_chat = os.getenv("TELEGRAM_BOT_TOKEN", ""), os.getenv("TELEGRAM_CHAT_ID", "")
+          if tg_token and tg_chat:
+              requests.post(f"https://api.telegram.org/bot{tg_token}/sendMessage", json={"chat_id": tg_chat, "text": text}, timeout=10)
+          dc_url = os.getenv("DISCORD_WEBHOOK_URL", "")
+          if dc_url:
+              requests.post(dc_url, json={"content": text[:1900]}, timeout=10)
+          PY
 
       - name: Upload radar snapshot artifact
         uses: actions/upload-artifact@v4
