@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -212,6 +212,9 @@ class MLModelArtifact(MLContractModel):
     oos_auc: float | None = Field(default=None, ge=0, le=1)
     ensemble_blend_weight: float = Field(default=0.0, ge=0, le=1)
     stumps: list[DecisionStump] = Field(default_factory=list)
+    # Optional JSON tree payload keeps legacy linear artifacts readable while
+    # allowing an HGB champion to survive a process restart without pickle.
+    hgb_model: dict[str, Any] | None = None
 
     @model_validator(mode="after")
     def vector_lengths_match(self) -> MLModelArtifact:

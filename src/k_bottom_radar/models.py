@@ -144,6 +144,14 @@ class DisclosureItem(ContractModel):
     url: HttpUrl | None = None
 
 
+class CandidateAIBrief(ContractModel):
+    bull_points: list[str]
+    bear_points: list[str]
+    news_summary: list[str]
+    action_plan: str
+    model_name: str = "gemini-2.5-flash"
+
+
 class PricePoint(ContractModel):
     date: str = Field(pattern=r"^\d{2}-\d{2}$")
     close: int = Field(gt=0)
@@ -185,6 +193,7 @@ class CandidateStock(ContractModel):
     rebound_signals: list[str] = Field(default_factory=list)
     quarterly_trend: list[QuarterlyFinancialPoint] = Field(default_factory=list, max_length=4)
     recent_disclosures: list[DisclosureItem] = Field(default_factory=list, max_length=5)
+    ai_brief: CandidateAIBrief | None = None
 
     @field_validator("ticker", mode="before")
     @classmethod

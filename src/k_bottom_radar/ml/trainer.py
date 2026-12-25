@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime
 import math
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 import numpy as np
 
@@ -209,6 +209,118 @@ def _date_balanced_sample_weights(
     for entry, weight in zip(rows, raw):
         totals[entry.market_date] = totals.get(entry.market_date, 0.0) + weight
     return [weight / totals[entry.market_date] for entry, weight in zip(rows, raw)]
+
+
+def _hgb_matrix(rows: Sequence[LedgerEntry]) -> np.ndarray:
+    return np.asarray(
+        [
+            [np.nan if value is None else float(value) for value in _feature_row(row.features)]
+            for row in rows
+        ],
+        dtype=float,
+    )
+
+
+def _fit_hgb_model(
+    rows: Sequence[LedgerEntry], sample_weights: Sequence[float] | None = None
+) -> Any | None:
+    labels = np.asarray(_labels(rows), dtype=int)
+    if not rows or len(np.unique(labels)) < 2:
+        return None
+    from sklearn.ensemble import HistGradientBoostingClassifier
+
+    model = HistGradientBoostingClassifier(
+        max_depth=3,
+        min_samples_leaf=30,
+        l2_regularization=10.0,
+        max_iter=80,
+        random_state=42,
+    )
+    model.fit(_hgb_matrix(rows), labels, sample_weight=sample_weights)
+    return model
+
+
+def _hgb_probabilities(model: Any, rows: Sequence[LedgerEntry]) -> np.ndarray:
+    matrix = _hgb_matrix(rows)
+    probabilities = model.predict_proba(matrix)
+    positive_index = int(np.flatnonzero(np.asarray(model.classes_) == 1)[0])
+    return np.asarray(probabilities[:, positive_index], dtype=float)
+
+
+def _serialize_hgb_model(model: Any) -> dict[str, Any]:
+    trees: list[list[list[dict[str, Any]]]] = []
+    for stage in model._predictors:
+        serialized_stage: list[list[dict[str, Any]]] = []
+        for predictor in stage:
+            serialized_stage.append([
+                {
+                    "value": float(node["value"]),
+                    "feature_idx": int(node["feature_idx"]),
+                    "num_threshold": float(node["num_threshold"]),
+                    "missing_go_to_left": bool(node["missing_go_to_left"]),
+                    "left": int(node["left"]),
+                    "right": int(node["right"]),
+                    "is_leaf": bool(node["is_leaf"]),
+                }
+                for node in predictor.nodes
+            ])
+        trees.append(serialized_stage)
+    return {
+        "baseline_prediction": float(model._baseline_prediction[0, 0]),
+        "trees": trees,
+    }
+
+
+def _serialized_hgb_probabilities(
+    payload: dict[str, Any], values: Sequence[Sequence[float | None]]
+) -> np.ndarray:
+    matrix = _to_matrix(values)
+    baseline = float(payload["baseline_prediction"])
+    output = np.empty(matrix.shape[0], dtype=float)
+    for row_index, row in enumerate(matrix):
+        raw_score = baseline
+        for stage in payload["trees"]:
+            for nodes in stage:
+                node_index = 0
+                while not bool(nodes[node_index]["is_leaf"]):
+                    node = nodes[node_index]
+                    feature_value = row[int(node["feature_idx"])]
+                    if np.isnan(feature_value):
+                        go_left = bool(node["missing_go_to_left"])
+                    else:
+                        go_left = feature_value <= float(node["num_threshold"])
+                    node_index = int(node["left"] if go_left else node["right"])
+                raw_score += float(nodes[node_index]["value"])
+        raw_score = min(35.0, max(-35.0, raw_score))
+        output[row_index] = 1.0 / (1.0 + math.exp(-raw_score))
+    return output
+
+
+def _select_hgb_inner(
+    train_rows: Sequence[LedgerEntry], actual_keys: set[tuple[object, str]]
+) -> tuple[float, float, np.ndarray, list[LedgerEntry]] | None:
+    inner_train, validation = split_walk_forward(train_rows, train_fraction=0.75)
+    if not inner_train or len(validation) < 4 or len(set(_labels(validation))) < 2:
+        return None
+    try:
+        model = _fit_hgb_model(
+            inner_train,
+            _date_balanced_sample_weights(inner_train, actual_keys),
+        )
+        if model is None:
+            return None
+        raw = _hgb_probabilities(model, validation)
+        labels = np.asarray(_labels(validation), dtype=float)
+        slope, intercept = fit_platt_calibration(raw, labels)
+        calibrated = _calibrate_probabilities(raw, slope, intercept)
+        if (
+            float(np.mean((calibrated - labels) ** 2))
+            >= float(np.mean((raw - labels) ** 2)) - 1e-12
+        ):
+            return 1.0, 0.0, raw, validation
+        return slope, intercept, calibrated, validation
+    except Exception:
+        return None
 
 
 def _binary_log_loss(labels: Sequence[int], probabilities: np.ndarray) -> float:
@@ -514,9 +626,11 @@ def _make_artifact(
     oos_auc: float | None = None,
     ensemble_blend_weight: float = 0.0,
     stumps: Sequence[DecisionStump] = (),
+    model_version: str = "ml-alpha-v4",
+    hgb_model: dict[str, Any] | None = None,
 ) -> MLModelArtifact:
     return MLModelArtifact(
-        model_version="ml-alpha-v4",
+        model_version=model_version,
         model_status=status,
         feature_names=list(FEATURE_NAMES),
         imputation_medians=fit.medians.tolist(),
@@ -537,6 +651,7 @@ def _make_artifact(
         oos_auc=oos_auc,
         ensemble_blend_weight=ensemble_blend_weight,
         stumps=list(stumps),
+        hgb_model=hgb_model,
     )
 
 
@@ -556,8 +671,11 @@ def _artifact_probabilities(
 ) -> np.ndarray:
     fit = _fit_from_artifact(artifact)
     values = [_feature_row(features, artifact.feature_names) for features in feature_vectors]
-    ensemble = StumpEnsembleFit(tuple(artifact.stumps))
-    probabilities = _blend_probabilities(fit, ensemble, values, artifact.ensemble_blend_weight)
+    if artifact.model_version == "ml-hgb-v5" and artifact.hgb_model is not None:
+        probabilities = _serialized_hgb_probabilities(artifact.hgb_model, values)
+    else:
+        ensemble = StumpEnsembleFit(tuple(artifact.stumps))
+        probabilities = _blend_probabilities(fit, ensemble, values, artifact.ensemble_blend_weight)
     return _calibrate_probabilities(
         probabilities, artifact.calibration_slope, artifact.calibration_intercept
     )
@@ -765,6 +883,33 @@ def train_and_predict(
             ensemble_blend_weight=blend_weight,
         )
     )
+    model_version = "ml-alpha-v4"
+    hgb_fit = None
+    alpha_inner_labels = np.asarray(_labels(inner_rows), dtype=float)
+    alpha_inner_brier = (
+        float(np.mean((inner_probabilities - alpha_inner_labels) ** 2))
+        if len(inner_probabilities) == len(alpha_inner_labels) and len(alpha_inner_labels)
+        else float("inf")
+    )
+    hgb_candidate = _select_hgb_inner(train_rows, actual_keys)
+    if hgb_candidate is not None:
+        hgb_slope, hgb_intercept, hgb_inner_probabilities, hgb_inner_rows = hgb_candidate
+        hgb_labels = np.asarray(_labels(hgb_inner_rows), dtype=float)
+        hgb_brier = float(np.mean((hgb_inner_probabilities - hgb_labels) ** 2))
+        if hgb_brier < alpha_inner_brier - 1e-12:
+            try:
+                hgb_fit = _fit_hgb_model(
+                    train_rows,
+                    _date_balanced_sample_weights(train_rows, actual_keys),
+                )
+            except Exception:
+                hgb_fit = None
+            if hgb_fit is not None:
+                model_version = "ml-hgb-v5"
+                blend_weight = 0.0
+                calibration_slope, calibration_intercept = hgb_slope, hgb_intercept
+                inner_probabilities, inner_rows = hgb_inner_probabilities, hgb_inner_rows
+                train_probabilities = _hgb_probabilities(hgb_fit, train_rows)
     calibrated_train_probabilities = _calibrate_probabilities(
         train_probabilities, calibration_slope, calibration_intercept
     )
@@ -775,7 +920,11 @@ def train_and_predict(
         fallback=fallback_threshold,
     )
     oos_values = [_feature_row(entry.features) for entry in oos_rows]
-    challenger_raw_probabilities = _blend_probabilities(fit, ensemble, oos_values, blend_weight)
+    challenger_raw_probabilities = (
+        _hgb_probabilities(hgb_fit, oos_rows)
+        if hgb_fit is not None
+        else _blend_probabilities(fit, ensemble, oos_values, blend_weight)
+    )
     challenger_probabilities = _calibrate_probabilities(
         challenger_raw_probabilities, calibration_slope, calibration_intercept
     )
@@ -851,6 +1000,19 @@ def train_and_predict(
             [_feature_row(entry.features) for entry in resolved],
             _labels(resolved),
         )
+        hgb_payload = None
+        if model_version == "ml-hgb-v5":
+            try:
+                final_hgb = _fit_hgb_model(
+                    resolved,
+                    _date_balanced_sample_weights(resolved, actual_keys),
+                )
+            except Exception:
+                final_hgb = hgb_fit
+            if final_hgb is None:
+                final_hgb = hgb_fit
+            if final_hgb is not None:
+                hgb_payload = _serialize_hgb_model(final_hgb)
         final_artifact = _make_artifact(
             final_fit,
             status=status,
@@ -864,8 +1026,11 @@ def train_and_predict(
             calibration_slope=calibration_slope,
             calibration_intercept=calibration_intercept,
             oos_auc=oos_auc,
-            ensemble_blend_weight=blend_weight if final_ensemble.stumps else 0.0,
-            stumps=final_ensemble.stumps,
+            ensemble_blend_weight=(blend_weight if final_ensemble.stumps else 0.0)
+            if model_version == "ml-alpha-v4" else 0.0,
+            stumps=final_ensemble.stumps if model_version == "ml-alpha-v4" else (),
+            model_version=model_version,
+            hgb_model=hgb_payload,
         )
         if promoted:
             temporary = active_path.with_name(f".{active_path.name}.tmp")

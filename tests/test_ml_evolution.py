@@ -596,3 +596,70 @@ def test_ledger_outcome_records_kospi_60d_benchmark_when_available(tmp_path: Pat
 
     assert evaluate_ledger_outcomes(path, Collector([]), as_of_date=end_day) == 1
     assert load_ledger(path)[0].benchmark_return_60d_pct == 10.0
+
+
+def test_hgb_wins_inner_brier_comparison_and_round_trips_for_predictions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    radar = RadarSnapshot.model_validate_json(RADAR_SAMPLE.read_text(encoding="utf-8"))
+    entries = [
+        _entry(
+            date(2026, 1, 1) + timedelta(days=index), f"{index:06d}",
+            outcome=index % 2 == 0, return_60=15.0 if index % 2 == 0 else -5.0,
+        )
+        for index in range(60)
+    ]
+
+    def alpha_inner(rows, **kwargs):
+        _, validation = split_walk_forward(rows, train_fraction=0.75)
+        return 1.0, 0.0, np.full(len(validation), 0.5), validation
+
+    def hgb_inner(rows, actual_keys):
+        _, validation = split_walk_forward(rows, train_fraction=0.75)
+        labels = np.asarray(trainer_module._labels(validation), dtype=float)
+        probabilities = np.where(labels > 0.5, 0.9, 0.1)
+        return 1.0, 0.0, probabilities, validation
+
+    class ConstantHGB:
+        classes_ = np.asarray([0, 1])
+
+        def predict_proba(self, values):
+            return np.tile(np.asarray([[0.3, 0.7]]), (len(values), 1))
+
+    monkeypatch.setattr(trainer_module, "select_ensemble_blend_weight", lambda *args, **kwargs: 0.0)
+    monkeypatch.setattr(trainer_module, "select_platt_calibration", alpha_inner)
+    monkeypatch.setattr(trainer_module, "_select_hgb_inner", hgb_inner)
+    monkeypatch.setattr(trainer_module, "_fit_hgb_model", lambda *args, **kwargs: ConstantHGB())
+    monkeypatch.setattr(
+        trainer_module,
+        "_serialize_hgb_model",
+        lambda model: {"baseline_prediction": float(np.log(0.7 / 0.3)), "trees": []},
+    )
+
+    model_path = tmp_path / "ml/model_active.json"
+    result = train_and_predict(entries, radar, model_path=model_path, l2_reg=1.0)
+    saved_path = model_path if model_path.exists() else model_path.with_name("model_shadow.json")
+    saved = MLModelArtifact.model_validate_json(saved_path.read_text(encoding="utf-8"))
+    assert result.meta.model_version == "ml-hgb-v5"
+    assert saved.model_version == "ml-hgb-v5"
+    assert saved.hgb_model is not None
+    assert result.validation.oos_samples > 0
+    assert result.predictions
+
+
+def test_hgb_json_tree_payload_matches_sklearn_probabilities() -> None:
+    entries = [
+        _entry(
+            date(2026, 1, 1) + timedelta(days=index), f"{index:06d}",
+            outcome=index >= 60, return_60=15.0 if index >= 60 else -5.0,
+            signal=float(index),
+        )
+        for index in range(120)
+    ]
+    model = trainer_module._fit_hgb_model(entries)
+    assert model is not None
+    serialized = trainer_module._serialize_hgb_model(model)
+    values = [trainer_module._feature_row(row.features) for row in entries]
+    expected = model.predict_proba(trainer_module._hgb_matrix(entries))[:, 1]
+    actual = trainer_module._serialized_hgb_probabilities(serialized, values)
+    assert np.allclose(actual, expected, atol=1e-12)
