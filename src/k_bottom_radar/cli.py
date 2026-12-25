@@ -13,6 +13,7 @@ from typing import Sequence
 
 from pydantic import ValidationError
 
+from .analysis.ai_brief import enrich_candidates_with_ai_brief
 from .analysis.backtest import run_backtest
 from .analysis.retrospective import analyze_retrospective, classify_reference_groups
 from .collectors.cache import JsonCache
@@ -179,7 +180,7 @@ def _build_snapshot(
     universe_count = int(bundle.get("universe_count", len(stocks)))
     if universe_count < len(stocks):
         raise ValueError("universe_count cannot be smaller than the collected stocks array")
-    return RadarSnapshot.model_validate(
+    snapshot = RadarSnapshot.model_validate(
         {
             "schema_version": "1.0.0",
             "meta": {
@@ -205,6 +206,9 @@ def _build_snapshot(
             "candidates": prepared,
         }
     )
+    if snapshot.meta.data_mode == "live":
+        enrich_candidates_with_ai_brief(snapshot.candidates)
+    return snapshot
 
 
 def run_command(

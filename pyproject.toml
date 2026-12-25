@@ -7,6 +7,7 @@ name = "k-bottom-radar"
 version = "0.1.0"
 description = "Korean equity rebound screening and snapshot analysis"
 requires-python = ">=3.12"
+dependencies = ["scikit-learn>=1.5.0"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
