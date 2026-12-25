@@ -405,11 +405,14 @@ body {
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-sm);
   overflow: hidden;
+  max-width: 100%;
 }
 
 /* Candidate Table */
 .table-wrap {
   overflow-x: auto;
+  max-width: 100%;
+  -webkit-overflow-scrolling: touch;
 }
 
 .radar-table {
@@ -1835,13 +1838,20 @@ tr.is-recommended-row {
   font-size: 13.5px;
 }
 
-@media (max-width: 1140px) {
+@media (max-width: 1360px) {
   .radar-layout {
     grid-template-columns: 1fr;
   }
   .inspector {
     position: static;
   }
+  .radar-table thead th,
+  .radar-table tbody td {
+    padding: 9px 7px;
+  }
+}
+
+@media (max-width: 1140px) {
   .funnel-grid,
   .kpi-row {
     grid-template-columns: repeat(2, minmax(0, 1fr));
