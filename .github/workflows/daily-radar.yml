@@ -519,6 +519,8 @@ jobs:
           fi
           if [ -f data/exit_snapshot.json ]; then
             cp data/exit_snapshot.json _site/data/exit_snapshot.json
+          else
+            cp data/exit_snapshot.sample.json _site/data/exit_snapshot.json
           fi
           if [ -f data/ml_snapshot.json ]; then
             cp data/ml_snapshot.json _site/data/ml_snapshot.json
