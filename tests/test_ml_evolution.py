@@ -27,6 +27,8 @@ from k_bottom_radar.ml.trainer import (
     fit_logistic_regression,
     fit_platt_calibration,
     fit_residual_stumps,
+    _date_balanced_sample_weights,
+    _labels,
     select_best_l2_reg,
     select_ensemble_blend_weight,
     select_platt_calibration,
@@ -310,7 +312,7 @@ def test_select_best_l2_reg_uses_only_inner_train_split_and_brier_then_logloss(m
 
     inner_train, validation = split_walk_forward(entries, train_fraction=0.75)
     assert selected == 3.0
-    assert len(observed) == 6
+    assert len(observed) == 7
     assert {size for size, _ in observed} == {len(inner_train)}
     assert all(size < len(entries) for size, _ in observed)
     assert len(validation) > 0
@@ -467,7 +469,7 @@ def test_walk_forward_challenger_promotes_when_it_matches_rule_baseline(tmp_path
     assert all(0 <= prediction.win_prob_60d_pct <= 100 for prediction in result.predictions)
     assert result.validation.ensemble_blend_weight in (0.0, 0.2, 0.35)
     saved = MLModelArtifact.model_validate_json(model_path.read_text(encoding="utf-8"))
-    assert saved.model_version == "ml-lowzone-v3"
+    assert saved.model_version == "ml-alpha-v4"
     assert saved.calibration_slope > 0
     assert 0.20 <= saved.decision_threshold <= 0.70
     assert saved.oos_auc == result.validation.oos_auc
@@ -539,3 +541,58 @@ def test_cli_track_train_and_validate_ml_round_trip(tmp_path: Path, capsys: pyte
     assert cli.main(["validate-ml", "--input", str(output_path)]) == 0
     assert MLSnapshot.model_validate_json(output_path.read_text(encoding="utf-8"))
     assert "ML snapshot valid" in capsys.readouterr().out
+
+
+def test_alpha_labels_use_benchmark_or_same_date_median_and_keep_old_rows_compatible() -> None:
+    day = date(2026, 1, 5)
+    rows = [
+        _entry(day, f"{index:06d}", outcome=False, return_60=float(index - 10))
+        for index in range(20)
+    ]
+    assert sum(_labels(rows)) == 10
+
+    benchmark_row = _entry(day, "900001", outcome=True, return_60=10.0).model_copy(
+        update={"benchmark_return_60d_pct": 10.0}
+    )
+    above_benchmark = benchmark_row.model_copy(update={"return_60d_pct": 10.1})
+    assert _labels([benchmark_row, above_benchmark]) == [0, 1]
+    legacy = benchmark_row.model_dump()
+    legacy.pop("benchmark_return_60d_pct")
+    assert LedgerEntry.model_validate(legacy).benchmark_return_60d_pct is None
+
+
+def test_date_balanced_weights_keep_live_twice_bootstrap_with_equal_day_mass() -> None:
+    day1, day2 = date(2026, 1, 5), date(2026, 1, 6)
+    rows = [
+        _entry(day1, "000001", data_mode="live"),
+        _entry(day1, "000002", data_mode="sample"),
+        _entry(day1, "000003", data_mode="sample"),
+        _entry(day2, "000004", data_mode="live"),
+    ]
+    actual_keys = {(row.market_date, row.ticker) for row in rows if row.data_mode == "live"}
+    weights = _date_balanced_sample_weights(rows, actual_keys)
+    assert sum(weights[:3]) == pytest.approx(weights[3])
+    assert weights[0] == pytest.approx(2 * weights[1])
+
+
+def test_ledger_outcome_records_kospi_60d_benchmark_when_available(tmp_path: Path) -> None:
+    day = date(2026, 1, 5)
+    end_day = day + timedelta(days=84)
+    entry = _entry(day, "000001", outcome=False, return_60=5.0).model_copy(update={
+        "return_20d_pct": 2.0,
+        "evaluated_20d_at": day + timedelta(days=28),
+        "evaluated_60d_at": end_day,
+    })
+    path = tmp_path / "ledger.jsonl"
+    upsert_ledger_entries(path, [entry])
+
+    class Collector(FakeDailyCollector):
+        def get_index_daily_market_data(self, market, start_date, end_date):
+            assert market == "KOSPI"
+            return [
+                {"date": day.isoformat(), "close": 100},
+                {"date": end_day.isoformat(), "close": 110},
+            ]
+
+    assert evaluate_ledger_outcomes(path, Collector([]), as_of_date=end_day) == 1
+    assert load_ledger(path)[0].benchmark_return_60d_pct == 10.0

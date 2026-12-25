@@ -10,6 +10,9 @@ from pydantic import ValidationError
 from k_bottom_radar.analysis.t0_pattern import (
     _case_record,
     _daily,
+    _groups_as_of,
+    _index_maps,
+    _score_details,
     build_t0_phase_metrics,
     build_t0_pattern_snapshot,
     run_t0_walk_forward_backtest,
@@ -212,3 +215,28 @@ def test_t0_zero_ohlc_is_normalized_and_nonpositive_rounded_case_is_skipped() ->
         "sector": "전자", "naver_url": "https://stock.naver.com/domestic/stock/000001/price",
     }
     assert _case_record(state, len(case_bars) - 1, {}) is None
+
+
+def test_t0_groups_use_post_low_rally_and_expand_unresolved_controls() -> None:
+    bundle = _bundle()
+    indexes = _index_maps(bundle["t0_index_histories"])
+    winners, controls = _groups_as_of(
+        bundle["t0_entries"], None, indexes,
+        RadarConfig(min_market_cap_eok=800, min_avg_value_20d_eok=5),
+    )
+    assert any(row["ticker"] == "000001" for row in winners)
+    assert all(row["peak_gain_from_t0_pct"] >= 50 for row in winners)
+    assert any(row["ticker"] == "000002" for row in controls)
+
+
+def test_t0_match_score_prefers_near_low_low_range_and_penalizes_deep_drawdown() -> None:
+    def score(low_distance: float, avg_range: float, high_distance: float = -20.0) -> float:
+        return _score_details({
+            "dist_from_52w_low_pct": low_distance,
+            "dist_from_52w_high_pct": high_distance,
+            "avg_range_20d_pct": avg_range,
+        }, None, flow_available=False)[0]
+
+    assert score(10, 3.0) > score(25, 3.0)
+    assert score(10, 3.0) > score(10, 5.0)
+    assert score(10, 3.0, -60.0) == score(10, 3.0, -20.0) - 5.0

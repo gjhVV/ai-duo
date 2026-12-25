@@ -26,7 +26,7 @@ from ..models import RadarSnapshot
 from .ledger import compute_ledger_stats
 
 
-L2_REG_GRID = (0.5, 1.0, 3.0, 10.0, 30.0, 100.0)
+L2_REG_GRID = (0.5, 1.0, 3.0, 10.0, 30.0, 100.0, 300.0)
 DEFAULT_L2_REG = 1.0
 
 
@@ -170,10 +170,45 @@ def _feature_row(
 
 
 def _label(entry: LedgerEntry) -> int:
+    if entry.benchmark_return_60d_pct is not None and entry.return_60d_pct is not None:
+        return int(entry.return_60d_pct > entry.benchmark_return_60d_pct)
     return int(
         entry.hit_tp1_60d is True
         or (entry.return_60d_pct is not None and entry.return_60d_pct >= 10.0)
     )
+
+
+def _labels(entries: Sequence[LedgerEntry]) -> list[int]:
+    """Build Alpha labels, using same-date median returns for legacy rows."""
+    by_day: dict[object, list[float]] = {}
+    for entry in entries:
+        if entry.return_60d_pct is not None:
+            by_day.setdefault(entry.market_date, []).append(float(entry.return_60d_pct))
+    medians = {
+        day: float(np.median(values))
+        for day, values in by_day.items()
+        if len(values) >= 20
+    }
+    labels: list[int] = []
+    for entry in entries:
+        if entry.benchmark_return_60d_pct is not None and entry.return_60d_pct is not None:
+            labels.append(int(entry.return_60d_pct > entry.benchmark_return_60d_pct))
+        elif entry.market_date in medians and entry.return_60d_pct is not None:
+            labels.append(int(entry.return_60d_pct > medians[entry.market_date]))
+        else:
+            labels.append(_label(entry))
+    return labels
+
+
+def _date_balanced_sample_weights(
+    rows: Sequence[LedgerEntry], actual_keys: set[tuple[object, str]],
+) -> list[float]:
+    """Give each market date equal total mass while retaining live's 2x weight."""
+    raw = [2.0 if (entry.market_date, entry.ticker) in actual_keys else 1.0 for entry in rows]
+    totals: dict[object, float] = {}
+    for entry, weight in zip(rows, raw):
+        totals[entry.market_date] = totals.get(entry.market_date, 0.0) + weight
+    return [weight / totals[entry.market_date] for entry, weight in zip(rows, raw)]
 
 
 def _binary_log_loss(labels: Sequence[int], probabilities: np.ndarray) -> float:
@@ -342,12 +377,12 @@ def select_platt_calibration(
 ) -> tuple[float, float, np.ndarray, list[LedgerEntry]]:
     """Fit calibration on the chronological inner validation rows only."""
     inner_train, validation = split_walk_forward(train_rows, train_fraction=0.75)
-    if len(validation) < 4 or len({_label(row) for row in inner_train}) < 2:
+    if len(validation) < 4 or len(set(_labels(inner_train))) < 2:
         return 1.0, 0.0, np.asarray([], dtype=float), validation
     train_values = [_feature_row(row.features) for row in inner_train]
-    train_labels = [_label(row) for row in inner_train]
+    train_labels = _labels(inner_train)
     validation_values = [_feature_row(row.features) for row in validation]
-    validation_labels = [_label(row) for row in validation]
+    validation_labels = _labels(validation)
     fit = fit_logistic_regression(train_values, train_labels, l2_reg=l2_reg)
     ensemble = fit_residual_stumps(fit, train_values, train_labels)
     raw = _blend_probabilities(fit, ensemble, validation_values, ensemble_blend_weight)
@@ -369,7 +404,7 @@ def _inner_decision_threshold(
     values = np.asarray(probabilities, dtype=float)
     if len(values) < 10 or len(values) != len(validation_rows) or not np.isfinite(values).all():
         return min(0.70, max(0.20, fallback))
-    labels = np.asarray([_label(row) for row in validation_rows], dtype=float)
+    labels = np.asarray(_labels(validation_rows), dtype=float)
     returns = np.asarray([float(row.return_60d_pct or 0.0) for row in validation_rows], dtype=float)
     candidates = {0.20, 0.35, 0.50, 0.60, 0.70}
     candidates.update(float(np.quantile(values, q)) for q in (0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80))
@@ -398,9 +433,9 @@ def select_ensemble_blend_weight(
     if not inner_train or not validation:
         return 0.0
     train_values = [_feature_row(entry.features) for entry in inner_train]
-    train_labels = [_label(entry) for entry in inner_train]
+    train_labels = _labels(inner_train)
     validation_values = [_feature_row(entry.features) for entry in validation]
-    validation_labels = [_label(entry) for entry in validation]
+    validation_labels = _labels(validation)
     fit = fit_logistic_regression(train_values, train_labels, l2_reg=l2_reg)
     ensemble = fit_residual_stumps(fit, train_values, train_labels)
     baseline = fit.predict_proba(validation_values)
@@ -433,17 +468,17 @@ def select_best_l2_reg(
 ) -> float:
     """Choose L2 from a chronological validation split inside training rows only."""
     inner_train, validation = split_walk_forward(train_rows, train_fraction=0.75)
-    validation_labels = [_label(entry) for entry in validation]
+    validation_labels = _labels(validation)
     if (
         not inner_train
         or not validation
         or len(set(validation_labels)) < 2
-        or len({_label(entry) for entry in inner_train}) < 2
+        or len(set(_labels(inner_train))) < 2
     ):
         return default
 
     train_values = [_feature_row(entry.features) for entry in inner_train]
-    train_labels = [_label(entry) for entry in inner_train]
+    train_labels = _labels(inner_train)
     validation_values = [_feature_row(entry.features) for entry in validation]
     results: list[tuple[float, float, int, float]] = []
     for grid_index, candidate in enumerate(candidates):
@@ -481,7 +516,7 @@ def _make_artifact(
     stumps: Sequence[DecisionStump] = (),
 ) -> MLModelArtifact:
     return MLModelArtifact(
-        model_version="ml-lowzone-v3",
+        model_version="ml-alpha-v4",
         model_status=status,
         feature_names=list(FEATURE_NAMES),
         imputation_medians=fit.medians.tolist(),
@@ -534,7 +569,7 @@ def _metric_summary(
     *,
     threshold: float = 0.5,
 ) -> tuple[float, float, float, float, float]:
-    labels = np.asarray([_label(entry) for entry in entries], dtype=float)
+    labels = np.asarray(_labels(entries), dtype=float)
     returns = np.asarray([float(entry.return_60d_pct or 0.0) for entry in entries], dtype=float)
     selected = probabilities >= threshold
     if selected.any():
@@ -698,7 +733,7 @@ def train_and_predict(
                 "generated_at": now, "market_date": current_snapshot.meta.market_date,
                 "data_mode": current_snapshot.meta.data_mode,
                 "model_status": "ACTIVE" if champion else "SHADOW",
-                "model_version": champion.model_version if champion else "ml-lowzone-v3",
+                "model_version": champion.model_version if champion else "ml-alpha-v4",
                 "last_trained_at": champion.trained_at if champion else None,
                 "promotion_verdict": "INSUFFICIENT_DATA",
                 "promotion_reason": reason,
@@ -715,12 +750,12 @@ def train_and_predict(
     blend_weight = select_ensemble_blend_weight(train_rows, l2_reg=selected_l2_reg)
     fit = fit_logistic_regression(
         [_feature_row(entry.features) for entry in train_rows],
-        [_label(entry) for entry in train_rows],
-        [2.0 if (entry.market_date, entry.ticker) in actual_keys else 1.0 for entry in train_rows],
+        _labels(train_rows),
+        _date_balanced_sample_weights(train_rows, actual_keys),
         l2_reg=selected_l2_reg,
     )
     train_values = [_feature_row(entry.features) for entry in train_rows]
-    train_labels = [_label(entry) for entry in train_rows]
+    train_labels = _labels(train_rows)
     ensemble = fit_residual_stumps(fit, train_values, train_labels)
     train_probabilities = _blend_probabilities(fit, ensemble, train_values, blend_weight)
     calibration_slope, calibration_intercept, inner_probabilities, inner_rows = (
@@ -744,7 +779,7 @@ def train_and_predict(
     challenger_probabilities = _calibrate_probabilities(
         challenger_raw_probabilities, calibration_slope, calibration_intercept
     )
-    oos_auc = compute_roc_auc([_label(entry) for entry in oos_rows], challenger_probabilities)
+    oos_auc = compute_roc_auc(_labels(oos_rows), challenger_probabilities)
     ml_hit, rule_hit, ml_return, rule_return, brier = _metric_summary(
         oos_rows, challenger_probabilities, threshold=decision_threshold
     )
@@ -807,14 +842,14 @@ def train_and_predict(
     if promoted or champion is None:
         final_fit = fit_logistic_regression(
             [_feature_row(entry.features) for entry in resolved],
-            [_label(entry) for entry in resolved],
-            [2.0 if (entry.market_date, entry.ticker) in actual_keys else 1.0 for entry in resolved],
+            _labels(resolved),
+            _date_balanced_sample_weights(resolved, actual_keys),
             l2_reg=selected_l2_reg,
         )
         final_ensemble = fit_residual_stumps(
             final_fit,
             [_feature_row(entry.features) for entry in resolved],
-            [_label(entry) for entry in resolved],
+            _labels(resolved),
         )
         final_artifact = _make_artifact(
             final_fit,
@@ -849,7 +884,7 @@ def train_and_predict(
             "market_date": current_snapshot.meta.market_date,
             "data_mode": current_snapshot.meta.data_mode,
             "model_status": status,
-            "model_version": final_artifact.model_version if final_artifact else "ml-lowzone-v3",
+            "model_version": final_artifact.model_version if final_artifact else "ml-alpha-v4",
             "last_trained_at": final_artifact.trained_at if final_artifact else now,
             "promotion_verdict": verdict,
             "promotion_reason": reason,

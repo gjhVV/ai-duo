@@ -425,6 +425,12 @@ def _case_record(state: Mapping[str, Any], as_of_index: int, index_histories: Ma
     current_price = int(round(current_close))
     if current_close <= 0 or current_price <= 0:
         return None
+    peak_end = min(as_of_index + 1, t0_index + 253)
+    post_t0 = bars[t0_index + 1:peak_end]
+    peak_gain = (
+        (max(_num(row.get("high")) for row in post_t0) / t0_price - 1) * 100
+        if len(post_t0) >= 20 else 0.0
+    )
     future60 = t0_index + 60
     return60 = None
     if future60 < len(bars):
@@ -451,6 +457,7 @@ def _case_record(state: Mapping[str, Any], as_of_index: int, index_histories: Ma
         "t0_price": t0_price,
         "current_price": current_price,
         "gain_from_t0_pct": (current_price / t0_price - 1) * 100,
+        "peak_gain_from_t0_pct": peak_gain,
         "return_60d_from_t0_pct": return60,
         "days_to_ma20": int(metrics["launch_days_to_ma20"]) if metrics["launch_days_to_ma20"] is not None else None,
         "launch_smart_flow_mcap_pct": metrics["launch_smart_flow_mcap_pct"] or 0.0,
@@ -484,14 +491,20 @@ def _groups_as_of(
         state = _state_at(entry, end_index, indexes_asof)
         if state is None or not evaluate_stage1(state, config).passed:
             continue
-        low_distance = _num(state.get("dist_from_52w_low_pct"), float("nan"))
-        high_distance = _num(state.get("dist_from_52w_high_pct"), float("nan"))
         case = _case_record(state, end_index, indexes_asof)
         if case is None:
             continue
-        if high_distance >= -5.0 and low_distance >= 50.0:
+        peak_gain = _num(case.get("peak_gain_from_t0_pct"))
+        if peak_gain >= 50.0:
             winners.append(case)
-        elif case["return_60d_from_t0_pct"] is not None and case["return_60d_from_t0_pct"] < 10.0:
+        elif (
+            case["return_60d_from_t0_pct"] is not None
+            and case["return_60d_from_t0_pct"] < 10.0
+        ) or (
+            case["return_60d_from_t0_pct"] is None
+            and _num(case.get("gain_from_t0_pct")) < 10.0
+            and peak_gain < 20.0
+        ):
             controls.append(case)
     return winners, controls
 
@@ -543,22 +556,22 @@ def _score_details(
     *, flow_available: bool = True,
 ) -> tuple[float, list[str]]:
     low_distance = _num(stock.get("dist_from_52w_low_pct"))
-    if 5 <= low_distance <= 25:
+    if 2 <= low_distance <= 15:
         low_score = 12.0
-    elif 2 <= low_distance < 5:
-        low_score = 12.0 * (low_distance - 2) / 3
-    elif 25 < low_distance <= 35:
-        low_score = 12.0 * (35 - low_distance) / 10
+    elif 15 < low_distance <= 35:
+        low_score = 12.0 * (35 - low_distance) / 20
     else:
         low_score = 0.0
     dryup_value = stock.get("vol_dryup_10_60_ratio")
     dryup = _num(dryup_value, 9.0) if dryup_value is not None else 9.0
     dryup_score = 10.0 if dryup <= 0.85 else max(0.0, 10.0 * (1.2 - dryup) / 0.35)
     avg_range = _num(stock.get("avg_range_20d_pct"))
-    if winner_range_median is None or avg_range <= 0:
-        range_score = 4.0 if winner_range_median is None else 0.0
+    if avg_range <= 0:
+        range_score = 0.0
+    elif avg_range <= 3.5:
+        range_score = 8.0
     else:
-        range_score = max(0.0, 8.0 * (1 - abs(avg_range - winner_range_median) / max(winner_range_median, 0.1)))
+        range_score = max(0.0, 8.0 * (1 - (avg_range - 3.5) / 6.5))
     compression = low_score + dryup_score + range_score
 
     ma20 = _num(stock.get("ma20"))
@@ -605,7 +618,8 @@ def _score_details(
     catalyst = (8.0 if earnings else 0.0) + (7.0 if leader_high and catchup_gap > 0 else 0.0)
     raw_score = compression + launch + (flow_score if flow_available else 0.0) + catalyst
     max_available = 100.0 if flow_available else 75.0
-    score = round(min(100.0, max(0.0, raw_score / max_available * 100)), 1)
+    drawdown_penalty = 5.0 if _num(stock.get("dist_from_52w_high_pct")) < -55.0 else 0.0
+    score = round(min(100.0, max(0.0, raw_score / max_available * 100 - drawdown_penalty)), 1)
     signals: list[str] = []
     if dryup <= 0.85:
         signals.append(f"거래량 응축 {dryup:.2f}x")
@@ -627,6 +641,8 @@ def _score_details(
         signals.append("영업이익 흑자·턴어라운드")
     if leader_high and catchup_gap > 0:
         signals.append("업종 대장주 신고가 선행")
+    if drawdown_penalty:
+        signals.append("52주 고점 대비 -55% 초과 낙폭 감점")
     return score, signals
 
 

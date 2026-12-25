@@ -11,11 +11,12 @@ import pytest
 
 from k_bottom_radar import cli
 from k_bottom_radar.config import RadarConfig
-from k_bottom_radar.ml.bootstrap import run_ml_bootstrap
+from k_bottom_radar.ml.bootstrap import _industry_name, run_ml_bootstrap
 from k_bottom_radar.ml.ledger import load_ledger, upsert_ledger_entries
 from k_bottom_radar.ml.trainer import train_and_predict
 from k_bottom_radar.ml_models import FEATURE_NAMES, LedgerEntry, MLFeatureVector, MLModelArtifact
 from k_bottom_radar.models import RadarSnapshot
+from k_bottom_radar.collectors.naver import WICS_UPJONG_NAMES
 import k_bottom_radar.ml.bootstrap as bootstrap_module
 
 
@@ -335,6 +336,12 @@ def _entry(day: date, ticker: str, *, positive: bool, return60: float) -> Ledger
         min_return_60d_pct=-5,
         hit_tp1_60d=positive,
     )
+
+
+def test_bootstrap_wics_fallback_covers_standard_code_range() -> None:
+    assert all(str(code) in WICS_UPJONG_NAMES for code in range(261, 340))
+    assert _industry_name("0278", {}) == "반도체와반도체장비"
+    assert _industry_name("0324", {}) == "상업서비스와공급품"
 
 
 def test_bootstrap_replay_masks_fundamentals_scores_future_and_is_idempotent(
