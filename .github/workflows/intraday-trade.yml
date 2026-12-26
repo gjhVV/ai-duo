@@ -69,11 +69,15 @@ jobs:
           INPUT_EXECUTE: ${{ inputs.execute }}
           INPUT_FORCE: ${{ inputs.force }}
         run: |
+          EXIT_INPUT="data/exit_snapshot.json"
+          if [ ! -f "$EXIT_INPUT" ]; then
+            EXIT_INPUT="data/exit_snapshot.sample.json"
+          fi
           ARGS=(
             "--radar" "data/radar_snapshot.json"
             "--ml" "data/ml_snapshot.json"
-            "--exit" "data/exit_snapshot.json"
-            "--trades-log" "data/history/vts_trades.jsonl"
+            "--exit" "$EXIT_INPUT"
+            "--trades" "data/history/vts_trades.jsonl"
           )
           if [ "${INPUT_EXECUTE:-false}" = "true" ] || [ "${{ vars.ENABLE_VTS_TRADING }}" = "true" ]; then
             ARGS+=("--execute")
