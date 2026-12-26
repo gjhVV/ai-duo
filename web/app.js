@@ -104,6 +104,7 @@
     mlBrierPill: document.getElementById("ml-brier-pill"),
     mlFeaturesTbody: document.getElementById("ml-features-tbody"),
     mlPredictionsPanel: document.getElementById("ml-predictions-panel"),
+    researchJournalTbody: document.getElementById("research-journal-tbody"),
     t0StatusBar: document.getElementById("t0-status-bar"),
     t0MatchedCountPill: document.getElementById("t0-matched-count-pill"),
     t0MatchedTbody: document.getElementById("t0-matched-tbody"),
@@ -2375,6 +2376,40 @@
         }
       </div>
     `;
+    renderResearchJournal();
+  }
+
+  async function renderResearchJournal() {
+    if (!els.researchJournalTbody) return;
+    let rows = [];
+    for (const url of ["./data/research_snapshot.json", "../data/research_snapshot.json"]) {
+      try {
+        const res = await fetch(url, { cache: "no-store" });
+        if (res.ok) {
+          const data = await res.json();
+          if (data && Array.isArray(data.entries)) {
+            rows = data.entries.slice(0, 10);
+            break;
+          }
+        }
+      } catch (_) {}
+    }
+    els.researchJournalTbody.innerHTML = rows.length
+      ? rows
+          .map(
+            (r) => `
+              <tr>
+                <td><strong>${escapeHtml(r.market_date || "-")}</strong> <span class="stock-sub mono">${escapeHtml(r.cycle_type || "")}</span></td>
+                <td>${escapeHtml(r.market_regime || "-")}</td>
+                <td>${escapeHtml(r.ml_model_version || "-")} <span class="stock-sub mono">${escapeHtml(r.ml_status || "")}</span></td>
+                <td class="align-right mono">${r.ml_oos_auc != null ? Number(r.ml_oos_auc).toFixed(3) : "-"} / ${r.ml_brier != null ? Number(r.ml_brier).toFixed(3) : "-"}</td>
+                <td class="align-right mono">${r.t0_alpha_60d_pct != null ? formatSignedPct(r.t0_alpha_60d_pct, 1) : "-"}</td>
+                <td class="align-right mono">${r.peak_artistic_net_pct != null ? formatSignedPct(r.peak_artistic_net_pct, 1) : "-"}</td>
+              </tr>
+            `
+          )
+          .join("")
+      : `<tr><td colspan="6" class="empty-state">첫 장 마감/주말 연구 사이클 완료 후 자동 연구 일지가 누적됩니다.</td></tr>`;
   }
 
   function pullbackTierInfo(tier) {

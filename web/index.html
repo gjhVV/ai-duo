@@ -681,6 +681,30 @@
 
           <aside id="ml-predictions-panel" class="sheet inspector" aria-label="ML 후보별 60일 상승 확률 예측"></aside>
         </div>
+
+        <div class="sheet" style="margin-top: 16px;">
+          <div class="retro-header">
+            <div>
+              <h2>🧪 자동 연구 일지 &amp; 자가진화 기록 (장 마감 후 · 주말/휴장일)</h2>
+              <p>장중에는 연구를 자동 차단하고 VTS 매매 감시만 실행하며, 장외·주말 연구 사이클의 전략 검증·ML 진화 기록을 누적합니다.</p>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="radar-table" aria-label="자동 연구 일지">
+              <thead>
+                <tr>
+                  <th>날짜 / 구분</th>
+                  <th>국면</th>
+                  <th>ML 모델 / 상태</th>
+                  <th class="align-right">OOS AUC / Brier</th>
+                  <th class="align-right">T0 60D 알파</th>
+                  <th class="align-right">예술적 매도 순수익</th>
+                </tr>
+              </thead>
+              <tbody id="research-journal-tbody"></tbody>
+            </table>
+          </div>
+        </div>
       </section>
 
       <!-- TAB 5: Strategy Rubric -->
