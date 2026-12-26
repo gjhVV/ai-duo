@@ -86,17 +86,20 @@ def test_vts_place_order_uses_only_mock_vts_cash_order_endpoint() -> None:
         def post(self, url, **kwargs):
             self.calls.append((url, kwargs))
             if url.endswith("/oauth2/tokenP"):
-                return Response({"access_token": "private-token-value"})
+                return Response({"access_token": "private-token-value", "expires_in": 3600})
             return Response({"rt_cd": "0", "output": {"ODNO": "mock-order-1"}})
 
     session = OrderSession()
     collector = KISCollector.from_env(environ=ENV, session=session)
     result = collector.place_order("000001", "BUY", 10, 1000)
     assert result == {"status": "SUBMITTED", "order_no": "mock-order-1"}
+    collector.place_order("000002", "SELL", 3, 2000)
     order_url, order_request = session.calls[-1]
     assert order_url.endswith("/uapi/domestic-stock/v1/trading/order-cash")
-    assert order_request["headers"]["tr_id"] == "VTTC0802U"
-    assert order_request["json"]["ORD_QTY"] == "10"
+    assert order_request["headers"]["tr_id"] == "VTTC0801U"
+    assert order_request["json"]["ORD_QTY"] == "3"
+    assert sum(url.endswith("/oauth2/tokenP") for url, _ in session.calls) == 1
+    assert sum(url.endswith("/uapi/domestic-stock/v1/trading/order-cash") for url, _ in session.calls) == 2
     assert all("/uapi/domestic-stock/v1/trading/order-cash" in url or url.endswith("/oauth2/tokenP") for url, _ in session.calls)
 
 
