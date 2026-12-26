@@ -1,0 +1,95 @@
+name: Weekend & Holiday Auto Research
+
+on:
+  schedule:
+    # 토·일 한국시간 09:00 / 18:00 (UTC 00:00, 09:00 토·일) 자동 연구 루프
+    - cron: "0 0,9 * * 6,0"
+  workflow_dispatch:
+    inputs:
+      refresh_bootstrap:
+        description: "저가권 전수 부트스트랩 원장까지 재수집할지 여부"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: "weekend-research"
+  cancel-in-progress: false
+
+jobs:
+  research-loop:
+    name: Closed-Loop Research, Backtest & ML Evolution
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install -e .
+
+      - name: Restore market data cache
+        uses: actions/cache@v4
+        with:
+          path: data/cache
+          key: radar-cache-${{ github.run_id }}
+          restore-keys: |
+            radar-cache-
+
+      - name: Run full research & training cycle (blocked if KRX market open)
+        env:
+          OPENDART_API_KEY: ${{ secrets.OPENDART_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          INPUT_REFRESH_BOOTSTRAP: ${{ inputs.refresh_bootstrap }}
+        run: |
+          python -m k_bottom_radar run --live \
+            --output data/radar_snapshot.json \
+            --lookup-output data/stock_lookup.json \
+            --pullback-output data/pullback_snapshot.json \
+            --t0-output data/t0_pattern_snapshot.json \
+            --peak-output data/peak_exit_snapshot.json
+          if [ "${INPUT_REFRESH_BOOTSTRAP:-false}" = "true" ]; then
+            python -m k_bottom_radar ml-bootstrap \
+              --output data/history/bootstrap_ledger.jsonl \
+              --max-stocks 0 --workers 12 --min-score 0 --top-per-offset 0 \
+              --low-zone-all --reset \
+              --summary-output data/history/low_zone_backtest_summary.json \
+              --cache-dir data/cache
+          fi
+          python -m k_bottom_radar research-cycle \
+            --cycle-type weekend \
+            --radar data/radar_snapshot.json \
+            --t0 data/t0_pattern_snapshot.json \
+            --peak data/peak_exit_snapshot.json \
+            --ledger data/history/picks_ledger.jsonl \
+            --bootstrap-ledger data/history/bootstrap_ledger.jsonl \
+            --model data/ml/model_active.json \
+            --ml-output data/ml_snapshot.json \
+            --journal data/history/research_journal.jsonl \
+            --snapshot-output data/research_snapshot.json
+
+      - name: Persist research journal & evolved ML model
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for f in data/history/picks_ledger.jsonl data/history/bootstrap_ledger.jsonl data/history/research_journal.jsonl data/ml/model_active.json; do
+            if [ -f "$f" ]; then git add "$f"; fi
+          done
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(research): weekend closed-loop research & ML update [skip ci]"
+            git pull --rebase origin main || true
+            git push origin HEAD:main
+          fi

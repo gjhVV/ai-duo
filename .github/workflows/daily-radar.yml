@@ -181,6 +181,23 @@ jobs:
             --model data/ml/model_active.json \
             --output data/ml_snapshot.json
           python -m k_bottom_radar validate-ml --input data/ml_snapshot.json
+          RC_ARGS=(
+            "--cycle-type" "post_close"
+            "--radar" "data/radar_snapshot.json"
+            "--t0" "data/t0_pattern_snapshot.json"
+            "--peak" "data/peak_exit_snapshot.json"
+            "--ledger" "data/history/picks_ledger.jsonl"
+            "--bootstrap-ledger" "data/history/bootstrap_ledger.jsonl"
+            "--model" "data/ml/model_active.json"
+            "--ml-output" "data/ml_snapshot.json"
+            "--journal" "data/history/research_journal.jsonl"
+            "--snapshot-output" "data/research_snapshot.json"
+            "--skip-train"
+          )
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            RC_ARGS+=("--force")
+          fi
+          python -m k_bottom_radar research-cycle "${RC_ARGS[@]}"
 
       - name: Run Pipeline Health Check
         run: |
@@ -196,6 +213,9 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           if [ -f data/history/picks_ledger.jsonl ]; then
             git add data/history/picks_ledger.jsonl
+          fi
+          if [ -f data/history/research_journal.jsonl ]; then
+            git add data/history/research_journal.jsonl
           fi
           if [ -f data/ml/model_active.json ]; then
             git add data/ml/model_active.json
@@ -559,6 +579,9 @@ jobs:
           fi
           if [ -f data/pipeline_health.json ]; then
             cp data/pipeline_health.json _site/data/pipeline_health.json
+          fi
+          if [ -f data/research_snapshot.json ]; then
+            cp data/research_snapshot.json _site/data/research_snapshot.json
           fi
 
       - name: Upload Pages artifact
