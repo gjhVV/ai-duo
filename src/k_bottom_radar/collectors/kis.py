@@ -1,7 +1,7 @@
-"""Read-only Korea Investment & Securities balance synchronization.
+"""KIS balance sync plus an explicit VTS-only domestic cash order endpoint.
 
-This module intentionally exposes only token issuance and balance inquiry.
-It contains no order URL, order TR identifier, or order submission method.
+The order method hard-blocks REAL accounts and is only called by the guarded
+intraday trader after its explicit execute flag and market-hours checks.
 """
 
 from __future__ import annotations
@@ -22,6 +22,9 @@ TOKEN_PATH = "/oauth2/tokenP"
 BALANCE_PATH = "/uapi/domestic-stock/v1/trading/inquire-balance"
 REAL_BALANCE_TR = "TTTC8434R"
 VTS_BALANCE_TR = "VTTC8434R"
+ORDER_PATH = "/uapi/domestic-stock/v1/trading/order-cash"
+VTS_BUY_ORDER_TR = "VTTC0802U"
+VTS_SELL_ORDER_TR = "VTTC0801U"
 REAL_CONFIRMATION = "YES_I_UNDERSTAND"
 
 
@@ -189,6 +192,48 @@ class KISCollector:
                 }
             )
         return holdings
+
+    def place_order(
+        self, ticker: str, side: str, quantity: int, price: int
+    ) -> dict[str, Any]:
+        """Submit one limit order through the VTS cash-order endpoint only."""
+        if self.environment == "REAL":
+            raise RuntimeError("REAL account auto-trading is hard-blocked")
+        if self.environment != "VTS":
+            raise RuntimeError("KIS cash orders are only available in VTS")
+        normalized_side = str(side).upper()
+        if normalized_side not in {"BUY", "SELL"}:
+            raise ValueError("side must be BUY or SELL")
+        normalized_ticker = normalize_ticker_code(ticker)
+        if not isinstance(normalized_ticker, str) or len(normalized_ticker) != 6 or not normalized_ticker.isalnum():
+            raise ValueError("ticker must be a six-character KRX code")
+        if quantity < 1 or price < 1:
+            raise ValueError("quantity and limit price must be positive")
+        payload = self._request_json(
+            "post",
+            f"{self.base_url}{ORDER_PATH}",
+            json={
+                "CANO": self.cano,
+                "ACNT_PRDT_CD": self.product_code,
+                "PDNO": normalized_ticker,
+                "ORD_DVSN": "00",
+                "ORD_QTY": str(quantity),
+                "ORD_UNPR": str(price),
+            },
+            headers={
+                "content-type": "application/json; charset=utf-8",
+                "authorization": f"Bearer {self._access_token()}",
+                "appkey": self.app_key,
+                "appsecret": self.app_secret,
+                "tr_id": VTS_BUY_ORDER_TR if normalized_side == "BUY" else VTS_SELL_ORDER_TR,
+                "custtype": "P",
+            },
+        )
+        if str(payload.get("rt_cd", "0")) != "0":
+            raise RuntimeError("KIS VTS order submission failed")
+        output = payload.get("output", {})
+        order_no = output.get("ODNO") if isinstance(output, Mapping) else None
+        return {"status": "SUBMITTED", "order_no": str(order_no) if order_no else None}
 
 
 def sync_watchlist(

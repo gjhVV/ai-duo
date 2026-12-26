@@ -78,6 +78,28 @@ def test_kis_read_only_endpoints_retries_opsq0008_once() -> None:
     assert "order" not in " ".join(urls).lower()
 
 
+def test_vts_place_order_uses_only_mock_vts_cash_order_endpoint() -> None:
+    class OrderSession:
+        def __init__(self):
+            self.calls = []
+
+        def post(self, url, **kwargs):
+            self.calls.append((url, kwargs))
+            if url.endswith("/oauth2/tokenP"):
+                return Response({"access_token": "private-token-value"})
+            return Response({"rt_cd": "0", "output": {"ODNO": "mock-order-1"}})
+
+    session = OrderSession()
+    collector = KISCollector.from_env(environ=ENV, session=session)
+    result = collector.place_order("000001", "BUY", 10, 1000)
+    assert result == {"status": "SUBMITTED", "order_no": "mock-order-1"}
+    order_url, order_request = session.calls[-1]
+    assert order_url.endswith("/uapi/domestic-stock/v1/trading/order-cash")
+    assert order_request["headers"]["tr_id"] == "VTTC0802U"
+    assert order_request["json"]["ORD_QTY"] == "10"
+    assert all("/uapi/domestic-stock/v1/trading/order-cash" in url or url.endswith("/oauth2/tokenP") for url, _ in session.calls)
+
+
 def test_kis_merge_preserves_manual_rules_removes_only_tagged_and_adds_preset() -> None:
     old = existing_watchlist()
     merged, counts = sync_watchlist(
