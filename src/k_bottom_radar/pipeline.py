@@ -557,10 +557,6 @@ def _build_stock_features(
         "naver_url": f"https://stock.naver.com/domestic/stock/{str(master.get('ticker', '')).zfill(6)}/price",
     }
     stock["flow_20d"]["divergence_detected"] = flow_price_divergence_detected(stock)
-    from .analysis.t0_pattern import score_t0_launch_match
-    stock["t0_match_score"] = score_t0_launch_match(
-        stock, flow_available=bool(stock.get("flow_available"))
-    )
     return stock
 
 
