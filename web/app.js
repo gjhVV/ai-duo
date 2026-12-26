@@ -286,7 +286,11 @@
   }
 
   function buildMiniSparklineSvg(closes, ma20 = 0) {
-    const nums = Array.isArray(closes) ? closes.map(Number).filter((v) => Number.isFinite(v) && v > 0) : [];
+    const nums = Array.isArray(closes)
+      ? closes
+          .map((v) => Number(v && typeof v === "object" ? v.close : v))
+          .filter((v) => Number.isFinite(v) && v > 0)
+      : [];
     if (nums.length < 2) {
       return `<span class="mini-spark-empty">—</span>`;
     }
