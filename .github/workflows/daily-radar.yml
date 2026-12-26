@@ -162,7 +162,8 @@ jobs:
             python -m k_bottom_radar exit "${EXIT_ARGS[@]}"
             python -m k_bottom_radar validate-exit --input data/exit_snapshot.json
           else
-            echo "data/watchlist.json not found; skipping live Exit Monitor (UI will show sample preview)."
+            python -m k_bottom_radar exit --output data/exit_snapshot.json
+            python -m k_bottom_radar validate-exit --input data/exit_snapshot.json
           fi
 
       - name: Track daily picks & run ML evolution
