@@ -6,6 +6,7 @@ import argparse
 from dataclasses import replace
 import json
 import math
+import os
 import sys
 from datetime import date, datetime
 from pathlib import Path
@@ -32,11 +33,13 @@ from .ml.ledger import (
 from .ml.bootstrap import run_ml_bootstrap
 from .ml.trainer import train_and_predict
 from .ml_models import MLSnapshot
+from .market_guard import SEOUL, is_krx_trading_hours
 from .lookup_models import StockLookupSnapshot
 from .models import CandidateStock, RadarSnapshot
 from .pullback_models import PullbackSnapshot
 from .t0_models import T0PatternSnapshot
 from .peak_models import PeakExitSnapshot
+from .research_journal import append_research_entry, build_research_entry
 from .pipeline import (
     _passes_candidate_cutoffs,
     apply_sector_cap,
@@ -53,6 +56,7 @@ from .pipeline import (
 )
 from .screener import grade_for_score, score_candidate
 from .screener.stage3_flow import flow_price_divergence_detected
+from .vts_trader import run_intraday_trade
 
 
 SAMPLE_PATH = Path(__file__).resolve().parents[2] / "data" / "radar_snapshot.sample.json"
@@ -603,6 +607,60 @@ def validate_health_command(input_path: Path = Path("data/pipeline_health.json")
     return HealthReport.model_validate_json(input_path.read_text(encoding="utf-8"))
 
 
+def _research_intraday_blocked(force: bool) -> bool:
+    allowed = force or os.getenv("RADAR_ALLOW_INTRADAY_RESEARCH", "").strip() == "1"
+    return not allowed and is_krx_trading_hours()
+
+
+def research_cycle_command(
+    *,
+    cycle_type: str,
+    radar_path: Path,
+    t0_path: Path,
+    peak_path: Path,
+    ledger_path: Path,
+    bootstrap_ledger_path: Path,
+    model_path: Path,
+    ml_output_path: Path,
+    journal_path: Path,
+    snapshot_output_path: Path,
+    skip_train: bool = False,
+    force: bool = False,
+    cache_dir: Path | None = None,
+) -> dict:
+    """Score mature picks, retrain if requested, then append a compact journal row."""
+    if cycle_type not in {"post_close", "weekend", "holiday"}:
+        raise ValueError("cycle_type must be post_close, weekend, or holiday")
+    if _research_intraday_blocked(force):
+        return {"status": "BLOCKED_INTRADAY", "recorded": 0}
+    if not skip_train:
+        track_command(
+            radar_path,
+            ledger_path,
+            evaluate=True,
+            market_date=datetime.now(SEOUL).date(),
+            cache_dir=cache_dir,
+        )
+        ml_train_command(
+            radar_path,
+            ledger_path,
+            model_path,
+            ml_output_path,
+            bootstrap_ledger_path=bootstrap_ledger_path,
+        )
+    entry = build_research_entry(
+        cycle_type=cycle_type,
+        radar_path=radar_path,
+        t0_path=t0_path,
+        peak_path=peak_path,
+        ml_path=ml_output_path,
+    )
+    count = append_research_entry(
+        entry, journal_path=journal_path, snapshot_path=snapshot_output_path
+    )
+    return {"status": "RECORDED", "recorded": count, "entry": entry}
+
+
 def _parse_bootstrap_max_stocks(value: str) -> int | None:
     if value.strip().lower() == "all":
         return None
@@ -783,6 +841,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--bootstrap-ledger", type=Path, default=Path("data/history/bootstrap_ledger.jsonl"),
         help="historical bootstrap ledger (default: data/history/bootstrap_ledger.jsonl)",
     )
+    train_parser.add_argument("--force", action="store_true", help="allow research commands during KRX hours")
     validate_ml_parser = subparsers.add_parser("validate-ml", help="validate an ML snapshot")
     validate_ml_parser.add_argument("--input", type=Path, default=Path("data/ml_snapshot.json"))
     health_parser = subparsers.add_parser("health", help="check the five pipeline artifacts")
@@ -823,6 +882,43 @@ def build_parser() -> argparse.ArgumentParser:
         "--source", choices=("auto", "naver", "krx"), default="auto"
     )
     bootstrap_parser.add_argument("--date", type=date.fromisoformat)
+    bootstrap_parser.add_argument("--force", action="store_true", help="allow research commands during KRX hours")
+    research_parser = subparsers.add_parser(
+        "research-cycle", help="evaluate matured picks, train ML, and append a research journal row"
+    )
+    research_parser.add_argument(
+        "--cycle-type", choices=("post_close", "weekend", "holiday"), required=True
+    )
+    research_parser.add_argument("--radar", type=Path, default=Path("data/radar_snapshot.json"))
+    research_parser.add_argument("--t0", type=Path, default=Path("data/t0_pattern_snapshot.json"))
+    research_parser.add_argument("--peak", type=Path, default=Path("data/peak_exit_snapshot.json"))
+    research_parser.add_argument("--ledger", type=Path, default=Path("data/history/picks_ledger.jsonl"))
+    research_parser.add_argument(
+        "--bootstrap-ledger", type=Path, default=Path("data/history/bootstrap_ledger.jsonl")
+    )
+    research_parser.add_argument("--model", type=Path, default=Path("data/ml/model_active.json"))
+    research_parser.add_argument("--ml-output", type=Path, default=Path("data/ml_snapshot.json"))
+    research_parser.add_argument("--journal", type=Path, default=Path("data/history/research_journal.jsonl"))
+    research_parser.add_argument("--snapshot-output", type=Path, default=Path("data/research_snapshot.json"))
+    research_parser.add_argument("--skip-train", action="store_true")
+    research_parser.add_argument("--force", action="store_true")
+    research_parser.add_argument("--cache-dir", type=Path)
+    intraday_parser = subparsers.add_parser(
+        "intraday-trade", help="plan guarded orders or submit explicit KIS VTS orders"
+    )
+    intraday_parser.add_argument("--radar", type=Path, default=Path("data/radar_snapshot.json"))
+    intraday_parser.add_argument(
+        "--exit", "--exit-snapshot", dest="exit_snapshot", type=Path,
+        default=Path("data/exit_snapshot.json"),
+    )
+    intraday_parser.add_argument(
+        "--ml", "--ml-snapshot", dest="ml_snapshot", type=Path, default=Path("data/ml_snapshot.json")
+    )
+    intraday_parser.add_argument("--trades", type=Path, default=Path("data/history/vts_trades.jsonl"))
+    intraday_parser.add_argument("--max-order-krw", type=int, default=2_000_000)
+    intraday_parser.add_argument("--daily-pnl-pct", type=float)
+    intraday_parser.add_argument("--execute", action="store_true", help="submit explicitly approved VTS orders")
+    intraday_parser.add_argument("--force", action="store_true", help="allow execution outside KRX session for testing")
     return parser
 
 
@@ -979,6 +1075,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             print(f"ledger updated: {args.ledger} (upserted={inserted}, evaluated={evaluated})")
         elif args.command == "ml-train":
+            if _research_intraday_blocked(args.force):
+                print("ml-train blocked during KRX trading hours; use --force or RADAR_ALLOW_INTRADAY_RESEARCH=1")
+                return 0
             snapshot = ml_train_command(
                 args.snapshot,
                 args.ledger,
@@ -991,6 +1090,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"(status={snapshot.meta.model_status}, verdict={snapshot.meta.promotion_verdict})"
             )
         elif args.command == "ml-bootstrap":
+            if _research_intraday_blocked(args.force):
+                print("ml-bootstrap blocked during KRX trading hours; use --force or RADAR_ALLOW_INTRADAY_RESEARCH=1")
+                return 0
             count = run_ml_bootstrap(
                 output_path=args.output,
                 markets=args.markets,
@@ -1009,6 +1111,44 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"ML bootstrap ledger updated: {args.output} (upserted={count})")
             if args.summary_output is not None:
                 print(f"ML bootstrap summary written: {args.summary_output}")
+        elif args.command == "research-cycle":
+            result = research_cycle_command(
+                cycle_type=args.cycle_type,
+                radar_path=args.radar,
+                t0_path=args.t0,
+                peak_path=args.peak,
+                ledger_path=args.ledger,
+                bootstrap_ledger_path=args.bootstrap_ledger,
+                model_path=args.model,
+                ml_output_path=args.ml_output,
+                journal_path=args.journal,
+                snapshot_output_path=args.snapshot_output,
+                skip_train=args.skip_train,
+                force=args.force,
+                cache_dir=args.cache_dir,
+            )
+            if result["status"] == "BLOCKED_INTRADAY":
+                print("research-cycle blocked during KRX trading hours; use --force or RADAR_ALLOW_INTRADAY_RESEARCH=1")
+                return 0
+            print(
+                f"research cycle recorded: {args.journal} (entries={result['recorded']}; "
+                f"snapshot={args.snapshot_output})"
+            )
+        elif args.command == "intraday-trade":
+            result = run_intraday_trade(
+                radar_path=args.radar,
+                exit_path=args.exit_snapshot,
+                ml_path=args.ml_snapshot,
+                trades_path=args.trades,
+                execute=args.execute,
+                force=args.force,
+                max_order_krw=args.max_order_krw,
+                daily_pnl_pct=args.daily_pnl_pct,
+            )
+            print(
+                f"intraday trade {result['status']} | recorded={result['recorded']} | "
+                f"planned={len(result.get('trades', []))}"
+            )
         elif args.command == "health":
             report = health_command(
                 args.data_dir, args.output, max_age_hours=args.max_age_hours
