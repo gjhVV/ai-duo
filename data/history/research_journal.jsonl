@@ -1,1 +1,2 @@
 {"market_date":"2026-12-26","cycle_type":"weekend","market_regime":"NEUTRAL","ml_model_version":"ml-alpha-v4","ml_status":"ACTIVE","ml_oos_auc":0.563374116997,"ml_brier":0.2202,"t0_alpha_60d_pct":0.43,"peak_artistic_net_pct":8.95,"generated_at":"2026-12-26T03:01:42.745708+00:00"}
+{"market_date":"2026-12-26","cycle_type":"post_close","market_regime":"NEUTRAL","ml_model_version":"ml-alpha-v4","ml_status":"ACTIVE","ml_oos_auc":0.563374116997,"ml_brier":0.2202,"t0_alpha_60d_pct":-0.7,"peak_artistic_net_pct":9.08,"generated_at":"2026-12-26T05:51:10.953625+00:00"}
