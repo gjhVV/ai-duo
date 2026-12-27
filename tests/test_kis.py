@@ -182,3 +182,19 @@ def test_first_sync_creates_missing_watchlist(tmp_path) -> None:
     assert result["status"] == "SYNCED"
     assert saved.positions[0].ticker == "000005"
     assert saved.positions[0].buy_date == date(2026, 12, 24)
+
+
+def test_daily_vts_orders_share_balance_token_and_read_account_pnl():
+    session = FakeSession([
+        {"rt_cd": "0", "output1": [], "output2": [{"asst_icdc_erng_rt": "-3.26"}]},
+        {"rt_cd": "0", "output1": [
+            {"ord_dt": "20261223", "pdno": "0008Z0", "sll_buy_dvsn_cd": "01"},
+            {"ord_dt": "20261223", "pdno": "000001", "sll_buy_dvsn_cd": "02"},
+        ]},
+    ])
+    trader = KISCollector.from_env(environ=ENV, session=session)
+    assert trader.get_holdings() == []
+    assert trader.daily_pnl_pct == -3.26
+    assert trader.get_daily_orders(date(2026, 12, 23)) == {("0008Z0", "SELL"), ("000001", "BUY")}
+    assert len(session.calls) == 3
+    assert session.calls[-1][2]["headers"]["tr_id"] == "VTTC0081R"

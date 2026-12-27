@@ -1198,6 +1198,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"intraday trade {result['status']} | recorded={result['recorded']} | "
                 f"planned={len(result.get('trades', []))}"
             )
+            if result["status"] == "RECONCILIATION_REQUIRED":
+                return 1
         elif args.command == "health":
             report = health_command(
                 args.data_dir, args.output, max_age_hours=args.max_age_hours

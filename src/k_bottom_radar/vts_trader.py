@@ -5,14 +5,14 @@ from __future__ import annotations
 import json
 import math
 import os
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo
 
 from .collectors.kis import KISCollector
 from .exit_models import ExitSnapshot
-from .market_guard import is_krx_trading_hours
+from .market_guard import is_krx_trading_day, is_krx_trading_hours
 from .ml_models import MLSnapshot
 from .models import RadarSnapshot, normalize_ticker_code
 
@@ -39,11 +39,10 @@ def _journal_rows(path: Path) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     with path.open(encoding="utf-8") as handle:
         for line in handle:
-            try:
+            if line.strip():
                 value = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(value, dict):
+                if not isinstance(value, dict) or not value.get("trade_id"):
+                    raise ValueError("Invalid VTS journal entry")
                 rows.append(value)
     return rows
 
@@ -76,16 +75,42 @@ def _write_blocked_run(path: Path, market_day: date, mode: str) -> dict[str, Any
     return {"status": "BLOCKED_OUTSIDE_HOURS", "recorded": count, "trades": [record]}
 
 
-def _daily_pnl_from_journal(rows: list[dict[str, Any]], market_day: date) -> float:
-    for row in reversed(rows):
-        if row.get("market_date") == market_day.isoformat():
-            try:
-                value = float(row.get("daily_pnl_pct", 0.0))
-            except (TypeError, ValueError):
-                continue
-            if math.isfinite(value):
-                return value
-    return 0.0
+def _submit_orders(
+    path: Path, previous: list[dict[str, Any]], records: list[dict[str, Any]], trader: Any,
+) -> int:
+    """Reserve before sending. A lost response must never trigger a blind retry."""
+    if not records:
+        return 0
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock = path.with_name(f".{path.name}.lock")
+    with lock.open("x"):
+        try:
+            if _journal_rows(path) != previous:
+                raise RuntimeError("VTS journal changed during planning, reconcile before submitting")
+            with path.open("a", encoding="utf-8") as journal:
+                def persist(row: dict[str, Any]) -> None:
+                    journal.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
+                    journal.flush()
+                    os.fsync(journal.fileno())
+
+                for record in records:
+                    persist({**record, "status": "PENDING"})
+                    try:
+                        result = trader.place_order(
+                            record["ticker"], record["side"], record["quantity"], record["price"]
+                        )
+                        if not isinstance(result, Mapping) or not result.get("order_no"):
+                            raise ValueError("Missing order acknowledgement")
+                        record["status"] = "SUBMITTED"
+                        record["order_no"] = str(result["order_no"])
+                    except Exception:
+                        record["status"] = "UNKNOWN"
+                    persist(record)
+                    if record["status"] == "UNKNOWN":
+                        break
+        finally:
+            lock.unlink(missing_ok=True)
+    return sum("status" in r for r in records)
 
 
 def _order_record(
@@ -148,18 +173,33 @@ def run_intraday_trade(
     if ml_source.exists():
         ml = MLSnapshot.model_validate_json(ml_source.read_text(encoding="utf-8"))
     journal_rows = _journal_rows(path)
-    if daily_pnl_pct is None:
-        daily_pnl_pct = _daily_pnl_from_journal(journal_rows, market_day)
-    if not math.isfinite(float(daily_pnl_pct)):
-        raise ValueError("daily_pnl_pct must be finite")
-
     trader = kis_collector
     account_holdings: list[dict[str, Any]] = []
+    orders_today: set[tuple[str, str]] = set()
     if execute:
+        if any(s.meta.data_mode != "live" for s in (radar, exits, ml) if s is not None):
+            raise ValueError("VTS execution requires live snapshots, sample data is blocked")
+        prior = market_day - timedelta(days=1)
+        while not is_krx_trading_day(prior):
+            prior -= timedelta(days=1)
+        if (exits.meta.market_date != market_day or radar.meta.market_date not in {prior, market_day}
+                or (ml and ml.meta.market_date != radar.meta.market_date)):
+            raise ValueError("Stale or inconsistent VTS snapshot dates")
         trader = trader or KISCollector.from_env(environ=env)
         if trader is None:
             raise RuntimeError("KIS VTS credentials are not configured")
         account_holdings = trader.get_holdings()
+        orders_today = set(trader.get_daily_orders(market_day))
+        orders_today.update(
+            (row["ticker"], row["side"]) for row in journal_rows
+            if row.get("market_date") == market_day.isoformat() and row.get("mode") == "EXECUTE"
+            and row.get("side") in {"BUY", "SELL"}
+        )
+        account_pnl = getattr(trader, "daily_pnl_pct", None)
+        if account_pnl is not None:
+            daily_pnl_pct = account_pnl if daily_pnl_pct is None else min(account_pnl, daily_pnl_pct)
+    if daily_pnl_pct is not None and not math.isfinite(daily_pnl_pct):
+        daily_pnl_pct = None
     held_by_ticker = {
         str(normalize_ticker_code(row.get("ticker"))): row
         for row in account_holdings
@@ -173,7 +213,7 @@ def run_intraday_trade(
     for position in exits.positions:
         held = held_by_ticker.get(position.ticker)
         shares = int(held.get("shares", 0)) if held else 0
-        if shares <= 0:
+        if shares <= 0 or (position.ticker, "SELL") in orders_today:
             continue
         alert_name = next(
             (label for field, label in _FULL_EXIT_SIGNALS if getattr(position.signals, field)),
@@ -207,24 +247,23 @@ def run_intraday_trade(
         item.ticker: item.win_prob_60d_pct
         for item in ml.predictions
     } if ml_is_active and ml is not None else {}
-    buy_blocked = (
-        float(daily_pnl_pct) <= DAILY_LOSS_LIMIT_PCT
-        or radar.meta.market_regime == "BEAR"
-    )
-    pending_buy_tickers = {
-        str(row.get("ticker")) for row in journal_rows
-        if row.get("market_date") == market_day.isoformat()
-        and row.get("side") == "BUY" and row.get("status") == "SUBMITTED"
-    }
+    block_reason = None
+    if "BEAR" in {radar.meta.market_regime, exits.meta.market_regime}:
+        block_reason = "BEAR_BUY_BLOCKED"
+    elif daily_pnl_pct is None:
+        block_reason = "PNL_UNAVAILABLE_BUY_BLOCKED"
+    elif daily_pnl_pct <= DAILY_LOSS_LIMIT_PCT:
+        block_reason = "DAILY_LOSS_BUY_BLOCKED"
+    pending_buy_tickers = {ticker for ticker, side in orders_today if side == "BUY"}
     occupied_tickers = set(held_by_ticker) | pending_buy_tickers
     available_positions = max(0, MAX_OPEN_POSITIONS - len(occupied_tickers))
-    if not buy_blocked and available_positions and ml_is_active:
+    if not block_reason and available_positions and ml_is_active:
         existing = set(occupied_tickers)
         candidate_rows = sorted(radar.candidates, key=lambda item: item.total_score, reverse=True)
         for candidate in candidate_rows:
             if available_positions <= 0:
                 break
-            if candidate.ticker in existing:
+            if candidate.ticker in existing or (candidate.ticker, "SELL") in orders_today:
                 continue
             if candidate.grade not in {"S", "A"} or candidate.rebound_confirmed is not True:
                 continue
@@ -242,24 +281,15 @@ def run_intraday_trade(
             existing.add(candidate.ticker)
             available_positions -= 1
 
-    for record in records:
-        if not execute:
+    if execute:
+        recorded = _submit_orders(path, journal_rows, records, trader)
+        records = records[:recorded]
+        status = block_reason or ("EXECUTED" if recorded else "NO_ORDERS")
+        if any(r["status"] == "UNKNOWN" for r in records):
+            status = "RECONCILIATION_REQUIRED"
+    else:
+        for record in records:
             record["status"] = "DRY_RUN"
-            continue
-        try:
-            result = trader.place_order(
-                record["ticker"], record["side"], record["quantity"], record["price"]
-            )
-            record["status"] = "SUBMITTED"
-            if isinstance(result, Mapping) and result.get("order_no"):
-                record["order_no"] = str(result["order_no"])
-        except Exception:
-            record["status"] = "FAILED"
-
-    recorded = _append_records(path, records)
-    status = "DRY_RUN" if not execute else (
-        "EXECUTED" if any(row.get("status") == "SUBMITTED" for row in records) else "NO_ORDERS"
-    )
-    if buy_blocked:
-        status = "BEAR_BUY_BLOCKED" if radar.meta.market_regime == "BEAR" else "DAILY_LOSS_BUY_BLOCKED"
-    return {"status": status, "recorded": recorded, "trades": records}
+        recorded = _append_records(path, records)
+        status = "DRY_RUN"
+    return {"status": status, "recorded": recorded, "trades": records, "buy_block": block_reason}
