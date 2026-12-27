@@ -754,6 +754,8 @@ def _predictions(
 ) -> list[CandidatePrediction]:
     fit = _fit_from_artifact(artifact)
     candidates = snapshot.candidates
+    if not candidates:
+        return []
     regime_score = {
         "BULL": 1.0,
         "NEUTRAL": 0.0,
@@ -859,6 +861,7 @@ def train_and_predict(
                 "model_status": "ACTIVE" if champion else "SHADOW",
                 "model_version": champion.model_version if champion else "ml-alpha-v4",
                 "last_trained_at": champion.trained_at if champion else None,
+                "last_training_outcome": champion.last_training_outcome if champion else None,
                 "promotion_verdict": "INSUFFICIENT_DATA",
                 "promotion_reason": reason,
             },
@@ -1045,6 +1048,7 @@ def train_and_predict(
             "model_status": status,
             "model_version": final_artifact.model_version if final_artifact else "ml-alpha-v4",
             "last_trained_at": final_artifact.trained_at if final_artifact else now,
+            "last_training_outcome": final_artifact.last_training_outcome if final_artifact else None,
             "promotion_verdict": verdict,
             "promotion_reason": reason,
         },

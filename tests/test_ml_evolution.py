@@ -684,3 +684,26 @@ def test_unverified_champion_and_net_underperformance_cannot_activate(tmp_path: 
     assert set(result.validation.by_regime) == {"BEAR", "NEUTRAL", "BULL"}
     assert sum(g.samples for g in result.validation.by_regime.values()) == result.validation.oos_samples
     assert json.loads(path.read_text()) == old
+
+
+def test_live_pick_features_are_frozen_and_scoring_respects_available_sessions(tmp_path):
+    radar = RadarSnapshot.model_validate_json(RADAR_SAMPLE.read_text())
+    radar.meta.data_mode = "live"
+    path = tmp_path / "picks.jsonl"
+    append_snapshot_to_ledger(radar, path)
+    original = load_ledger(path)
+    radar.candidates[0].current_price *= 2
+    append_snapshot_to_ledger(radar, path)
+    assert load_ledger(path) == original
+
+    days = _trading_days(radar.meta.market_date + timedelta(days=1), 60)
+    bars = [{"date": day.isoformat(), "close": 10000} for day in days]
+
+    class LooseProvider:
+        def get_daily_market_data(self, *args):
+            return [bars[0], *bars]  # one duplicate and a bar past the requested end
+
+    evaluate_ledger_outcomes(path, LooseProvider(), as_of_date=days[58])
+    assert all(r.return_60d_pct is None for r in load_ledger(path))
+    evaluate_ledger_outcomes(path, LooseProvider(), as_of_date=days[59])
+    assert all(r.evaluated_60d_at == days[59] for r in load_ledger(path))

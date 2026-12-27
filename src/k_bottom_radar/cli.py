@@ -672,11 +672,9 @@ def research_cycle_command(
         snapshot = ExitSnapshot.model_validate_json(exit_path.read_text(encoding="utf-8"))
         if snapshot.meta.data_mode == "live" and snapshot.meta.market_date == radar.meta.market_date:
             exits = snapshot
-    inputs = [t0_path, peak_path]
+    inputs = [t0_path, peak_path, ml_output_path]
     if exits:
         inputs.append(exit_path)
-    if skip_train:
-        inputs.append(ml_output_path)
 
     def fingerprint() -> str:
         return research_key(
@@ -689,7 +687,8 @@ def research_cycle_command(
             cache_dir=cache_dir,
         )
         previous = recent_research(journal_path)
-        if not (ml_output_path.exists() and previous and previous[0].get("input_key") == fingerprint()):
+        reuse = ml_output_path.exists() and previous and previous[0].get("input_key") == fingerprint()
+        if not reuse:
             ml_train_command(
                 radar_path, ledger_path, model_path, ml_output_path,
                 bootstrap_ledger_path=bootstrap_ledger_path,

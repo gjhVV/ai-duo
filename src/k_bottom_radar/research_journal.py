@@ -71,6 +71,7 @@ def research_key(
 ) -> str:
     """Fingerprint research inputs, ignoring clock changes and AI wording."""
     digest = hashlib.sha256(cycle_type.encode())
+
     def add(value: Any) -> None:
         digest.update(json.dumps(value, sort_keys=True, separators=(",", ":")).encode())
         digest.update(b"\n")

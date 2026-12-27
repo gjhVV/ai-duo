@@ -183,6 +183,7 @@ class MLSnapshotMeta(MLContractModel):
     model_status: Literal["ACTIVE", "SHADOW"]
     model_version: str
     last_trained_at: datetime | None = None
+    last_training_outcome: date | None = None
     promotion_verdict: Literal[
         "PROMOTED", "KEPT_CHAMPION", "REJECTED_GUARDRAIL", "INSUFFICIENT_DATA"
     ]

@@ -229,6 +229,7 @@ def run_intraday_trade(
         max_chunk = max_order_krw // max(1, position.current_price)
         if max_chunk < 1:
             continue
+        orders_today.add((position.ticker, "SELL"))
         chunk_index = 1
         remaining = target_quantity
         while remaining > 0:
@@ -254,6 +255,11 @@ def run_intraday_trade(
         block_reason = "PNL_UNAVAILABLE_BUY_BLOCKED"
     elif daily_pnl_pct <= DAILY_LOSS_LIMIT_PCT:
         block_reason = "DAILY_LOSS_BUY_BLOCKED"
+    elif execute and ml_is_active and (
+        ml.meta.last_training_outcome is None or ml.validation.validation_start is None
+        or not ml.meta.last_training_outcome < ml.validation.validation_start <= radar.meta.market_date
+    ):
+        block_reason = "UNVERIFIED_MODEL_BUY_BLOCKED"
     pending_buy_tickers = {ticker for ticker, side in orders_today if side == "BUY"}
     occupied_tickers = set(held_by_ticker) | pending_buy_tickers
     available_positions = max(0, MAX_OPEN_POSITIONS - len(occupied_tickers))

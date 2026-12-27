@@ -83,6 +83,8 @@ def _active_ml_snapshot(path: Path) -> None:
     ml = json.loads((DATA / "ml_snapshot.sample.json").read_text(encoding="utf-8"))
     ml["meta"].update(data_mode="live", market_date="2026-12-22")
     ml["meta"]["model_status"] = "ACTIVE"
+    ml["meta"]["last_training_outcome"] = "2026-06-17"
+    ml["validation"]["validation_start"] = "2026-07-08"
     path.write_text(json.dumps(ml), encoding="utf-8")
 
 
@@ -211,6 +213,11 @@ def test_vts_blocks_replays_samples_unknown_pnl_and_ambiguous_orders(tmp_path: P
     trader.daily_pnl_pct = -3.0
     assert not run_intraday_trade(**options, daily_pnl_pct=1.0)["trades"]
     trader.daily_pnl_pct = 0.0
+    old = json.loads(options["ml_path"].read_text())
+    del old["meta"]["last_training_outcome"]
+    options["ml_path"].write_text(json.dumps(old))
+    assert run_intraday_trade(**options)["status"] == "UNVERIFIED_MODEL_BUY_BLOCKED"
+    _active_ml_snapshot(options["ml_path"])
     trader.place_order = lambda *args: None
     assert run_intraday_trade(**options)["status"] == "RECONCILIATION_REQUIRED"
     assert not run_intraday_trade(**options)["trades"]

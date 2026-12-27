@@ -104,3 +104,33 @@ def test_digest_channels_fail_independently_without_secret_output(monkeypatch, c
     assert result == {"telegram": "failed", "discord": "sent"}
     assert len(calls) == 2 and not calls[-1]["allow_redirects"]
     assert "secret" not in str(capsys.readouterr())
+
+
+def test_weekend_cycle_reuses_only_matching_validation_output(tmp_path, monkeypatch):
+    radar = _radar()
+    radar.meta.data_mode = "live"
+    source = tmp_path / "radar.json"
+    source.write_text(radar.model_dump_json())
+    ml = tmp_path / "ml.json"
+    runs = []
+    monkeypatch.setattr(cli, "track_command", lambda *args, **kwargs: None)
+    original = cli.ml_train_command
+
+    def train(*args, **kwargs):
+        runs.append(True)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(cli, "ml_train_command", train)
+    opts = dict(
+        cycle_type="weekend", force=True, radar_path=source, t0_path=tmp_path / "t0.json",
+        peak_path=tmp_path / "peak.json", ledger_path=tmp_path / "picks.jsonl",
+        bootstrap_ledger_path=tmp_path / "history.jsonl", model_path=tmp_path / "model.json",
+        ml_output_path=ml, journal_path=tmp_path / "journal.jsonl",
+        snapshot_output_path=tmp_path / "research.json",
+    )
+    assert cli.research_cycle_command(**opts)["status"] == "RECORDED"
+    assert cli.research_cycle_command(**opts)["status"] == "UNCHANGED"
+    assert len(runs) == 1
+    ml.write_text((DATA / "ml_snapshot.sample.json").read_text())
+    assert cli.research_cycle_command(**opts)["status"] == "UNCHANGED"
+    assert len(runs) == 2

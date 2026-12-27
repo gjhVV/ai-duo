@@ -10,6 +10,7 @@ from collections.abc import Mapping, Sequence
 from datetime import date
 import math
 import os
+from time import monotonic
 from typing import Any
 
 from ..exit_models import Watchlist, WatchlistPosition
@@ -72,13 +73,14 @@ class KISCollector:
             raise PermissionError("KIS REAL mode is blocked without explicit confirmation")
         self.base_url = REAL_BASE_URL if self.environment == "REAL" else VTS_BASE_URL
         self.balance_tr = REAL_BALANCE_TR if self.environment == "REAL" else VTS_BALANCE_TR
+        self._cached_access_token: str | None = None
+        self._access_token_expires_at = 0.0
         if session is None:
             import requests
 
             session = requests.Session()
         self.session = session
         self.daily_pnl_pct: float | None = None
-        self._token: str | None = None
 
     @classmethod
     def from_env(
@@ -119,8 +121,9 @@ class KISCollector:
         return payload
 
     def _access_token(self) -> str:
-        if self._token:
-            return self._token
+        now = monotonic()
+        if self._cached_access_token and now < self._access_token_expires_at:
+            return self._cached_access_token
         payload = self._request_json(
             "post",
             f"{self.base_url}{TOKEN_PATH}",
@@ -134,7 +137,11 @@ class KISCollector:
         token = payload.get("access_token")
         if not isinstance(token, str) or not token:
             raise RuntimeError("KIS token issuance failed")
-        self._token = token
+        lifetime = _number(payload.get("expires_in"), 300.0)
+        if lifetime <= 0:
+            lifetime = 300.0
+        self._cached_access_token = token
+        self._access_token_expires_at = now + max(1.0, lifetime - min(60.0, lifetime * 0.05))
         return token
 
     def get_holdings(self) -> list[dict[str, Any]]:
@@ -237,7 +244,7 @@ class KISCollector:
                 raise RuntimeError("Invalid VTS order date")
             side = {"01": "SELL", "02": "BUY"}.get(row.get("sll_buy_dvsn_cd"))
             ticker = normalize_ticker_code(row.get("pdno"))
-            if not side or not ticker or not row.get("pdno") or len(ticker) != 6:
+            if not side or not isinstance(ticker, str) or not ticker.isalnum() or len(ticker) != 6:
                 raise RuntimeError("Invalid VTS order details")
             orders.add((ticker, side))
         return orders
