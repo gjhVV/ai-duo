@@ -49,7 +49,7 @@ def score_future_bars(entry_price: float, rows: list[dict[str, Any]]) -> dict[st
     }
 
 
-def _candidate_features(
+def candidate_features(
     candidate: Any, *, market_regime_score: float | None = None
 ) -> MLFeatureVector:
     flow = candidate.flow_20d
@@ -170,7 +170,7 @@ def append_snapshot_to_ledger(
             entry_price=candidate.current_price,
             rule_score=candidate.total_score,
             grade=candidate.grade,
-            features=_candidate_features(
+            features=candidate_features(
                 candidate,
                 market_regime_score={"BULL": 1.0, "NEUTRAL": 0.0, "BEAR": -1.0}.get(
                     snapshot.meta.market_regime

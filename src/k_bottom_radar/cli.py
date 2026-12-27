@@ -32,6 +32,7 @@ from .ml.ledger import (
 )
 from .ml.bootstrap import run_ml_bootstrap
 from .ml.qlib_export import export_qlib_research_dataset
+from .ml.similar_cases import build_similar_cases
 from .ml.trainer import train_and_predict
 from .ml_models import MLSnapshot
 from .market_guard import SEOUL, is_krx_trading_hours
@@ -638,6 +639,7 @@ def research_cycle_command(
     ml_output_path: Path,
     journal_path: Path,
     snapshot_output_path: Path,
+    cases_output_path: Path | None = None,
     skip_train: bool = False,
     force: bool = False,
     cache_dir: Path | None = None,
@@ -662,6 +664,15 @@ def research_cycle_command(
             ml_output_path,
             bootstrap_ledger_path=bootstrap_ledger_path,
         )
+    cases = build_similar_cases(
+        RadarSnapshot.model_validate_json(radar_path.read_text(encoding="utf-8")),
+        load_ledger(ledger_path), load_ledger(bootstrap_ledger_path),
+    )
+    cases_path = cases_output_path or snapshot_output_path.with_name("similar_cases.json")
+    cases_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = cases_path.with_name(f".{cases_path.name}.{os.getpid()}.tmp")
+    temporary.write_text(json.dumps(cases, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
+    temporary.replace(cases_path)
     entry = build_research_entry(
         cycle_type=cycle_type,
         radar_path=radar_path,
@@ -933,6 +944,7 @@ def build_parser() -> argparse.ArgumentParser:
     research_parser.add_argument("--ml-output", type=Path, default=Path("data/ml_snapshot.json"))
     research_parser.add_argument("--journal", type=Path, default=Path("data/history/research_journal.jsonl"))
     research_parser.add_argument("--snapshot-output", type=Path, default=Path("data/research_snapshot.json"))
+    research_parser.add_argument("--cases-output", type=Path, help="60D historical neighbours (default: similar_cases.json alongside snapshot)")
     research_parser.add_argument("--skip-train", action="store_true")
     research_parser.add_argument("--force", action="store_true")
     research_parser.add_argument("--cache-dir", type=Path)
@@ -1172,6 +1184,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ml_output_path=args.ml_output,
                 journal_path=args.journal,
                 snapshot_output_path=args.snapshot_output,
+                cases_output_path=args.cases_output,
                 skip_train=args.skip_train,
                 force=args.force,
                 cache_dir=args.cache_dir,

@@ -24,7 +24,7 @@ from ..ml_models import (
     OOSPerformance,
 )
 from ..models import RadarSnapshot
-from .ledger import compute_ledger_stats, mature_history
+from .ledger import candidate_features, compute_ledger_stats, mature_history
 
 
 L2_REG_GRID = (0.5, 1.0, 3.0, 10.0, 30.0, 100.0, 300.0)
@@ -736,33 +736,6 @@ def _oos_performance(
     return summarize(list(range(len(entries)))), {k: summarize(v) for k, v in groups.items()}
 
 
-def _candidate_features(
-    candidate: object, *, market_regime_score: float | None = None
-) -> MLFeatureVector:
-    return MLFeatureVector(
-        dist_from_52w_low_pct=candidate.dist_from_52w_low_pct,
-        dist_from_52w_high_pct=candidate.dist_from_52w_high_pct,
-        volume_ratio_20d=candidate.volume_ratio_20d,
-        smart_money_mcap_pct=candidate.flow_20d.smart_money_mcap_pct,
-        twin_buy_days=float(candidate.flow_20d.twin_buy_days),
-        divergence_detected=float(candidate.flow_20d.divergence_detected),
-        catchup_gap_pct=candidate.sector_context.catchup_gap_pct,
-        leader_dist_52w_high_pct=candidate.sector_context.leader_dist_52w_high_pct,
-        pbr=candidate.fundamentals.pbr,
-        roe_pct=candidate.fundamentals.roe_pct,
-        debt_ratio_pct=candidate.fundamentals.debt_ratio_pct,
-        op_margin_pct=candidate.fundamentals.op_margin_pct,
-        relative_strength_20d_pct=candidate.relative_strength_20d_pct,
-        market_regime_score=market_regime_score,
-        avg_range_20d_pct=candidate.avg_range_20d_pct,
-        vol_dryup_10_60_ratio=candidate.vol_dryup_10_60_ratio,
-        ma20_gap_pct=candidate.ma20_gap_pct,
-        ma20_slope_pct=candidate.ma20_slope_pct,
-        vol_breakout_10d=candidate.vol_breakout_10d,
-        t0_match_score=candidate.t0_match_score,
-    )
-
-
 def _feature_importances(artifact: MLModelArtifact) -> list[FeatureImportance]:
     values = [
         FeatureImportance(
@@ -787,7 +760,7 @@ def _predictions(
         "BEAR": -1.0,
     }.get(snapshot.meta.market_regime)
     feature_vectors = [
-        _candidate_features(candidate, market_regime_score=regime_score)
+        candidate_features(candidate, market_regime_score=regime_score)
         for candidate in candidates
     ]
     rows = [_feature_row(features, artifact.feature_names) for features in feature_vectors]
