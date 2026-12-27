@@ -87,6 +87,7 @@ def _entry(
         grade="A",
         features=_features(signal),
         return_60d_pct=return_60,
+        evaluated_60d_at=day + timedelta(days=1) if return_60 is not None else None,
         max_return_60d_pct=20,
         min_return_60d_pct=-4,
         hit_tp1_60d=outcome,
@@ -114,6 +115,7 @@ class FakeDailyCollector:
 def _champion(path: Path, *, intercept: float) -> bytes:
     artifact = MLModelArtifact(
         model_version="champion-fixture",
+        last_training_outcome=date(2025, 12, 31),
         model_status="ACTIVE",
         feature_names=list(FEATURE_NAMES),
         imputation_medians=[0] * len(FEATURE_NAMES),
@@ -663,3 +665,22 @@ def test_hgb_json_tree_payload_matches_sklearn_probabilities() -> None:
     expected = model.predict_proba(trainer_module._hgb_matrix(entries))[:, 1]
     actual = trainer_module._serialized_hgb_probabilities(serialized, values)
     assert np.allclose(actual, expected, atol=1e-12)
+
+
+def test_unverified_champion_and_net_underperformance_cannot_activate(tmp_path: Path) -> None:
+    radar = RadarSnapshot.model_validate_json(RADAR_SAMPLE.read_text())
+    path = tmp_path / "model_active.json"
+    old = json.loads(_champion(path, intercept=1.0))
+    del old["last_training_outcome"]
+    path.write_text(json.dumps(old))
+    rows = [_entry(date(2026, 1, 1) + timedelta(days=2*i), f"{i:06d}") for i in range(60)]
+    for i, row in enumerate(rows):
+        row.benchmark_return_60d_pct = row.return_60d_pct - 0.2
+        row.features.market_regime_score = float(i % 3 - 1)
+    result = train_and_predict(rows, radar, model_path=path)
+    assert result.meta.model_status == "SHADOW"
+    assert "초과수익률" in result.meta.promotion_reason
+    assert result.validation.oos_performance.avg_net_alpha_pct == pytest.approx(-0.25)
+    assert set(result.validation.by_regime) == {"BEAR", "NEUTRAL", "BULL"}
+    assert sum(g.samples for g in result.validation.by_regime.values()) == result.validation.oos_samples
+    assert json.loads(path.read_text()) == old

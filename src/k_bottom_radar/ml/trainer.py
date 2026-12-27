@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 import math
 from pathlib import Path
 from typing import Any, Sequence
@@ -21,13 +21,15 @@ from ..ml_models import (
     MLModelArtifact,
     MLSnapshot,
     MLValidationSummary,
+    OOSPerformance,
 )
 from ..models import RadarSnapshot
-from .ledger import compute_ledger_stats
+from .ledger import compute_ledger_stats, mature_history
 
 
 L2_REG_GRID = (0.5, 1.0, 3.0, 10.0, 30.0, 100.0, 300.0)
 DEFAULT_L2_REG = 1.0
+ROUND_TRIP_COST_PCT = 0.45  # 35 bps fees plus 5 bps slippage per side
 
 
 @dataclass(frozen=True)
@@ -116,9 +118,10 @@ def fit_logistic_regression(
     ):
         raise ValueError("sample_weights must be positive and match labels")
 
-    with np.errstate(all="ignore"):
-        medians = np.nanmedian(matrix, axis=0)
-    medians = np.where(np.isfinite(medians), medians, 0.0)
+    # Masked replay fundamentals may be missing across an entire fold.
+    present = ~np.isnan(matrix).all(axis=0)
+    medians = np.zeros(matrix.shape[1])
+    medians[present] = np.nanmedian(matrix[:, present], axis=0)
     missing = np.isnan(matrix)
     if missing.any():
         matrix[missing] = np.take(medians, np.where(missing)[1])
@@ -147,17 +150,21 @@ def fit_logistic_regression(
 def split_walk_forward(
     entries: Sequence[LedgerEntry], train_fraction: float = 0.7
 ) -> tuple[list[LedgerEntry], list[LedgerEntry]]:
-    """Split by chronological market-date blocks without splitting a date."""
+    """Purge outcomes unavailable before the first session of each holdout."""
     if not 0 < train_fraction < 1:
         raise ValueError("train_fraction must be between zero and one")
-    ordered = sorted(entries, key=lambda entry: (entry.market_date, entry.ticker))
+    ordered = sorted(
+        (r for r in entries if r.evaluated_60d_at is not None
+         and r.market_date < r.evaluated_60d_at and r.return_60d_pct is not None),
+        key=lambda entry: (entry.market_date, entry.ticker),
+    )
     days = sorted({entry.market_date for entry in ordered})
     if len(days) < 2:
         return ordered, []
     split_at = min(max(int(math.floor(len(days) * train_fraction)), 1), len(days) - 1)
     cutoff = days[split_at]
     return (
-        [entry for entry in ordered if entry.market_date < cutoff],
+        [entry for entry in ordered if entry.evaluated_60d_at < cutoff],
         [entry for entry in ordered if entry.market_date >= cutoff],
     )
 
@@ -615,6 +622,7 @@ def _make_artifact(
     *,
     status: str,
     trained_at: datetime,
+    last_training_outcome: date,
     train_samples: int,
     oos_samples: int,
     hit_rate: float,
@@ -640,6 +648,7 @@ def _make_artifact(
         intercept=fit.intercept,
         l2_reg=fit.l2_reg,
         trained_at=trained_at,
+        last_training_outcome=last_training_outcome,
         train_samples=train_samples,
         oos_samples=oos_samples,
         oos_hit_rate_60d_pct=hit_rate,
@@ -700,6 +709,31 @@ def _metric_summary(
     rule_avg_return = float(returns.mean()) if len(returns) else 0.0
     brier = float(np.mean((probabilities - labels) ** 2)) if len(labels) else 0.25
     return ml_hit_rate, rule_hit_rate, ml_avg_return, rule_avg_return, brier
+
+
+def _oos_performance(
+    entries: Sequence[LedgerEntry], probabilities: np.ndarray, threshold: float,
+) -> tuple[OOSPerformance, dict[str, OOSPerformance]]:
+    # Build legacy same-day labels once, before dividing into regime groups.
+    labels = np.asarray(_labels(entries))
+    groups: dict[str, list[int]] = {}
+    for i, row in enumerate(entries):
+        regime = {1: "BULL", 0: "NEUTRAL", -1: "BEAR"}.get(row.features.market_regime_score, "UNKNOWN")
+        groups.setdefault(regime, []).append(i)
+
+    def summarize(indices: list[int]) -> OOSPerformance:
+        selected = [entries[i] for i in indices if probabilities[i] >= threshold]
+        net = [r.return_60d_pct - ROUND_TRIP_COST_PCT for r in selected]
+        alpha = [value - r.benchmark_return_60d_pct for r, value in zip(selected, net)
+                 if r.benchmark_return_60d_pct is not None]
+        return OOSPerformance(
+            samples=len(indices), selected=len(selected), benchmark_pairs=len(alpha),
+            avg_net_return_pct=float(np.mean(net)) if net else None,
+            avg_net_alpha_pct=float(np.mean(alpha)) if alpha else None,
+            brier_score=float(np.mean((probabilities[indices] - labels[indices]) ** 2)),
+        )
+
+    return summarize(list(range(len(entries)))), {k: summarize(v) for k, v in groups.items()}
 
 
 def _candidate_features(
@@ -821,18 +855,16 @@ def train_and_predict(
     active_path.parent.mkdir(parents=True, exist_ok=True)
     now = datetime.now().astimezone()
     champion = _load_active(active_path)
-    actual = [
-        entry for entry in entries
-        if entry.data_mode == "live" and entry.return_60d_pct is not None
-    ]
-    bootstrap = [entry for entry in bootstrap_entries if entry.return_60d_pct is not None]
-    actual_keys = {(entry.market_date, entry.ticker) for entry in actual}
-    live_only_mode = len(actual) >= min_live_only_samples
-    resolved = sorted(
-        actual if live_only_mode else [*actual, *bootstrap],
-        key=lambda entry: (entry.market_date, entry.ticker),
+    resolved, actual_keys, live_only_mode = mature_history(
+        entries, bootstrap_entries, as_of=current_snapshot.meta.market_date,
+        min_live_only_samples=min_live_only_samples,
     )
     train_rows, oos_rows = split_walk_forward(resolved)
+    cutoff = oos_rows[0].market_date if oos_rows else current_snapshot.meta.market_date
+    purged = len(resolved) - len(train_rows) - len(oos_rows)
+    # Old artifacts were refit on holdout labels and cannot serve as OOS controls.
+    if champion and (champion.last_training_outcome is None or champion.last_training_outcome >= cutoff):
+        champion = None
     stats = compute_ledger_stats(list(entries))
 
     if len(train_rows) < min_train_samples or len(oos_rows) < min_oos_samples:
@@ -842,6 +874,7 @@ def train_and_predict(
         )
         validation = MLValidationSummary(
             train_samples=len(train_rows), oos_samples=len(oos_rows),
+            purged_samples=purged, validation_start=cutoff if oos_rows else None,
             ml_oos_hit_rate_60d_pct=0, rule_oos_hit_rate_60d_pct=0,
             ml_oos_avg_return_60d_pct=0, rule_oos_avg_return_60d_pct=0, brier_score=0.25,
         )
@@ -862,6 +895,7 @@ def train_and_predict(
             predictions=_predictions(current_snapshot, champion) if champion else [],
         )
 
+    inner_train, inner_val = split_walk_forward(train_rows, train_fraction=0.75)
     selected_l2_reg = (
         float(l2_reg) if l2_reg is not None else select_best_l2_reg(train_rows)
     )
@@ -948,7 +982,11 @@ def train_and_predict(
         )
         champion_metrics_ok = ml_return >= champion_return and brier <= champion_brier
 
+    overall, by_regime = _oos_performance(oos_rows, challenger_probabilities, decision_threshold)
     validation = MLValidationSummary(
+        validation_start=cutoff, purged_samples=purged,
+        inner_train_samples=len(inner_train), inner_validation_samples=len(inner_val),
+        round_trip_cost_pct=ROUND_TRIP_COST_PCT, oos_performance=overall, by_regime=by_regime,
         train_samples=len(train_rows),
         oos_samples=len(oos_rows),
         ml_oos_hit_rate_60d_pct=round(ml_hit, 1),
@@ -960,6 +998,8 @@ def train_and_predict(
         ensemble_blend_weight=blend_weight,
     )
     guardrail_failures: list[str] = []
+    if overall.avg_net_alpha_pct is not None and overall.avg_net_alpha_pct <= 0:
+        guardrail_failures.append("거래비용 차감 후 KOSPI 대비 초과수익률이 0 이하")
     if not meets_rule:
         guardrail_failures.append("ML OOS 승률 또는 평균 수익률이 규칙 엔진 기준에 미달")
     if ml_selected_count < min_oos_selected:
@@ -984,37 +1024,18 @@ def train_and_predict(
         reason = "; ".join(guardrail_failures) + (
             "; 기존 모델을 유지합니다." if champion else "; Challenger 승격을 거부했습니다."
         )
+    if not inner_train or not inner_val:
+        reason += " 내부 검증 표본 부족으로 자동 튜닝을 생략했습니다."
     if live_only_mode:
-        reason += " 실전 60D 표본 60건 이상으로 부트스트랩을 제외하고 실전 표본만 사용했습니다."
+        reason += f" 실전 60D 표본 {min_live_only_samples}건 이상으로 부트스트랩을 제외하고 실전 표본만 사용했습니다."
 
     final_artifact = champion
     if promoted or champion is None:
-        final_fit = fit_logistic_regression(
-            [_feature_row(entry.features) for entry in resolved],
-            _labels(resolved),
-            _date_balanced_sample_weights(resolved, actual_keys),
-            l2_reg=selected_l2_reg,
-        )
-        final_ensemble = fit_residual_stumps(
-            final_fit,
-            [_feature_row(entry.features) for entry in resolved],
-            _labels(resolved),
-        )
-        hgb_payload = None
-        if model_version == "ml-hgb-v5":
-            try:
-                final_hgb = _fit_hgb_model(
-                    resolved,
-                    _date_balanced_sample_weights(resolved, actual_keys),
-                )
-            except Exception:
-                final_hgb = hgb_fit
-            if final_hgb is None:
-                final_hgb = hgb_fit
-            if final_hgb is not None:
-                hgb_payload = _serialize_hgb_model(final_hgb)
+        # Persist exactly the model evaluated above, keeping the holdout unseen.
+        hgb_payload = _serialize_hgb_model(hgb_fit) if hgb_fit is not None else None
         final_artifact = _make_artifact(
-            final_fit,
+            fit,
+            last_training_outcome=max(row.evaluated_60d_at for row in train_rows),
             status=status,
             trained_at=now,
             train_samples=len(train_rows),
@@ -1026,9 +1047,9 @@ def train_and_predict(
             calibration_slope=calibration_slope,
             calibration_intercept=calibration_intercept,
             oos_auc=oos_auc,
-            ensemble_blend_weight=(blend_weight if final_ensemble.stumps else 0.0)
+            ensemble_blend_weight=(blend_weight if ensemble.stumps else 0.0)
             if model_version == "ml-alpha-v4" else 0.0,
-            stumps=final_ensemble.stumps if model_version == "ml-alpha-v4" else (),
+            stumps=ensemble.stumps if model_version == "ml-alpha-v4" else (),
             model_version=model_version,
             hgb_model=hgb_payload,
         )

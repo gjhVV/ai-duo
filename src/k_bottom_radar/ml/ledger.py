@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import math
 import os
 from datetime import date
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, Sequence
 
 from ..ml_models import LedgerEntry, LedgerStats, MLFeatureVector
 from ..models import RadarSnapshot
@@ -102,6 +103,29 @@ def load_ledger(path: str | Path) -> list[LedgerEntry]:
             except Exception as exc:
                 raise ValueError(f"invalid ledger row at {ledger_path}:{line_number}: {exc}") from exc
     return entries
+
+
+def mature_history(
+    live: Sequence[LedgerEntry], bootstrap: Sequence[LedgerEntry], *,
+    as_of: date, min_live_only_samples: int | None = None,
+) -> tuple[list[LedgerEntry], set[tuple[date, str]], bool]:
+    """Use known outcomes only. Prefer a live pick over its replay duplicate."""
+    def eligible(row: LedgerEntry) -> bool:
+        return (
+            row.data_mode == "live" and row.evaluated_60d_at is not None
+            and row.market_date < row.evaluated_60d_at <= as_of
+            and row.return_60d_pct is not None and math.isfinite(row.return_60d_pct)
+            and (row.benchmark_return_60d_pct is None or math.isfinite(row.benchmark_return_60d_pct))
+        )
+
+    history = {(r.market_date, r.ticker): r for r in live if eligible(r)}
+    keys = set(history)
+    live_only = min_live_only_samples is not None and len(keys) >= min_live_only_samples
+    if not live_only:
+        for row in bootstrap:
+            if eligible(row):
+                history.setdefault((row.market_date, row.ticker), row)
+    return [history[key] for key in sorted(history)], keys, live_only
 
 
 def upsert_ledger_entries(

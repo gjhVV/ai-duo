@@ -332,6 +332,7 @@ def _entry(day: date, ticker: str, *, positive: bool, return60: float) -> Ledger
             op_margin_pct=8,
         ),
         return_60d_pct=return60,
+        evaluated_60d_at=day + timedelta(days=1) if return60 is not None else None,
         max_return_60d_pct=20,
         min_return_60d_pct=-5,
         hit_tp1_60d=positive,
@@ -507,7 +508,7 @@ def test_bootstrap_dynamic_trend_pages_keep_non_lowzone_sector_leader_context(
 def test_live_60d_sample_count_switches_to_live_only_training(tmp_path: Path) -> None:
     radar = RadarSnapshot.model_validate_json(RADAR_SAMPLE.read_text(encoding="utf-8"))
     actual = [
-        _entry(date(2026, 1, 1) + timedelta(days=index), f"{index:06d}", positive=True, return60=12)
+        _entry(date(2026, 1, 1) + timedelta(days=2 * index), f"{index:06d}", positive=True, return60=12)
         for index in range(60)
     ]
     bootstrap = [

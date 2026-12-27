@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import csv
+from datetime import date, datetime
 import json
 import os
 from pathlib import Path
 from typing import Any
 
-from ..ml_models import FEATURE_NAMES, LedgerEntry
-from .ledger import load_ledger
+from ..market_guard import SEOUL
+from ..ml_models import FEATURE_NAMES
+from .ledger import load_ledger, mature_history
 from .trainer import _date_balanced_sample_weights, _labels, split_walk_forward
 
 
@@ -29,6 +31,7 @@ def export_qlib_research_dataset(
     *,
     bootstrap_ledger_path: str | Path | None = None,
     train_fraction: float = 0.70,
+    as_of: date | None = None,
     min_live_only_samples: int = 60,
 ) -> dict[str, Any]:
     """Export mature, as-of feature rows for an offline Qlib PandasDataLoader.
@@ -43,26 +46,19 @@ def export_qlib_research_dataset(
     if min_live_only_samples < 1:
         raise ValueError("min_live_only_samples must be positive")
 
-    actual = [
-        row for row in load_ledger(ledger_path)
-        if row.data_mode == "live" and row.return_60d_pct is not None
-    ]
-    bootstrap = (
-        [row for row in load_ledger(bootstrap_ledger_path) if row.return_60d_pct is not None]
-        if bootstrap_ledger_path is not None else []
-    )
-    live_only_mode = len(actual) >= min_live_only_samples
-    rows = sorted(
-        actual if live_only_mode else [*actual, *bootstrap],
-        key=lambda row: (row.market_date, row.ticker),
+    as_of = as_of or datetime.now(SEOUL).date()
+    rows, actual_keys, live_only_mode = mature_history(
+        load_ledger(ledger_path), load_ledger(bootstrap_ledger_path) if bootstrap_ledger_path else [],
+        as_of=as_of, min_live_only_samples=min_live_only_samples,
     )
     if not rows:
         raise ValueError("no mature 60D ledger rows are available for Qlib export")
 
     train_rows, validation_rows = split_walk_forward(rows, train_fraction=train_fraction)
+    purged = len(rows) - len(train_rows) - len(validation_rows)
+    rows = train_rows + validation_rows
+    live_count = sum((r.market_date, r.ticker) in actual_keys for r in rows)
     labels = _labels(rows)
-    actual_keys = {(row.market_date, row.ticker) for row in actual}
-    actual_ids = {id(row) for row in actual}
     sample_weights = _date_balanced_sample_weights(rows, actual_keys)
 
     root = Path(output_dir)
@@ -82,7 +78,7 @@ def export_qlib_research_dataset(
                     "instrument": row.ticker,
                     "label": label,
                     "sample_weight": round(sample_weight, 10),
-                    "source": "live" if id(row) in actual_ids else "bootstrap",
+                    "source": "live" if key in actual_keys else "bootstrap",
                 }
                 output.update({name: feature_values.get(name) for name in FEATURE_NAMES})
                 writer.writerow(output)
@@ -110,8 +106,10 @@ def export_qlib_research_dataset(
         "label_name": "label",
         "label_definition": "trainer._labels: 60D benchmark alpha when available, otherwise same-date median alpha for 20+ rows, otherwise TP1 or +10%",
         "row_count": len(rows),
-        "live_row_count": len(actual),
-        "bootstrap_row_count": len(rows) - len(actual),
+        "as_of": as_of.isoformat(),
+        "purged_count": purged,
+        "live_row_count": live_count,
+        "bootstrap_row_count": len(rows) - live_count,
         "live_only_mode": live_only_mode,
         "train_fraction": train_fraction,
         "train_row_count": len(train_rows),

@@ -11,6 +11,7 @@ from k_bottom_radar.analysis.peak_exit import build_peak_exit_snapshot
 from k_bottom_radar.cli import main
 from k_bottom_radar.ml.ledger import upsert_ledger_entries
 from k_bottom_radar.ml.qlib_export import export_qlib_research_dataset
+from k_bottom_radar.ml.trainer import split_walk_forward
 from k_bottom_radar.ml_models import FEATURE_NAMES, LedgerEntry, MLFeatureVector
 from k_bottom_radar.config import RadarConfig
 
@@ -42,6 +43,7 @@ def _entry(
             leader_dist_52w_high_pct=-8.0,
         ),
         return_60d_pct=return_60d,
+        evaluated_60d_at=day + timedelta(days=1) if return_60d is not None else None,
         benchmark_return_60d_pct=benchmark_60d,
         hit_tp1_60d=return_60d is not None and return_60d >= 10.0,
     )
@@ -57,7 +59,7 @@ def test_qlib_export_is_mature_only_alpha_labeled_and_chronological(tmp_path: Pa
     ])
     upsert_ledger_entries(bootstrap_path, [
         _entry("000003", date(2026, 1, 7), 3.0, 4.0),
-        _entry("000004", date(2026, 1, 8), -5.0, 0.0),
+        _entry("000004", date(2026, 1, 9), -5.0, 0.0),
     ])
 
     output = tmp_path / "qlib"
@@ -68,7 +70,7 @@ def test_qlib_export_is_mature_only_alpha_labeled_and_chronological(tmp_path: Pa
     assert manifest["row_count"] == 4
     assert manifest["train_row_count"] == 3
     assert manifest["validation_row_count"] == 1
-    assert manifest["validation_start_date"] == "2026-01-08"
+    assert manifest["validation_start_date"] == "2026-01-09"
     assert len(rows[0]) == 2 + len(FEATURE_NAMES) + 3
     assert [row["datetime"] for row in rows] == sorted(row["datetime"] for row in rows)
     labels = {(row["instrument"], row["datetime"]): int(row["label"]) for row in rows}
@@ -133,3 +135,27 @@ def test_event_backtest_slippage_and_fees_reduce_net_return() -> None:
     assert stressed.meta.execution_slippage_bps_per_side == 25
     assert stressed.strategy_backtests[0].avg_net_return_pct < base.strategy_backtests[0].avg_net_return_pct
     assert higher_fee.strategy_backtests[0].avg_net_return_pct < base.strategy_backtests[0].avg_net_return_pct
+
+def test_purge_applies_to_both_folds_and_export(tmp_path: Path) -> None:
+    start = date(2025, 1, 1)
+    rows = [_entry(f"{i:06d}", start + timedelta(days=30*i), 5, 1) for i in range(12)]
+    for r in rows:
+        r.evaluated_60d_at = r.market_date + timedelta(days=90)
+    train, validation = split_walk_forward(rows)
+    inner, val = split_walk_forward(train, 0.75)
+    assert len(train) == 5 and len(validation) == 4
+    assert all(r.evaluated_60d_at < validation[0].market_date for r in train)
+    assert not inner and val  # invalid to fall back to overlapping dates
+    rows.extend([
+        rows[0].model_copy(update={"ticker": "900001", "evaluated_60d_at": None}),
+        rows[0].model_copy(update={"ticker": "900002", "evaluated_60d_at": date(2030, 1, 1)}),
+    ])
+    ledger = tmp_path / "picks.jsonl"
+    upsert_ledger_entries(ledger, rows)
+    manifest = export_qlib_research_dataset(ledger, tmp_path, as_of=date(2026, 3, 1))
+    assert manifest["purged_count"] == 3
+    assert manifest["live_row_count"] == 9
+    with (tmp_path / "dataset.csv").open() as handle:
+        assert [r["instrument"] for r in csv.DictReader(handle)] == [
+            r.ticker for r in train + validation
+        ]

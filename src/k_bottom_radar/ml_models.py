@@ -140,7 +140,23 @@ class LedgerStats(MLContractModel):
     latest_logged_date: date | None = None
 
 
+class OOSPerformance(MLContractModel):
+    samples: int = Field(ge=0)
+    selected: int = Field(ge=0)
+    benchmark_pairs: int = Field(ge=0)
+    avg_net_return_pct: float | None = None
+    avg_net_alpha_pct: float | None = None
+    brier_score: float = Field(ge=0, le=1)
+
+
 class MLValidationSummary(MLContractModel):
+    validation_start: date | None = None
+    inner_train_samples: int = Field(default=0, ge=0)
+    inner_validation_samples: int = Field(default=0, ge=0)
+    purged_samples: int = Field(default=0, ge=0)
+    round_trip_cost_pct: float | None = Field(default=None, ge=0)
+    oos_performance: OOSPerformance | None = None
+    by_regime: dict[str, OOSPerformance] = Field(default_factory=dict)
     train_samples: int = Field(ge=0)
     oos_samples: int = Field(ge=0)
     ml_oos_hit_rate_60d_pct: float = Field(ge=0, le=100)
@@ -201,6 +217,7 @@ class MLModelArtifact(MLContractModel):
     intercept: float
     l2_reg: float = Field(gt=0)
     trained_at: datetime
+    last_training_outcome: date | None = None
     train_samples: int = Field(ge=0)
     oos_samples: int = Field(ge=0)
     oos_hit_rate_60d_pct: float = Field(ge=0, le=100)

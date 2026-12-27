@@ -872,6 +872,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--bootstrap-ledger", type=Path, default=Path("data/history/bootstrap_ledger.jsonl")
     )
     qlib_export_parser.add_argument("--output", type=Path, default=Path("data/research/qlib"))
+    qlib_export_parser.add_argument("--date", type=date.fromisoformat)
     qlib_export_parser.add_argument("--train-fraction", type=float, default=0.70)
     qlib_export_parser.add_argument("--min-live-only-samples", type=int, default=60)
     validate_ml_parser = subparsers.add_parser("validate-ml", help="validate an ML snapshot")
@@ -1129,6 +1130,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.output,
                 bootstrap_ledger_path=args.bootstrap_ledger,
                 train_fraction=args.train_fraction,
+                as_of=args.date,
                 min_live_only_samples=args.min_live_only_samples,
             )
             print(
