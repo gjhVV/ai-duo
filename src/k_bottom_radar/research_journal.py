@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+from collections import deque
 import os
 from datetime import datetime
 from pathlib import Path
@@ -36,6 +38,11 @@ def build_research_entry(
     t0 = _load_optional(t0_path, T0PatternSnapshot)
     peak = _load_optional(peak_path, PeakExitSnapshot)
     ml = _load_optional(ml_path, MLSnapshot)
+    if radar.meta.data_mode == "live":
+        for snapshot in (ml, peak, t0):
+            if snapshot and (snapshot.meta.data_mode != "live"
+                             or snapshot.meta.market_date != radar.meta.market_date):
+                raise ValueError("Research snapshots must use the same live trading date")
     artistic = next(
         (row for row in peak.strategy_backtests if row.strategy_id == "artistic_split_exit"),
         None,
@@ -44,6 +51,10 @@ def build_research_entry(
         "market_date": radar.meta.market_date.isoformat(),
         "cycle_type": cycle_type,
         "market_regime": radar.meta.market_regime,
+        "data_mode": radar.meta.data_mode,
+        "ml_verdict": ml.meta.promotion_verdict if ml else None,
+        "ml_reason": ml.meta.promotion_reason if ml else None,
+        "validation": ml.validation.model_dump(mode="json") if ml else None,
         "ml_model_version": ml.meta.model_version if ml else None,
         "ml_status": ml.meta.model_status if ml else None,
         "ml_oos_auc": ml.validation.oos_auc if ml else None,
@@ -54,34 +65,70 @@ def build_research_entry(
     }
 
 
-def append_research_entry(
-    entry: dict[str, Any],
-    *,
-    journal_path: str | Path,
-    snapshot_path: str | Path,
-) -> int:
-    """Append a single JSONL row and atomically refresh the newest 30 entries."""
-    journal = Path(journal_path)
-    snapshot = Path(snapshot_path)
-    journal.parent.mkdir(parents=True, exist_ok=True)
-    with journal.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n")
-    rows: list[dict[str, Any]] = []
-    if journal.exists():
-        with journal.open(encoding="utf-8") as handle:
+def research_key(
+    cycle_type: str, radar: RadarSnapshot, ledgers: tuple[Path, Path],
+    model: Path, snapshots: list[Path],
+) -> str:
+    """Fingerprint research inputs, ignoring clock changes and AI wording."""
+    digest = hashlib.sha256(cycle_type.encode())
+    def add(value: Any) -> None:
+        digest.update(json.dumps(value, sort_keys=True, separators=(",", ":")).encode())
+        digest.update(b"\n")
+
+    add(radar.model_dump(mode="json", exclude={"meta": {"generated_at"}, "candidates": {"__all__": {"ai_brief"}}}))
+    for path in ledgers:
+        if path.exists():
+            with path.open("rb") as source:
+                digest.update(hashlib.file_digest(source, "sha256").digest())
+        digest.update(b"\n")
+    for path in [model, *snapshots]:
+        if not path.exists():
+            add(None)
+            continue
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload.pop("trained_at", None)
+        for field in ("generated_at", "last_trained_at"):
+            payload.get("meta", {}).pop(field, None)
+        add(payload)
+    return digest.hexdigest()
+
+
+def recent_research(path: Path) -> list[dict[str, Any]]:
+    rows = deque(maxlen=30)
+    if path.exists():
+        with path.open(encoding="utf-8") as handle:
             for line in handle:
                 try:
                     row = json.loads(line)
-                except (TypeError, json.JSONDecodeError):
+                except json.JSONDecodeError:
                     continue
                 if isinstance(row, dict):
                     rows.append(row)
-    latest = list(reversed(rows[-30:]))
-    snapshot.parent.mkdir(parents=True, exist_ok=True)
-    temporary = snapshot.with_name(f".{snapshot.name}.{os.getpid()}.tmp")
-    temporary.write_text(
-        json.dumps({"entries": latest}, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
+    return list(reversed(rows))
+
+
+def write_research_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        temporary.write_text(text, encoding="utf-8")
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def append_research_entry(
+    entry: dict[str, Any], *, journal_path: Path, snapshot_path: Path,
+) -> bool:
+    """Keep the latest 30 rows and avoid duplicating unchanged cycles."""
+    latest = recent_research(journal_path)
+    changed = not any(row.get("input_key") == entry["input_key"] for row in latest)
+    if changed:
+        journal_path.parent.mkdir(parents=True, exist_ok=True)
+        with journal_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n")
+        latest.insert(0, entry)
+    write_research_text(
+        snapshot_path, json.dumps({"entries": latest[:30]}, ensure_ascii=False, indent=2) + "\n"
     )
-    temporary.replace(snapshot)
-    return len(rows)
+    return changed

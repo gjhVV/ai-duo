@@ -15,6 +15,7 @@ from statistics import pstdev
 from tempfile import NamedTemporaryFile
 from typing import Any, Iterable, Mapping, Sequence
 
+from .market_guard import SEOUL, is_krx_trading_day
 from .analysis.retrospective import classify_reference_groups
 from .collectors.cache import JsonCache
 from .collectors.krx import KRXCollector
@@ -1153,7 +1154,9 @@ def build_live_bundle(
         ]
         master = _sample_market_master(selected_master, selected_markets, max_stocks)
     else:
-        end_day = requested_day or date.today()
+        end_day = requested_day or datetime.now(SEOUL).date()
+        while requested_day is None and not is_krx_trading_day(end_day):
+            end_day -= timedelta(days=1)
         allocations = _market_allocations(selected_markets, max_stocks)
         if allocations is not None and len(selected_markets) > 1:
             master = []

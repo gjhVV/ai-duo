@@ -4,6 +4,7 @@ from datetime import timedelta
 import json
 from pathlib import Path
 
+from k_bottom_radar import cli, research_report
 from k_bottom_radar.ml.ledger import candidate_features
 from k_bottom_radar.ml.similar_cases import build_similar_cases
 from k_bottom_radar.ml_models import LedgerEntry
@@ -49,3 +50,57 @@ def test_neighbours_use_only_prior_outcomes_and_one_match_per_instrument():
     empty = build_similar_cases(radar, [], [])
     assert empty["items"][0]["stats"]["positive_rate_pct"] is None
     json.dumps(empty, allow_nan=False)
+
+
+def test_reports_deduplicate_and_send_only_changed_live_snapshots(tmp_path, monkeypatch):
+    radar = _radar()
+    source = tmp_path / "radar.json"
+    journal = tmp_path / "research.jsonl"
+    sent = []
+    monkeypatch.setattr(cli, "send_digest", lambda text: sent.append(text))
+    args = [
+        "research-cycle", "--force", "--skip-train", "--notify", "--cycle-type", "post_close",
+        "--radar", str(source), "--ledger", str(tmp_path / "empty.jsonl"),
+        "--bootstrap-ledger", str(tmp_path / "history.jsonl"), "--journal", str(journal),
+        "--t0", str(tmp_path / "t0.json"), "--peak", str(tmp_path / "peak.json"),
+        "--ml-output", str(tmp_path / "ml.json"), "--model", str(tmp_path / "model.json"),
+        "--snapshot-output", str(tmp_path / "research.json"),
+        "--exit", str(DATA / "exit_snapshot.sample.json"),
+    ]
+    source.write_text(radar.model_dump_json())
+    assert cli.main(args) == 0 and not sent
+    radar.meta.data_mode = "live"
+    source.write_text(radar.model_dump_json())
+    assert cli.main(args) == 0 and len(sent) == 1
+    radar.meta.generated_at += timedelta(minutes=15)
+    source.write_text(radar.model_dump_json())
+    assert cli.main(args) == 0 and len(sent) == 1
+    assert "매도 점검" not in sent[0]
+    assert radar.candidates[0].ticker in sent[0]
+    assert (tmp_path / "similar_cases.json").exists()
+    assert "유사" in (tmp_path / "research_report.md").read_text()
+    assert len(journal.read_text().splitlines()) == 2
+    radar.meta.market_regime = "BEAR"
+    source.write_text(radar.model_dump_json())
+    assert cli.main(args) == 0 and len(sent) == 2
+
+
+def test_digest_channels_fail_independently_without_secret_output(monkeypatch, capsys):
+    calls = []
+
+    def send(url, **kwargs):
+        calls.append(kwargs)
+        if "telegram" in url:
+            raise research_report.requests.Timeout("secret URL")
+        return type("Response", (), {"status_code": 204})()
+
+    monkeypatch.setattr(research_report.requests, "post", send)
+    assert research_report.send_digest("내용", {}) == {}
+    assert not calls
+    result = research_report.send_digest("내용", {
+        "TELEGRAM_BOT_TOKEN": "secret", "TELEGRAM_CHAT_ID": "demo",
+        "DISCORD_WEBHOOK_URL": "https://example.invalid",
+    })
+    assert result == {"telegram": "failed", "discord": "sent"}
+    assert len(calls) == 2 and not calls[-1]["allow_redirects"]
+    assert "secret" not in str(capsys.readouterr())

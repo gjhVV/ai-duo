@@ -41,7 +41,10 @@ from .models import CandidateStock, RadarSnapshot
 from .pullback_models import PullbackSnapshot
 from .t0_models import T0PatternSnapshot
 from .peak_models import PeakExitSnapshot
-from .research_journal import append_research_entry, build_research_entry
+from .research_journal import (
+    append_research_entry, build_research_entry, recent_research, research_key, write_research_text,
+)
+from .research_report import render_report, send_digest
 from .pipeline import (
     _passes_candidate_cutoffs,
     apply_sector_cap,
@@ -640,6 +643,9 @@ def research_cycle_command(
     journal_path: Path,
     snapshot_output_path: Path,
     cases_output_path: Path | None = None,
+    report_path: Path | None = None,
+    exit_path: Path | None = None,
+    notify: bool = False,
     skip_train: bool = False,
     force: bool = False,
     cache_dir: Path | None = None,
@@ -649,41 +655,64 @@ def research_cycle_command(
         raise ValueError("cycle_type must be post_close, weekend, or holiday")
     if _research_intraday_blocked(force):
         return {"status": "BLOCKED_INTRADAY", "recorded": 0}
+    radar = RadarSnapshot.model_validate_json(radar_path.read_text(encoding="utf-8"))
+    cases_path = cases_output_path or snapshot_output_path.with_name("similar_cases.json")
+    report_path = report_path or snapshot_output_path.with_name("research_report.md")
+    paths = [
+        radar_path, t0_path, peak_path, ledger_path, bootstrap_ledger_path, model_path,
+        ml_output_path, journal_path, snapshot_output_path, cases_path, report_path,
+    ]
+    if exit_path:
+        paths.append(exit_path)
+    if len({p.resolve() for p in paths}) != len(paths):
+        raise ValueError("Research input and output paths must be distinct")
+
+    exits = None
+    if exit_path and exit_path.exists():
+        snapshot = ExitSnapshot.model_validate_json(exit_path.read_text(encoding="utf-8"))
+        if snapshot.meta.data_mode == "live" and snapshot.meta.market_date == radar.meta.market_date:
+            exits = snapshot
+    inputs = [t0_path, peak_path]
+    if exits:
+        inputs.append(exit_path)
+    if skip_train:
+        inputs.append(ml_output_path)
+
+    def fingerprint() -> str:
+        return research_key(
+            cycle_type, radar, (ledger_path, bootstrap_ledger_path), model_path, inputs,
+        )
+
     if not skip_train:
         track_command(
-            radar_path,
-            ledger_path,
-            evaluate=True,
-            market_date=datetime.now(SEOUL).date(),
+            radar_path, ledger_path, evaluate=True, market_date=radar.meta.market_date,
             cache_dir=cache_dir,
         )
-        ml_train_command(
-            radar_path,
-            ledger_path,
-            model_path,
-            ml_output_path,
-            bootstrap_ledger_path=bootstrap_ledger_path,
-        )
-    cases = build_similar_cases(
-        RadarSnapshot.model_validate_json(radar_path.read_text(encoding="utf-8")),
-        load_ledger(ledger_path), load_ledger(bootstrap_ledger_path),
-    )
-    cases_path = cases_output_path or snapshot_output_path.with_name("similar_cases.json")
-    cases_path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = cases_path.with_name(f".{cases_path.name}.{os.getpid()}.tmp")
-    temporary.write_text(json.dumps(cases, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
-    temporary.replace(cases_path)
+        previous = recent_research(journal_path)
+        if not (ml_output_path.exists() and previous and previous[0].get("input_key") == fingerprint()):
+            ml_train_command(
+                radar_path, ledger_path, model_path, ml_output_path,
+                bootstrap_ledger_path=bootstrap_ledger_path,
+            )
     entry = build_research_entry(
-        cycle_type=cycle_type,
-        radar_path=radar_path,
-        t0_path=t0_path,
-        peak_path=peak_path,
-        ml_path=ml_output_path,
+        cycle_type=cycle_type, radar_path=radar_path, t0_path=t0_path,
+        peak_path=peak_path, ml_path=ml_output_path,
     )
-    count = append_research_entry(
+    entry["input_key"] = fingerprint()
+    cases = build_similar_cases(radar, load_ledger(ledger_path), load_ledger(bootstrap_ledger_path))
+    markdown, digest = render_report(radar, entry, cases, exits)
+    write_research_text(cases_path, json.dumps(cases, ensure_ascii=False, allow_nan=False) + "\n")
+    write_research_text(report_path, markdown)
+    changed = append_research_entry(
         entry, journal_path=journal_path, snapshot_path=snapshot_output_path
     )
-    return {"status": "RECORDED", "recorded": count, "entry": entry}
+    delivery = {}
+    if changed and notify and radar.meta.data_mode == "live":
+        delivery = send_digest(digest)
+    return {
+        "status": "RECORDED" if changed else "UNCHANGED", "recorded": int(changed),
+        "entry": entry, "delivery": delivery, "report": report_path,
+    }
 
 
 def _parse_bootstrap_max_stocks(value: str) -> int | None:
@@ -945,6 +974,9 @@ def build_parser() -> argparse.ArgumentParser:
     research_parser.add_argument("--journal", type=Path, default=Path("data/history/research_journal.jsonl"))
     research_parser.add_argument("--snapshot-output", type=Path, default=Path("data/research_snapshot.json"))
     research_parser.add_argument("--cases-output", type=Path, help="60D historical neighbours (default: similar_cases.json alongside snapshot)")
+    research_parser.add_argument("--report-output", type=Path, help="Korean Markdown report")
+    research_parser.add_argument("--exit", type=Path, help="include same-day live exit alerts")
+    research_parser.add_argument("--notify", action="store_true", help="send a changed live digest to configured channels")
     research_parser.add_argument("--skip-train", action="store_true")
     research_parser.add_argument("--force", action="store_true")
     research_parser.add_argument("--cache-dir", type=Path)
@@ -1185,6 +1217,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 journal_path=args.journal,
                 snapshot_output_path=args.snapshot_output,
                 cases_output_path=args.cases_output,
+                report_path=args.report_output,
+                exit_path=args.exit,
+                notify=args.notify,
                 skip_train=args.skip_train,
                 force=args.force,
                 cache_dir=args.cache_dir,
@@ -1193,8 +1228,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print("research-cycle blocked during KRX trading hours; use --force or RADAR_ALLOW_INTRADAY_RESEARCH=1")
                 return 0
             print(
-                f"research cycle recorded: {args.journal} (entries={result['recorded']}; "
-                f"snapshot={args.snapshot_output})"
+                f"research cycle {result['status']} | report={result['report']} "
+                f"| notifications={result['delivery']}"
             )
         elif args.command == "intraday-trade":
             result = run_intraday_trade(

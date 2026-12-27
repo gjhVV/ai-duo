@@ -49,10 +49,22 @@ jobs:
           restore-keys: |
             radar-cache-
 
+      - name: Reuse the latest validation result for unchanged inputs
+        uses: actions/cache@v4
+        with:
+          path: data/ml_snapshot.json
+          key: weekend-ml-${{ github.run_id }}
+          restore-keys: |
+            weekend-ml-
+
       - name: Run full research & training cycle (blocked if KRX market open)
         env:
           OPENDART_API_KEY: ${{ secrets.OPENDART_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          WEEKEND_ALERTS: ${{ vars.ENABLE_WEEKEND_ALERTS }}
           INPUT_REFRESH_BOOTSTRAP: ${{ inputs.refresh_bootstrap }}
         run: |
           python -m k_bottom_radar run --live \
@@ -69,7 +81,11 @@ jobs:
               --summary-output data/history/low_zone_backtest_summary.json \
               --cache-dir data/cache
           fi
-          python -m k_bottom_radar research-cycle \
+          REPORT_ARGS=()
+          if [ "$WEEKEND_ALERTS" = "true" ]; then
+            REPORT_ARGS+=("--notify")
+          fi
+          python -m k_bottom_radar research-cycle "${REPORT_ARGS[@]}" \
             --cycle-type weekend \
             --radar data/radar_snapshot.json \
             --t0 data/t0_pattern_snapshot.json \
@@ -80,6 +96,20 @@ jobs:
             --ml-output data/ml_snapshot.json \
             --journal data/history/research_journal.jsonl \
             --snapshot-output data/research_snapshot.json
+
+      - name: Publish research summary
+        run: cat data/research_report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload research evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: weekend-research
+          path: |
+            data/research_snapshot.json
+            data/ml_snapshot.json
+            data/research_report.md
+            data/similar_cases.json
+          retention-days: 30
 
       - name: Persist research journal & evolved ML model
         run: |

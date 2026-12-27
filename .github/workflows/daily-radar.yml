@@ -168,6 +168,9 @@ jobs:
 
       - name: Track daily picks & run ML evolution
         env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           INPUT_MARKET_DATE: ${{ inputs.market_date }}
         run: |
           TRACK_ARGS=("--snapshot" "data/radar_snapshot.json" "--ledger" "data/history/picks_ledger.jsonl" "--evaluate" "--cache-dir" "data/cache")
@@ -193,6 +196,8 @@ jobs:
             "--ml-output" "data/ml_snapshot.json"
             "--journal" "data/history/research_journal.jsonl"
             "--snapshot-output" "data/research_snapshot.json"
+            "--exit" "data/exit_snapshot.json"
+            "--notify"
             "--skip-train"
           )
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
@@ -459,7 +464,7 @@ jobs:
               print()
               print(f"### 🎨 52주 고가 전후(Peak) 검증 · 예술적 매도 전략 백테스트 ({pkm['market_date']})")
               print(
-                  f"- **표본**: 천장 하락군 `{pkm['peaked_sample_count']}` vs 추세 유지군 `{pkm['continued_sample_count']}` · 랠리 매도 백테스트 `{pkm['backtest_trade_count']}`건 (왕복 0.35% 차감)"
+                  f"- **표본**: 천장 하락군 `{pkm['peaked_sample_count']}` vs 추세 유지군 `{pkm['continued_sample_count']}` · 랠리 매도 백테스트 `{pkm['backtest_trade_count']}`건 (왕복 비용 {pkm.get('execution_fee_bps_round_trip', 35)}bp · 편도 슬리피지 {pkm.get('execution_slippage_bps_per_side', 0)}bp)"
               )
               if strats:
                   print()
@@ -480,6 +485,7 @@ jobs:
                   )
                   print(f"- **고점권 천장 위험도 상위**: {top_line}")
           PY
+          cat data/research_report.md >> /tmp/radar_report.md
           cat /tmp/radar_report.md >> "$GITHUB_STEP_SUMMARY"
           cat /tmp/radar_report.md
 
@@ -497,37 +503,6 @@ jobs:
           fi
           gh issue comment "$ISSUE_NUM" --body-file /tmp/radar_report.md
 
-      - name: Send Telegram / Discord daily push (optional)
-        if: env.TELEGRAM_BOT_TOKEN != '' || env.DISCORD_WEBHOOK_URL != ''
-        env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
-        run: |
-          python - <<'PY'
-          import json, os, requests
-          from pathlib import Path
-
-          data = json.loads(Path("data/radar_snapshot.json").read_text(encoding="utf-8"))
-          top5 = data.get("candidates", [])[:5]
-          lines = [f"📊 K-Bottom Radar ({data['meta']['market_date']} · {data['meta'].get('market_regime') or '-'})"]
-          for c in top5:
-              lines.append(f"{c['rank']}. {c['name']}({c['ticker']}) {c['current_price']:,}원 ({c['change_1d_pct']:+.1f}%) | {c['total_score']:.1f}점")
-          exit_path = Path("data/exit_snapshot.json")
-          if exit_path.exists():
-              ex = json.loads(exit_path.read_text(encoding="utf-8"))
-              alerts = [p for p in ex.get("positions", []) if p.get("status") != "HOLD"]
-              if alerts:
-                  lines.append("🚨 Exit 경보: " + ", ".join(f"{p['name']}({p['status']})" for p in alerts[:5]))
-          text = "\n".join(lines)
-          tg_token, tg_chat = os.getenv("TELEGRAM_BOT_TOKEN", ""), os.getenv("TELEGRAM_CHAT_ID", "")
-          if tg_token and tg_chat:
-              requests.post(f"https://api.telegram.org/bot{tg_token}/sendMessage", json={"chat_id": tg_chat, "text": text}, timeout=10)
-          dc_url = os.getenv("DISCORD_WEBHOOK_URL", "")
-          if dc_url:
-              requests.post(dc_url, json={"content": text[:1900]}, timeout=10)
-          PY
-
       - name: Upload radar snapshot artifact
         uses: actions/upload-artifact@v4
         with:
@@ -541,6 +516,9 @@ jobs:
             data/exit_snapshot.json
             data/ml_snapshot.json
             data/pipeline_health.json
+            data/research_snapshot.json
+            data/research_report.md
+            data/similar_cases.json
           retention-days: 30
 
       - name: Prepare static Pages bundle
