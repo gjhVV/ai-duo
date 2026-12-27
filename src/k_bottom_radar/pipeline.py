@@ -1579,9 +1579,16 @@ def build_live_bundle(
 
 def build_peak_exit_snapshot(
     bundle: Mapping[str, Any], *, config: RadarConfig | None = None,
+    fee_bps_round_trip: float = 35.0,
+    slippage_bps_per_side: float = 5.0,
 ) -> PeakExitSnapshot:
     """Build Phase 16 from the existing live bundle without extra requests."""
-    return analyze_peak_exit_snapshot(bundle, config=config or RadarConfig.from_env())
+    return analyze_peak_exit_snapshot(
+        bundle,
+        config=config or RadarConfig.from_env(),
+        fee_bps_round_trip=fee_bps_round_trip,
+        slippage_bps_per_side=slippage_bps_per_side,
+    )
 
 
 def build_pullback_snapshot(

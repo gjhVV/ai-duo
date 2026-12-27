@@ -31,6 +31,7 @@ from .ml.ledger import (
     load_ledger,
 )
 from .ml.bootstrap import run_ml_bootstrap
+from .ml.qlib_export import export_qlib_research_dataset
 from .ml.trainer import train_and_predict
 from .ml_models import MLSnapshot
 from .market_guard import SEOUL, is_krx_trading_hours
@@ -237,6 +238,8 @@ def run_command(
     pullback_output: Path | None = None,
     t0_output: Path | None = None,
     peak_output: Path | None = None,
+    peak_fee_bps: float = 35.0,
+    peak_slippage_bps: float = 5.0,
 ) -> RadarSnapshot:
     """Run a prepared bundle, validate a snapshot, or use the sample fixture.
 
@@ -253,6 +256,12 @@ def run_command(
         raise ValueError("workers must be positive")
     if min_price is not None and min_price < 0:
         raise ValueError("min_price must be zero or a positive integer")
+    if (
+        not math.isfinite(peak_fee_bps) or peak_fee_bps < 0
+        or not math.isfinite(peak_slippage_bps)
+        or peak_slippage_bps < 0 or peak_slippage_bps >= 10_000
+    ):
+        raise ValueError("peak fees must be finite and non-negative; slippage must be below 10,000 bps per side")
     active_config = RadarConfig.from_env()
     if max_per_sector is not None:
         if max_per_sector < 0:
@@ -353,7 +362,12 @@ def run_command(
                 PEAK_SAMPLE_PATH.read_text(encoding="utf-8")
             )
         else:
-            peak_snapshot = build_peak_exit_snapshot(bundle, config=active_config)
+            peak_snapshot = build_peak_exit_snapshot(
+                bundle,
+                config=active_config,
+                fee_bps_round_trip=peak_fee_bps,
+                slippage_bps_per_side=peak_slippage_bps,
+            )
     output_path.parent.mkdir(parents=True, exist_ok=True)
     temporary = output_path.with_name(f".{output_path.name}.tmp")
     temporary.write_text(snapshot.model_dump_json(indent=2) + "\n", encoding="utf-8")
@@ -737,6 +751,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--peak-output", type=Path,
         help="write Phase 16 peak distribution and exit strategy analysis from the same collection",
     )
+    run_parser.add_argument(
+        "--peak-fee-bps", type=float, default=35.0,
+        help="round-trip fees used by the peak exit backtest (default: 35 bps = 0.35%%)",
+    )
+    run_parser.add_argument(
+        "--peak-slippage-bps", type=float, default=5.0,
+        help="estimated slippage per side used by the peak exit backtest (default: 5 bps)",
+    )
     lookup_parser = subparsers.add_parser("validate-lookup", help="validate a stock lookup JSON")
     lookup_parser.add_argument("--input", type=Path, required=True, help="lookup JSON path")
     inspect_parser = subparsers.add_parser("inspect", help="diagnose one live stock by name or six-digit ticker")
@@ -842,6 +864,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="historical bootstrap ledger (default: data/history/bootstrap_ledger.jsonl)",
     )
     train_parser.add_argument("--force", action="store_true", help="allow research commands during KRX hours")
+    qlib_export_parser = subparsers.add_parser(
+        "ml-export-qlib", help="export matured ML ledger rows for offline Qlib research"
+    )
+    qlib_export_parser.add_argument("--ledger", type=Path, default=Path("data/history/picks_ledger.jsonl"))
+    qlib_export_parser.add_argument(
+        "--bootstrap-ledger", type=Path, default=Path("data/history/bootstrap_ledger.jsonl")
+    )
+    qlib_export_parser.add_argument("--output", type=Path, default=Path("data/research/qlib"))
+    qlib_export_parser.add_argument("--train-fraction", type=float, default=0.70)
+    qlib_export_parser.add_argument("--min-live-only-samples", type=int, default=60)
     validate_ml_parser = subparsers.add_parser("validate-ml", help="validate an ML snapshot")
     validate_ml_parser.add_argument("--input", type=Path, default=Path("data/ml_snapshot.json"))
     health_parser = subparsers.add_parser("health", help="check the five pipeline artifacts")
@@ -951,6 +983,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 pullback_output=args.pullback_output,
                 t0_output=args.t0_output,
                 peak_output=args.peak_output,
+                peak_fee_bps=args.peak_fee_bps,
+                peak_slippage_bps=args.peak_slippage_bps,
             )
             print(
                 f"snapshot written: {args.output} "
@@ -1088,6 +1122,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(
                 f"ML snapshot written: {args.output} "
                 f"(status={snapshot.meta.model_status}, verdict={snapshot.meta.promotion_verdict})"
+            )
+        elif args.command == "ml-export-qlib":
+            manifest = export_qlib_research_dataset(
+                args.ledger,
+                args.output,
+                bootstrap_ledger_path=args.bootstrap_ledger,
+                train_fraction=args.train_fraction,
+                min_live_only_samples=args.min_live_only_samples,
+            )
+            print(
+                f"Qlib research dataset written: {args.output} "
+                f"(rows={manifest['row_count']}, train={manifest['train_row_count']}, "
+                f"validation={manifest['validation_row_count']})"
             )
         elif args.command == "ml-bootstrap":
             if _research_intraday_blocked(args.force):
