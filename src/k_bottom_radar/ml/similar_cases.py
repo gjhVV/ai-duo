@@ -84,7 +84,7 @@ def build_similar_cases(
             "live_count": sum((r.market_date, r.ticker) in keys for r in matches),
             "same_regime": _stats([r for r in matches if regime is not None
                                    and r.features.market_regime_score == regime]),
-            "positive_flow": _stats([r for r in matches if r.features.smart_money_mcap_pct > 0]),
+            "positive_flow": _stats([r for r in matches if (r.features.smart_money_mcap_pct or 0) > 0]),
             "no_breakout": _stats([r for r in matches if r.features.vol_breakout_10d == 0]),
             "examples": examples,
         })

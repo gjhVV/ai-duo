@@ -65,9 +65,9 @@ class MLFeatureVector(MLContractModel):
     dist_from_52w_low_pct: float
     dist_from_52w_high_pct: float
     volume_ratio_20d: float = Field(ge=0)
-    smart_money_mcap_pct: float
-    twin_buy_days: float
-    divergence_detected: float = Field(ge=0, le=1)
+    smart_money_mcap_pct: float | None
+    twin_buy_days: float | None
+    divergence_detected: float | None = Field(ge=0, le=1)
     catchup_gap_pct: float
     leader_dist_52w_high_pct: float
     pbr: float | None = None

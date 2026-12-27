@@ -934,8 +934,13 @@ def build_parser() -> argparse.ArgumentParser:
     bootstrap_parser.add_argument("--markets", default="KOSPI,KOSDAQ")
     bootstrap_parser.add_argument("--max-stocks", type=_parse_bootstrap_max_stocks, default=200)
     bootstrap_parser.add_argument("--workers", type=int, default=4)
-    bootstrap_parser.add_argument(
-        "--offsets", default="70,90,110,130,150,170,190,210",
+    replay = bootstrap_parser.add_mutually_exclusive_group()
+    replay.add_argument(
+        "--history-years", type=int, choices=range(1, 6),
+        help="replay 12 mature KOSPI month ends per year, use --max-stocks 0 for all listings",
+    )
+    replay.add_argument(
+        "--offsets",
         help="comma-separated trading sessions before the latest date",
     )
     bootstrap_parser.add_argument("--min-score", type=float, default=45.0)
@@ -1191,6 +1196,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 max_stocks=args.max_stocks,
                 workers=args.workers,
                 offsets=args.offsets,
+                history_years=args.history_years,
                 min_score=args.min_score,
                 top_per_offset=args.top_per_offset,
                 cache_dir=args.cache_dir,

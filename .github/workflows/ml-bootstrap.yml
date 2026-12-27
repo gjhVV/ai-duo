@@ -26,10 +26,15 @@ on:
         required: false
         default: "0"
         type: string
-      offsets:
-        description: "과거 거래일 오프셋 목록 (쉼표 구분)"
+      history_years:
+        description: "60일 성과가 확정된 월말 수집 기간 (1~5년)"
         required: false
-        default: "70,85,100,115,130,145,160,175,190,205,220,235"
+        default: "3"
+        type: string
+      offsets:
+        description: "과거 거래일 오프셋 (입력하면 월말 수집 대신 사용)"
+        required: false
+        default: ""
         type: string
       markets:
         description: "대상 시장 (KOSPI,KOSDAQ)"
@@ -44,21 +49,21 @@ on:
       reset:
         description: "기존 bootstrap_ledger.jsonl을 비우고 새로 구축할지 여부"
         required: false
-        default: true
+        default: false
         type: boolean
 
 permissions:
   contents: write
 
 concurrency:
-  group: "ml-bootstrap"
+  group: "ml-bootstrap-${{ github.ref }}"
   cancel-in-progress: false
 
 jobs:
   bootstrap:
     name: Build Leakage-Safe ML Bootstrap Ledger
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 240
 
     steps:
       - name: Checkout repository
@@ -99,6 +104,7 @@ jobs:
           INPUT_LOW_ZONE_ALL: ${{ inputs.low_zone_all }}
           INPUT_MIN_SCORE: ${{ inputs.min_score }}
           INPUT_TOP_PER_OFFSET: ${{ inputs.top_per_offset }}
+          INPUT_YEARS: ${{ inputs.history_years }}
           INPUT_OFFSETS: ${{ inputs.offsets }}
           INPUT_MARKETS: ${{ inputs.markets }}
           INPUT_WORKERS: ${{ inputs.workers }}
@@ -115,21 +121,28 @@ jobs:
             "--markets" "${INPUT_MARKETS:-KOSPI,KOSDAQ}"
             "--max-stocks" "$MAX_ARG"
             "--workers" "${INPUT_WORKERS:-12}"
-            "--offsets" "${INPUT_OFFSETS:-70,85,100,115,130,145,160,175,190,205,220,235}"
             "--min-score" "${INPUT_MIN_SCORE:-0}"
             "--top-per-offset" "${INPUT_TOP_PER_OFFSET:-0}"
             "--summary-output" "data/history/low_zone_backtest_summary.json"
             "--cache-dir" "data/cache"
           )
+          if [ -n "$INPUT_OFFSETS" ]; then
+            BOOT_ARGS+=("--offsets" "$INPUT_OFFSETS")
+          else
+            BOOT_ARGS+=("--history-years" "${INPUT_YEARS:-3}")
+          fi
           if [ "${INPUT_LOW_ZONE_ALL:-true}" = "true" ]; then
             BOOT_ARGS+=("--low-zone-all")
           fi
-          if [ "${INPUT_RESET:-true}" = "true" ]; then
+          if [ "${INPUT_RESET:-false}" = "true" ]; then
             BOOT_ARGS+=("--reset")
           fi
           python -m k_bottom_radar ml-bootstrap "${BOOT_ARGS[@]}"
+          # The research-hours guard exits successfully without writing files.
+          git diff --quiet -- data/history/low_zone_backtest_summary.json || echo "refreshed=true" >> "$GITHUB_ENV"
 
       - name: Summarize bootstrap ledger
+        if: env.refreshed == 'true'
         run: |
           python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
           import json
@@ -140,7 +153,7 @@ jobs:
               print("## ML Historical Bootstrap\n\n> bootstrap_ledger.jsonl 파일이 생성되지 않았습니다.")
               raise SystemExit(0)
           rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-          print("## ML Historical Bootstrap 완료 (Phase 17 저가권 전수 백테스트)")
+          print("## ML Historical Bootstrap 완료 (Phase 25 과거 데이터 갱신)")
           print()
           print(f"- **총 누적 부트스트랩 표본**: `{len(rows)}`건")
           if rows:
@@ -152,13 +165,27 @@ jobs:
           summary_path = Path("data/history/low_zone_backtest_summary.json")
           if summary_path.exists():
               s = json.loads(summary_path.read_text(encoding="utf-8"))
+              print(f"- **이번 수집** {s['signal_dates']}개 거래일 · 수급 누락 {s['missing_flow_samples']}건")
+              for regime, group in s["by_regime"].items():
+                  print(f"- {regime} {group['signal_dates']}일 · {group['samples']}건")
               top_q = s.get("t0_top_quartile_hit_rate_60d_pct")
               bot_q = s.get("t0_bottom_quartile_hit_rate_60d_pct")
               if top_q is not None and bot_q is not None:
                   print(f"- **T0 상위 25% vs 하위 25% 60D 승률**: `{top_q:.1f}%` vs `{bot_q:.1f}%`")
           PY
 
+      - name: Upload bootstrap research data
+        if: env.refreshed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: historical-replay
+          path: |
+            data/history/bootstrap_ledger.jsonl
+            data/history/low_zone_backtest_summary.json
+          retention-days: 14
+
       - name: Persist bootstrap ledger to repository
+        if: github.ref == 'refs/heads/main' && env.refreshed == 'true' && (inputs.max_stocks == '' || inputs.max_stocks == 'all' || inputs.max_stocks == '0')
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -170,7 +197,7 @@ jobs:
           fi
           if ! git diff --cached --quiet; then
             git commit -m "chore(ml): refresh low-zone full backtest bootstrap ledger [skip ci]"
-            git pull --rebase origin main || true
+            git pull --rebase origin main
             git push origin HEAD:main
           else
             echo "No bootstrap ledger changes to commit."

@@ -77,7 +77,7 @@ jobs:
             python -m k_bottom_radar ml-bootstrap \
               --output data/history/bootstrap_ledger.jsonl \
               --max-stocks 0 --workers 12 --min-score 0 --top-per-offset 0 \
-              --low-zone-all --reset \
+              --low-zone-all \
               --summary-output data/history/low_zone_backtest_summary.json \
               --cache-dir data/cache
           fi

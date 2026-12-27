@@ -33,7 +33,6 @@ from ..pipeline import (
     _combined_market_regime,
     _indexes_as_of,
     market_regime_score,
-    relative_strength_20d_pct,
     _passes_candidate_cutoffs,
     passes_smart_flow_cutoff,
 )
@@ -43,6 +42,28 @@ from .ledger import _atomic_write, score_future_bars, upsert_ledger_entries
 
 DEFAULT_OFFSETS = (70, 90, 110, 130, 150, 170, 190, 210)
 BOOTSTRAP_HISTORY_DAYS = 550
+
+
+def _history_windows(start: date, end: date) -> list[tuple[date, date]]:
+    """Bound chart requests and keep older monthly cache keys stable."""
+    windows = []
+    while start <= end:
+        stop = min(end, date(start.year, 12, 31))
+        windows.append((start, stop))
+        start = stop + timedelta(days=1)
+    return windows
+
+
+def _monthly_offsets(sessions: Sequence[date], years: int) -> tuple[int, ...]:
+    """Take the last 12N closed months with a full lookback and 60 realised sessions."""
+    offsets = [
+        len(sessions) - i - 1
+        for i in range(len(sessions) - 61, 250, -1)
+        if sessions[i].month != sessions[i + 1].month
+    ]
+    if len(offsets) < years * 12:
+        raise ValueError(f"insufficient KOSPI history: {len(offsets)}/{years * 12} mature months")
+    return tuple(offsets[:years * 12])
 
 
 def parse_offsets(value: str | Iterable[int]) -> tuple[int, ...]:
@@ -61,7 +82,7 @@ def parse_offsets(value: str | Iterable[int]) -> tuple[int, ...]:
     return offsets
 
 
-def _feature_vector(stock: Mapping[str, Any]) -> MLFeatureVector:
+def _feature_vector(stock: Mapping[str, Any], *, flow_complete: bool = True) -> MLFeatureVector:
     flow = stock.get("flow_20d")
     flow = flow if isinstance(flow, Mapping) else {}
     sector = stock.get("sector_context")
@@ -70,9 +91,9 @@ def _feature_vector(stock: Mapping[str, Any]) -> MLFeatureVector:
         dist_from_52w_low_pct=float(stock.get("dist_from_52w_low_pct", 0.0)),
         dist_from_52w_high_pct=float(stock.get("dist_from_52w_high_pct", 0.0)),
         volume_ratio_20d=max(0.0, float(stock.get("volume_ratio_20d", 0.0))),
-        smart_money_mcap_pct=float(flow.get("smart_money_mcap_pct", 0.0)),
-        twin_buy_days=float(flow.get("twin_buy_days", 0.0)),
-        divergence_detected=float(bool(flow.get("divergence_detected", False))),
+        smart_money_mcap_pct=float(flow.get("smart_money_mcap_pct", 0.0)) if flow_complete else None,
+        twin_buy_days=float(flow.get("twin_buy_days", 0.0)) if flow_complete else None,
+        divergence_detected=float(bool(flow.get("divergence_detected", False))) if flow_complete else None,
         catchup_gap_pct=float(sector.get("catchup_gap_pct", 0.0)),
         leader_dist_52w_high_pct=float(sector.get("leader_dist_52w_high_pct", -100.0)),
         pbr=None,
@@ -205,11 +226,18 @@ def _historical_replay_checks(
     offsets: Sequence[int],
     naver_row: Mapping[str, Any],
     config: RadarConfig,
+    sessions: Sequence[date] = (),
 ) -> list[dict[str, Any]]:
     """Check historical Stage 1 and low-zone membership from bars alone."""
     checks: list[dict[str, Any]] = []
+    positions = {row["date"]: i for i, row in enumerate(daily)} if sessions else {}
     for offset in offsets:
-        anchor_index = len(daily) - offset - 1
+        if sessions:
+            anchor_index = positions.get(sessions[-offset - 1], -1)
+            if anchor_index < 251:
+                continue
+        else:
+            anchor_index = len(daily) - offset - 1
         if anchor_index < 60 or anchor_index + 60 >= len(daily):
             continue
         as_of = daily[:anchor_index + 1]
@@ -267,12 +295,9 @@ def _collect_bootstrap_entries(
     naver_collector: Any | None,
     config: RadarConfig | None,
     low_zone_all: bool = False,
+    history_years: int | None = None,
     summary_periods: dict[int, list[LedgerEntry]] | None = None,
 ) -> list[LedgerEntry]:
-    if low_zone_all:
-        # The all-zone replay is defined over the full listing master. Avoid
-        # introducing a universe sample or per-offset top-N selection bias.
-        max_stocks = None
     if max_stocks is not None and max_stocks < 1:
         raise ValueError("max_stocks must be positive or zero for all")
     if workers < 1 or top_per_offset < 0:
@@ -346,10 +371,25 @@ def _collect_bootstrap_entries(
                 continue
 
     primary = krx if active_source == "krx" else naver
-    start_day = end_day - timedelta(days=BOOTSTRAP_HISTORY_DAYS)
-    index_histories = _collect_market_index_histories(
-        primary, start_day, end_day, logging.getLogger(__name__)
-    )
+    if history_years:
+        # One year of warm-up, the requested month ends and 60 future sessions.
+        start_day = end_day - timedelta(days=366 * (history_years + 1) + 150)
+    else:
+        start_day = end_day - timedelta(days=BOOTSTRAP_HISTORY_DAYS)
+    windows = _history_windows(start_day, end_day) if history_years else [(start_day, end_day)]
+    index_histories: dict[str, dict[date, float]] = {}
+    for start, stop in windows:
+        indexes = _collect_market_index_histories(primary, start, stop, logging.getLogger(__name__))
+        if history_years and "KOSPI" not in indexes and (stop - start).days > 7:
+            raise ValueError(f"missing KOSPI benchmark for {start} ~ {stop}")
+        for market, prices in indexes.items():
+            index_histories.setdefault(market, {}).update(
+                (day, price) for day, price in prices.items() if start <= day <= stop
+            )
+    sessions = sorted(index_histories.get("KOSPI", {})) if history_years else []
+    if history_years:
+        offsets = _monthly_offsets(sessions, history_years)
+
     get_industry_map = getattr(naver, "get_industry_map", None)
     try:
         industry_map = get_industry_map(end_day) if callable(get_industry_map) else {}
@@ -367,12 +407,16 @@ def _collect_bootstrap_entries(
         ticker = str(master_row.get("ticker", "")).zfill(6)
         naver_row = naver_by_ticker.get(ticker, {})
         try:
-            daily = _daily_rows(primary.get_daily_market_data(ticker, start_day, end_day))
+            daily = _daily_rows(
+                row for start, stop in windows
+                for row in primary.get_daily_market_data(ticker, start, stop)
+            )
+            daily = [row for row in daily if row["date"] <= end_day]
             _fill_missing_historical_market_caps(daily, naver_row)
             if len(daily) < min(offsets) + 61:
                 return None
             replay_checks = _historical_replay_checks(
-                daily, offsets, naver_row, active_config
+                daily, offsets, naver_row, active_config, sessions
             )
             stage1_checks = [row for row in replay_checks if row["stage1_passed"]]
             if not stage1_checks:
@@ -387,10 +431,9 @@ def _collect_bootstrap_entries(
                 max_matched_offset = int(oldest["offset"])
                 oldest_anchor_day = oldest["anchor_day"]
                 trend_start = max(start_day, oldest_anchor_day - timedelta(days=45))
-                needed_pages = min(
-                    FULL_TREND_MAX_PAGES,
-                    max(1, math.ceil((max_matched_offset + 30) / 50)),
-                )
+                needed_pages = max(1, math.ceil((max_matched_offset + 30) / 50))
+                if not history_years:
+                    needed_pages = min(FULL_TREND_MAX_PAGES, needed_pages)
                 if active_source == "naver":
                     flow_rows = primary.get_investor_trading_value(
                         ticker, trend_start, end_day, max_pages=needed_pages
@@ -419,6 +462,7 @@ def _collect_bootstrap_entries(
             return {
                 "master": master_row,
                 "daily": daily,
+                "anchors": {check["offset"]: check["anchor_index"] for check in replay_checks},
                 "flows": flows,
                 "profile": _masked_profile(profile),
                 "naver_row": {},
@@ -433,32 +477,42 @@ def _collect_bootstrap_entries(
             collected = list(pool.map(collect_one, masters))
     raw_entries = [item for item in collected if item is not None]
 
+    regime_scores: dict[date, float | None] = {}
     generated: list[LedgerEntry] = []
     for offset in offsets:
         historical: list[dict[str, Any]] = []
         for entry in raw_entries:
             daily = entry["daily"]
-            anchor_index = len(daily) - offset - 1
-            if anchor_index < 60 or anchor_index + 60 >= len(daily):
+            anchor_index = entry["anchors"].get(offset)
+            if anchor_index is None:
                 continue
             anchor_day = daily[anchor_index]["date"]
-            regime = _combined_market_regime(_indexes_as_of(index_histories, anchor_day))
+            if anchor_day not in regime_scores:
+                indexes = _indexes_as_of(index_histories, anchor_day)
+                valid = {m: rows for m, rows in indexes.items() if anchor_day in rows and len(rows) >= 60}
+                regime_scores[anchor_day] = market_regime_score(_combined_market_regime(valid)) if valid else None
+            # RS uses just two closes. Avoid rebuilding multi-year maps for each stock.
+            start_20d = daily[anchor_index - 20]["date"]
+            rs_indexes = {
+                market: {d: prices[d] for d in (start_20d, anchor_day) if d in prices}
+                for market, prices in index_histories.items()
+            }
+            flows = entry["flows"]
+            flow_complete = not history_years or all(
+                row["date"] in flows for row in daily[anchor_index - 19:anchor_index + 1]
+            )
             stock = _build_stock_features(
-                entry["master"], daily, entry["flows"], entry["profile"], entry["naver_row"],
-                end_index=anchor_index,
-                index_histories=index_histories,
-                regime_score=market_regime_score(regime),
+                entry["master"], daily, flows if flow_complete else {}, entry["profile"], entry["naver_row"],
+                end_index=anchor_index, index_histories=rs_indexes, regime_score=regime_scores[anchor_day],
             )
             if stock is not None:
-                stock["relative_strength_20d_pct"] = relative_strength_20d_pct(
-                    daily,
-                    index_histories,
-                    str(entry["master"].get("market", "KOSPI")),
-                    end_index=anchor_index,
-                )
-            if stock is not None:
-                historical.append({"entry": entry, "stock": stock, "anchor_index": anchor_index})
-        _assign_sector_context(historical)
+                historical.append({"entry": entry, "stock": stock, "anchor_index": anchor_index,
+                                   "anchor_day": anchor_day, "flow_complete": flow_complete})
+        by_day: dict[date, list[dict[str, Any]]] = {}
+        for item in historical:
+            by_day.setdefault(item["anchor_day"], []).append(item)
+        for group in by_day.values():
+            _assign_sector_context(group)
         picks: list[LedgerEntry] = []
         for item in historical:
             entry = item["entry"]
@@ -483,6 +537,11 @@ def _collect_bootstrap_entries(
             score = float(analysis["total_score"])
             entry_price = float(daily[anchor]["close"])
             future = daily[anchor + 1:anchor + 61]
+            if sessions and any(
+                daily[anchor + step]["date"] != sessions[-offset - 1 + step]
+                for step in (20, 60)
+            ):
+                continue
             if len(future) < 60:
                 continue
             outcome = score_future_bars(entry_price, future)
@@ -507,7 +566,7 @@ def _collect_bootstrap_entries(
                     entry_price=entry_price,
                     rule_score=score,
                     grade=grade_for_score(score),
-                    features=_feature_vector(stock),
+                    features=_feature_vector(stock, flow_complete=item["flow_complete"]),
                     **outcome,
                     benchmark_return_60d_pct=benchmark_return,
                     evaluated_20d_at=daily[anchor + 20]["date"],
@@ -571,6 +630,16 @@ def _write_low_zone_summary(
     payload = {
         **_summary_metrics(entries),
         "offset_count": len(summary_periods),
+        "signal_dates": len({row.market_date for row in entries}),
+        "missing_flow_samples": sum(row.features.smart_money_mcap_pct is None for row in entries),
+        "by_regime": {
+            regime: {
+                "samples": len(group),
+                "signal_dates": len({row.market_date for row in group}),
+            }
+            for regime in ("BULL", "NEUTRAL", "BEAR", "UNKNOWN")
+            for group in [[row for row in entries if row.features.market_regime_score == market_regime_score(regime)]]
+        },
         "t0_top_quartile_hit_rate_60d_pct": _summary_metrics(top)["hit_rate_60d_pct"],
         "t0_bottom_quartile_hit_rate_60d_pct": _summary_metrics(bottom)["hit_rate_60d_pct"],
         "periods": [
@@ -595,7 +664,8 @@ def run_ml_bootstrap(
     markets: str | Iterable[str] = "KOSPI,KOSDAQ",
     max_stocks: int | None = 200,
     workers: int = 4,
-    offsets: str | Iterable[int] = DEFAULT_OFFSETS,
+    offsets: str | Iterable[int] | None = None,
+    history_years: int | None = None,
     min_score: float = 45.0,
     top_per_offset: int = 15,
     cache_dir: str | Path | None = None,
@@ -609,8 +679,10 @@ def run_ml_bootstrap(
     summary_output: str | Path | None = None,
 ) -> int:
     """Generate matured historical picks and idempotently persist the ledger."""
-    parsed_offsets = parse_offsets(offsets)
-    if low_zone_all:
+    if history_years is not None and (offsets is not None or not 1 <= history_years <= 5):
+        raise ValueError("history_years must be 1..5 and cannot be combined with offsets")
+    parsed_offsets = parse_offsets(DEFAULT_OFFSETS if offsets is None else offsets)
+    if low_zone_all and history_years is None:
         max_stocks = None
     if max_stocks == 0:
         max_stocks = None
@@ -622,6 +694,7 @@ def run_ml_bootstrap(
         "max_stocks": max_stocks,
         "workers": workers,
         "offsets": parsed_offsets,
+        "history_years": history_years,
         "min_score": min_score,
         "top_per_offset": top_per_offset,
         "market_date": market_date,
@@ -639,6 +712,8 @@ def run_ml_bootstrap(
             raise
         summary_periods.clear()
         entries = _collect_bootstrap_entries(source="naver", **options)
+    if not entries and (history_years or reset):
+        raise ValueError("empty replay, existing bootstrap ledger left unchanged")
     if summary_output is not None:
         _write_low_zone_summary(summary_output, summary_periods)
     if reset:
