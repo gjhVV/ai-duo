@@ -11,7 +11,8 @@ from k_bottom_radar.analysis.peak_exit import build_peak_exit_snapshot
 from k_bottom_radar.cli import main
 from k_bottom_radar.ml.ledger import upsert_ledger_entries
 from k_bottom_radar.ml.qlib_export import export_qlib_research_dataset
-from k_bottom_radar.ml.trainer import split_walk_forward
+from k_bottom_radar.ml.trainer import split_walk_forward, train_and_predict
+from k_bottom_radar.models import RadarSnapshot
 from k_bottom_radar.ml_models import FEATURE_NAMES, LedgerEntry, MLFeatureVector
 from k_bottom_radar.config import RadarConfig
 
@@ -159,3 +160,37 @@ def test_purge_applies_to_both_folds_and_export(tmp_path: Path) -> None:
         assert [r["instrument"] for r in csv.DictReader(handle)] == [
             r.ticker for r in train + validation
         ]
+
+
+
+def test_short_live_history_keeps_bootstrap_for_training_and_qlib(tmp_path: Path) -> None:
+    live_day = date(2026, 8, 3)
+    live = [
+        _entry(f"{i:06d}", live_day + timedelta(days=i // 20), 8.0, 2.0)
+        for i in range(60)
+    ]
+    bootstrap = [
+        _entry(f"{100 + i:06d}", date(2025, 1, 1) + timedelta(days=20 * (i // 10)), 3.0, 4.0)
+        for i in range(100)
+    ]
+    for row in live + bootstrap:
+        row.evaluated_60d_at = row.market_date + timedelta(days=90)
+    live_path = tmp_path / "picks.jsonl"
+    bootstrap_path = tmp_path / "bootstrap.jsonl"
+    upsert_ledger_entries(live_path, live)
+    upsert_ledger_entries(bootstrap_path, bootstrap)
+    radar = RadarSnapshot.model_validate_json(Path("data/radar_snapshot.sample.json").read_text())
+
+    report = train_and_predict(
+        live, radar, bootstrap_entries=bootstrap, model_path=tmp_path / "ml/model_active.json",
+    )
+    exported = export_qlib_research_dataset(
+        live_path, tmp_path / "qlib", bootstrap_ledger_path=bootstrap_path,
+        as_of=radar.meta.market_date,
+    )
+    assert report.validation.train_samples >= 30
+    assert report.validation.oos_samples >= 10
+    assert exported["bootstrap_row_count"] == 60
+    assert exported["purged_count"] == report.validation.purged_samples == 40
+    assert exported["train_row_count"] == report.validation.train_samples
+    assert exported["validation_start_date"] == report.validation.validation_start.isoformat()

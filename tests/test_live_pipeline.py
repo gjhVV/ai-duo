@@ -20,6 +20,7 @@ from k_bottom_radar.pipeline import (
     passes_smart_flow_cutoff,
 )
 import k_bottom_radar.pipeline as pipeline_module
+import k_bottom_radar.analysis.t0_pattern as t0_pattern_module
 from k_bottom_radar.config import RadarConfig
 from k_bottom_radar.screener.stage3_flow import score_stage3
 
@@ -212,6 +213,27 @@ def test_mock_live_pipeline_builds_contract_snapshot_and_backtest() -> None:
     assert len(peak_snapshot.peak_metrics) == 8
     assert len(peak_snapshot.strategy_backtests) == 5
     assert peak_calls_before == (len(naver.daily_calls), len(naver.flow_calls), len(naver.profile_calls))
+
+
+def test_live_pipeline_scores_t0_once_per_feature_record(monkeypatch) -> None:
+    original = t0_pattern_module.score_t0_launch_match
+    scored_stocks = []
+
+    def record_call(stock, **kwargs):
+        scored_stocks.append(stock)
+        return original(stock, **kwargs)
+
+    monkeypatch.setattr(t0_pattern_module, "score_t0_launch_match", record_call)
+    bundle = build_live_bundle(
+        krx_collector=MockKRXCollector(), naver_collector=MockNaverCollector(),
+        market_date=MARKET_DATE, markets="KOSPI,KOSDAQ", source="krx",
+        config=RadarConfig(opendart_api_key=None, require_positive_smart_flow=False),
+    )
+
+    assert bundle["stocks"]
+    assert all(stock.get("t0_match_score") is not None for stock in bundle["stocks"])
+    assert scored_stocks
+    assert len({id(stock) for stock in scored_stocks}) == len(scored_stocks)
 
 
 def test_live_cli_passes_options_and_writes_valid_snapshot(tmp_path, monkeypatch, caplog, capsys) -> None:

@@ -32,8 +32,8 @@ from .ledger import candidate_features, compute_ledger_stats, mature_history
 L2_REG_GRID = (0.5, 1.0, 3.0, 10.0, 30.0, 100.0, 300.0)
 DEFAULT_L2_REG = 1.0
 REGIME_SCORES: dict[Regime, float] = {"BULL": 1.0, "NEUTRAL": 0.0, "BEAR": -1.0}
-MIN_REGIME_TRAIN_DATES = 4
-MIN_REGIME_OOS_DATES = 2
+MIN_TRAIN_DATES = 4
+MIN_OOS_DATES = 2
 ROUND_TRIP_COST_PCT = 0.45  # 35 bps fees plus 5 bps slippage per side
 
 
@@ -172,6 +172,33 @@ def split_walk_forward(
         [entry for entry in ordered if entry.evaluated_60d_at < cutoff],
         [entry for entry in ordered if entry.market_date >= cutoff],
     )
+
+
+def _split_mature_history(
+    live: Sequence[LedgerEntry],
+    bootstrap: Sequence[LedgerEntry],
+    *,
+    as_of: date,
+    min_live_only_samples: int,
+    min_train_samples: int = 30,
+    min_oos_samples: int = 10,
+    train_fraction: float = 0.70,
+) -> tuple[list[LedgerEntry], list[LedgerEntry], set[tuple[date, str]], bool, int]:
+    """Switch to live-only training once its purged split has enough signal dates."""
+    rows, actual_keys, live_only = mature_history(
+        live, bootstrap, as_of=as_of, min_live_only_samples=min_live_only_samples,
+    )
+    train, holdout = split_walk_forward(rows, train_fraction=train_fraction)
+    if live_only and bootstrap and (
+        len(train) < min_train_samples
+        or len(holdout) < min_oos_samples
+        or len({row.market_date for row in train}) < MIN_TRAIN_DATES
+        or len({row.market_date for row in holdout}) < MIN_OOS_DATES
+    ):
+        rows, actual_keys, live_only = mature_history(live, bootstrap, as_of=as_of)
+        train, holdout = split_walk_forward(rows, train_fraction=train_fraction)
+    purged = len(rows) - len(train) - len(holdout)
+    return train, holdout, actual_keys, live_only, purged
 
 
 def _feature_row(
@@ -1011,10 +1038,10 @@ def _train_specialists(
     for regime, (train, holdout, report) in folds.items():
         if (
             len(train) < min_train or len(holdout) < min_oos
-            or report.train_dates < MIN_REGIME_TRAIN_DATES or report.oos_dates < MIN_REGIME_OOS_DATES
+            or report.train_dates < MIN_TRAIN_DATES or report.oos_dates < MIN_OOS_DATES
         ):
-            report.reason = (f"학습 {min_train}건·{MIN_REGIME_TRAIN_DATES}일, "
-                             f"검증 {min_oos}건·{MIN_REGIME_OOS_DATES}일 이상 필요")
+            report.reason = (f"학습 {min_train}건·{MIN_TRAIN_DATES}일, "
+                             f"검증 {min_oos}건·{MIN_OOS_DATES}일 이상 필요")
             continue
         if len(set(_labels(train))) < 2 or len(set(_labels(holdout))) < 2:
             report.reason = "학습·검증에 각각 KOSPI 초과 및 미달 사례 필요"
@@ -1029,7 +1056,7 @@ def _train_specialists(
         result = metrics.oos_performance
         report.performance = result
         report.global_performance = reference
-        if result.selected_dates < MIN_REGIME_OOS_DATES:
+        if result.selected_dates < MIN_OOS_DATES:
             failures.append("선택 종목이 2개 이상 검증일에 분산되지 않음")
         if result.brier_score >= reference.brier_score - 1e-12:
             failures.append("통합 모델 대비 Brier 개선 없음")
@@ -1065,13 +1092,12 @@ def train_and_predict(
     active_path.parent.mkdir(parents=True, exist_ok=True)
     now = datetime.now().astimezone()
     champion = _load_active(active_path)
-    resolved, actual_keys, live_only_mode = mature_history(
+    train_rows, oos_rows, actual_keys, live_only_mode, purged = _split_mature_history(
         entries, bootstrap_entries, as_of=current_snapshot.meta.market_date,
-        min_live_only_samples=min_live_only_samples,
+        min_live_only_samples=min_live_only_samples, min_train_samples=min_train_samples,
+        min_oos_samples=min_oos_samples,
     )
-    train_rows, oos_rows = split_walk_forward(resolved)
     cutoff = oos_rows[0].market_date if oos_rows else current_snapshot.meta.market_date
-    purged = len(resolved) - len(train_rows) - len(oos_rows)
     # Old artifacts were refit on holdout labels and cannot serve as OOS controls.
     if champion and (champion.last_training_outcome is None or champion.last_training_outcome >= cutoff):
         champion = None
@@ -1131,7 +1157,9 @@ def train_and_predict(
     if not validation.inner_train_samples or not validation.inner_validation_samples:
         reason += " 내부 검증 표본 부족으로 자동 튜닝을 생략했습니다."
     if live_only_mode:
-        reason += f" 실전 60D 표본 {min_live_only_samples}건 이상으로 부트스트랩을 제외하고 실전 표본만 사용했습니다."
+        reason += " 실전 표본만 사용했습니다."
+    elif len(actual_keys) >= min_live_only_samples:
+        reason += " 실전 표본의 날짜별 분할이 충분해질 때까지 부트스트랩을 함께 사용합니다."
 
     final_artifact = champion
     if promoted or champion is None:

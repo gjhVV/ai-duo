@@ -11,8 +11,8 @@ from typing import Any
 
 from ..market_guard import SEOUL
 from ..ml_models import FEATURE_NAMES
-from .ledger import load_ledger, mature_history
-from .trainer import _date_balanced_sample_weights, _labels, split_walk_forward
+from .ledger import load_ledger
+from .trainer import _date_balanced_sample_weights, _labels, _split_mature_history
 
 
 def _atomic_text(path: Path, contents: str) -> None:
@@ -47,16 +47,13 @@ def export_qlib_research_dataset(
         raise ValueError("min_live_only_samples must be positive")
 
     as_of = as_of or datetime.now(SEOUL).date()
-    rows, actual_keys, live_only_mode = mature_history(
+    train_rows, validation_rows, actual_keys, live_only_mode, purged = _split_mature_history(
         load_ledger(ledger_path), load_ledger(bootstrap_ledger_path) if bootstrap_ledger_path else [],
-        as_of=as_of, min_live_only_samples=min_live_only_samples,
+        as_of=as_of, min_live_only_samples=min_live_only_samples, train_fraction=train_fraction,
     )
+    rows = train_rows + validation_rows
     if not rows:
         raise ValueError("no mature 60D ledger rows are available for Qlib export")
-
-    train_rows, validation_rows = split_walk_forward(rows, train_fraction=train_fraction)
-    purged = len(rows) - len(train_rows) - len(validation_rows)
-    rows = train_rows + validation_rows
     live_count = sum((r.market_date, r.ticker) in actual_keys for r in rows)
     labels = _labels(rows)
     sample_weights = _date_balanced_sample_weights(rows, actual_keys)
