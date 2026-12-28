@@ -22,6 +22,8 @@ from ..ml_models import (
     MLSnapshot,
     MLValidationSummary,
     OOSPerformance,
+    Regime,
+    RegimeValidation,
 )
 from ..models import RadarSnapshot
 from .ledger import candidate_features, compute_ledger_stats, mature_history
@@ -29,6 +31,9 @@ from .ledger import candidate_features, compute_ledger_stats, mature_history
 
 L2_REG_GRID = (0.5, 1.0, 3.0, 10.0, 30.0, 100.0, 300.0)
 DEFAULT_L2_REG = 1.0
+REGIME_SCORES: dict[Regime, float] = {"BULL": 1.0, "NEUTRAL": 0.0, "BEAR": -1.0}
+MIN_REGIME_TRAIN_DATES = 4
+MIN_REGIME_OOS_DATES = 2
 ROUND_TRIP_COST_PCT = 0.45  # 35 bps fees plus 5 bps slippage per side
 
 
@@ -728,6 +733,7 @@ def _oos_performance(
                  if r.benchmark_return_60d_pct is not None]
         return OOSPerformance(
             samples=len(indices), selected=len(selected), benchmark_pairs=len(alpha),
+            selected_dates=len({row.market_date for row in selected}),
             avg_net_return_pct=float(np.mean(net)) if net else None,
             avg_net_alpha_pct=float(np.mean(alpha)) if alpha else None,
             brier_score=float(np.mean((probabilities[indices] - labels[indices]) ** 2)),
@@ -756,11 +762,7 @@ def _predictions(
     candidates = snapshot.candidates
     if not candidates:
         return []
-    regime_score = {
-        "BULL": 1.0,
-        "NEUTRAL": 0.0,
-        "BEAR": -1.0,
-    }.get(snapshot.meta.market_regime)
+    regime_score = REGIME_SCORES.get(snapshot.meta.market_regime)
     feature_vectors = [
         candidate_features(candidate, market_regime_score=regime_score)
         for candidate in candidates
@@ -813,64 +815,19 @@ def _load_active(path: Path) -> MLModelArtifact | None:
     return artifact
 
 
-def train_and_predict(
-    entries: Sequence[LedgerEntry],
-    current_snapshot: RadarSnapshot,
+def _evaluate_challenger(
+    train_rows: Sequence[LedgerEntry],
+    oos_rows: Sequence[LedgerEntry],
+    actual_keys: set[tuple[date, str]],
     *,
-    model_path: str | Path = "data/ml/model_active.json",
-    bootstrap_entries: Sequence[LedgerEntry] = (),
-    min_train_samples: int = 30,
-    min_oos_samples: int = 10,
-    min_live_only_samples: int = 60,
-    min_oos_selected: int = 3,
-    l2_reg: float | None = None,
-) -> MLSnapshot:
-    """Train a challenger, evaluate its chronological holdout, and promote safely."""
-    active_path = Path(model_path)
-    active_path.parent.mkdir(parents=True, exist_ok=True)
-    now = datetime.now().astimezone()
-    champion = _load_active(active_path)
-    resolved, actual_keys, live_only_mode = mature_history(
-        entries, bootstrap_entries, as_of=current_snapshot.meta.market_date,
-        min_live_only_samples=min_live_only_samples,
-    )
-    train_rows, oos_rows = split_walk_forward(resolved)
-    cutoff = oos_rows[0].market_date if oos_rows else current_snapshot.meta.market_date
-    purged = len(resolved) - len(train_rows) - len(oos_rows)
-    # Old artifacts were refit on holdout labels and cannot serve as OOS controls.
-    if champion and (champion.last_training_outcome is None or champion.last_training_outcome >= cutoff):
-        champion = None
-    stats = compute_ledger_stats(list(entries))
-
-    if len(train_rows) < min_train_samples or len(oos_rows) < min_oos_samples:
-        reason = (
-            f"워크포워드 최소 표본 미달: 학습 {len(train_rows)}/{min_train_samples}, "
-            f"검증 {len(oos_rows)}/{min_oos_samples}건입니다."
-        )
-        validation = MLValidationSummary(
-            train_samples=len(train_rows), oos_samples=len(oos_rows),
-            purged_samples=purged, validation_start=cutoff if oos_rows else None,
-            ml_oos_hit_rate_60d_pct=0, rule_oos_hit_rate_60d_pct=0,
-            ml_oos_avg_return_60d_pct=0, rule_oos_avg_return_60d_pct=0, brier_score=0.25,
-        )
-        return MLSnapshot(
-            schema_version="1.0.0",
-            meta={
-                "generated_at": now, "market_date": current_snapshot.meta.market_date,
-                "data_mode": current_snapshot.meta.data_mode,
-                "model_status": "ACTIVE" if champion else "SHADOW",
-                "model_version": champion.model_version if champion else "ml-alpha-v4",
-                "last_trained_at": champion.trained_at if champion else None,
-                "last_training_outcome": champion.last_training_outcome if champion else None,
-                "promotion_verdict": "INSUFFICIENT_DATA",
-                "promotion_reason": reason,
-            },
-            ledger_stats=stats,
-            validation=validation,
-            feature_importances=_feature_importances(champion) if champion else [],
-            predictions=_predictions(current_snapshot, champion) if champion else [],
-        )
-
+    now: datetime,
+    l2_reg: float | None,
+    champion: MLModelArtifact | None,
+    min_oos_selected: int,
+    purged: int = 0,
+) -> tuple[MLModelArtifact, MLValidationSummary, list[str]]:
+    """Fit on outcomes known before the holdout and apply the promotion gates."""
+    cutoff = oos_rows[0].market_date
     inner_train, inner_val = split_walk_forward(train_rows, train_fraction=0.75)
     selected_l2_reg = (
         float(l2_reg) if l2_reg is not None else select_best_l2_reg(train_rows)
@@ -989,6 +946,177 @@ def train_and_predict(
             f"기존 Champion 대비 평균 수익률/Brier 기준 미달 "
             f"(Champion {champion_return:.2f}% / {champion_brier:.4f})"
         )
+    # Persist exactly the model evaluated above, keeping the holdout unseen.
+    hgb_payload = _serialize_hgb_model(hgb_fit) if hgb_fit is not None else None
+    artifact = _make_artifact(
+        fit,
+        last_training_outcome=max(row.evaluated_60d_at for row in train_rows),
+        status="SHADOW" if guardrail_failures else "ACTIVE",
+        trained_at=now,
+        train_samples=len(train_rows),
+        oos_samples=len(oos_rows),
+        hit_rate=ml_hit,
+        avg_return=ml_return,
+        brier=brier,
+        decision_threshold=decision_threshold,
+        calibration_slope=calibration_slope,
+        calibration_intercept=calibration_intercept,
+        oos_auc=oos_auc,
+        ensemble_blend_weight=(blend_weight if ensemble.stumps else 0.0)
+        if model_version == "ml-alpha-v4" else 0.0,
+        stumps=ensemble.stumps if model_version == "ml-alpha-v4" else (),
+        model_version=model_version,
+        hgb_model=hgb_payload,
+    )
+    return artifact, validation, guardrail_failures
+
+
+RegimeFold = tuple[list[LedgerEntry], list[LedgerEntry], RegimeValidation]
+
+
+def _regime_folds(
+    train: Sequence[LedgerEntry], holdout: Sequence[LedgerEntry],
+) -> dict[Regime, RegimeFold]:
+    # Split once globally. Each specialist must use the same as-of cutoff and
+    # compare against the global model on identical rows with KOSPI outcomes.
+    def matched(rows: Sequence[LedgerEntry], score: float) -> list[LedgerEntry]:
+        return [row for row in rows if row.features.market_regime_score == score
+                and row.benchmark_return_60d_pct is not None]
+
+    folds = {}
+    for regime, score in REGIME_SCORES.items():
+        training = matched(train, score)
+        validation = matched(holdout, score)
+        summary = RegimeValidation(
+            train_samples=len(training), train_dates=len({r.market_date for r in training}),
+            oos_samples=len(validation), oos_dates=len({r.market_date for r in validation}),
+            verdict="INSUFFICIENT_DATA", reason="통합 모델의 학습·검증 표본 부족",
+        )
+        folds[regime] = training, validation, summary
+    return folds
+
+
+def _train_specialists(
+    folds: dict[Regime, RegimeFold],
+    actual_keys: set[tuple[date, str]],
+    global_model: MLModelArtifact,
+    *,
+    champion: MLModelArtifact | None,
+    min_train: int,
+    min_oos: int,
+    min_selected: int,
+    l2_reg: float | None,
+) -> dict[Regime, MLModelArtifact]:
+    accepted = {}
+    for regime, (train, holdout, report) in folds.items():
+        if (
+            len(train) < min_train or len(holdout) < min_oos
+            or report.train_dates < MIN_REGIME_TRAIN_DATES or report.oos_dates < MIN_REGIME_OOS_DATES
+        ):
+            report.reason = (f"학습 {min_train}건·{MIN_REGIME_TRAIN_DATES}일, "
+                             f"검증 {min_oos}건·{MIN_REGIME_OOS_DATES}일 이상 필요")
+            continue
+        if len(set(_labels(train))) < 2 or len(set(_labels(holdout))) < 2:
+            report.reason = "학습·검증에 각각 KOSPI 초과 및 미달 사례 필요"
+            continue
+        previous = champion.specialists.get(regime, champion) if champion else None
+        specialist, metrics, failures = _evaluate_challenger(
+            train, holdout, actual_keys, now=global_model.trained_at, l2_reg=l2_reg,
+            champion=previous, min_oos_selected=min_selected,
+        )
+        baseline = _artifact_probabilities(global_model, [r.features for r in holdout])
+        reference, _ = _oos_performance(holdout, baseline, global_model.decision_threshold)
+        result = metrics.oos_performance
+        report.performance = result
+        report.global_performance = reference
+        if result.selected_dates < MIN_REGIME_OOS_DATES:
+            failures.append("선택 종목이 2개 이상 검증일에 분산되지 않음")
+        if result.brier_score >= reference.brier_score - 1e-12:
+            failures.append("통합 모델 대비 Brier 개선 없음")
+        if (reference.avg_net_alpha_pct is not None and
+                (result.avg_net_alpha_pct is None or result.avg_net_alpha_pct < reference.avg_net_alpha_pct)):
+            failures.append("통합 모델 대비 순초과수익률 미달")
+        if global_model.model_status != "ACTIVE":
+            failures.append("통합 모델 승격 보류")
+        if failures:
+            report.verdict = "SHADOW"
+            report.reason = " · ".join(failures)
+        else:
+            report.verdict = "ACTIVE"
+            report.reason = "동일 검증 표본에서 통합 모델 대비 Brier 개선 및 순초과수익률 기준 충족"
+            accepted[regime] = specialist
+    return accepted
+
+
+def train_and_predict(
+    entries: Sequence[LedgerEntry],
+    current_snapshot: RadarSnapshot,
+    *,
+    model_path: str | Path = "data/ml/model_active.json",
+    bootstrap_entries: Sequence[LedgerEntry] = (),
+    min_train_samples: int = 30,
+    min_oos_samples: int = 10,
+    min_live_only_samples: int = 60,
+    min_oos_selected: int = 3,
+    l2_reg: float | None = None,
+) -> MLSnapshot:
+    """Train a challenger, evaluate its chronological holdout, and promote safely."""
+    active_path = Path(model_path)
+    active_path.parent.mkdir(parents=True, exist_ok=True)
+    now = datetime.now().astimezone()
+    champion = _load_active(active_path)
+    resolved, actual_keys, live_only_mode = mature_history(
+        entries, bootstrap_entries, as_of=current_snapshot.meta.market_date,
+        min_live_only_samples=min_live_only_samples,
+    )
+    train_rows, oos_rows = split_walk_forward(resolved)
+    cutoff = oos_rows[0].market_date if oos_rows else current_snapshot.meta.market_date
+    purged = len(resolved) - len(train_rows) - len(oos_rows)
+    # Old artifacts were refit on holdout labels and cannot serve as OOS controls.
+    if champion and (champion.last_training_outcome is None or champion.last_training_outcome >= cutoff):
+        champion = None
+    stats = compute_ledger_stats(list(entries))
+    folds = _regime_folds(train_rows, oos_rows)
+    reports = {name: fold[2] for name, fold in folds.items()}
+
+    if len(train_rows) < min_train_samples or len(oos_rows) < min_oos_samples:
+        reason = (
+            f"워크포워드 최소 표본 미달: 학습 {len(train_rows)}/{min_train_samples}, "
+            f"검증 {len(oos_rows)}/{min_oos_samples}건입니다."
+        )
+        validation = MLValidationSummary(
+            train_samples=len(train_rows), oos_samples=len(oos_rows),
+            purged_samples=purged, validation_start=cutoff if oos_rows else None, specialists=reports,
+            ml_oos_hit_rate_60d_pct=0, rule_oos_hit_rate_60d_pct=0,
+            ml_oos_avg_return_60d_pct=0, rule_oos_avg_return_60d_pct=0, brier_score=0.25,
+        )
+        return MLSnapshot(
+            schema_version="1.0.0",
+            meta={
+                "generated_at": now, "market_date": current_snapshot.meta.market_date,
+                "data_mode": current_snapshot.meta.data_mode,
+                "model_status": "ACTIVE" if champion else "SHADOW",
+                "model_version": champion.model_version if champion else "ml-alpha-v4",
+                "last_trained_at": champion.trained_at if champion else None,
+                "last_training_outcome": champion.last_training_outcome if champion else None,
+                "promotion_verdict": "INSUFFICIENT_DATA",
+                "promotion_reason": reason,
+            },
+            ledger_stats=stats,
+            validation=validation,
+            feature_importances=_feature_importances(champion) if champion else [],
+            predictions=_predictions(current_snapshot, champion) if champion else [],
+        )
+
+    challenger, validation, guardrail_failures = _evaluate_challenger(
+        train_rows, oos_rows, actual_keys, now=now, l2_reg=l2_reg, champion=champion,
+        min_oos_selected=min_oos_selected, purged=purged,
+    )
+    challenger.specialists = _train_specialists(
+        folds, actual_keys, challenger, champion=champion, min_train=min_train_samples,
+        min_oos=min_oos_samples, min_selected=min_oos_selected, l2_reg=l2_reg,
+    )
+    validation.specialists = reports
     promoted = not guardrail_failures
     if promoted:
         verdict = "PROMOTED"
@@ -1000,45 +1128,23 @@ def train_and_predict(
         reason = "; ".join(guardrail_failures) + (
             "; 기존 모델을 유지합니다." if champion else "; Challenger 승격을 거부했습니다."
         )
-    if not inner_train or not inner_val:
+    if not validation.inner_train_samples or not validation.inner_validation_samples:
         reason += " 내부 검증 표본 부족으로 자동 튜닝을 생략했습니다."
     if live_only_mode:
         reason += f" 실전 60D 표본 {min_live_only_samples}건 이상으로 부트스트랩을 제외하고 실전 표본만 사용했습니다."
 
     final_artifact = champion
     if promoted or champion is None:
-        # Persist exactly the model evaluated above, keeping the holdout unseen.
-        hgb_payload = _serialize_hgb_model(hgb_fit) if hgb_fit is not None else None
-        final_artifact = _make_artifact(
-            fit,
-            last_training_outcome=max(row.evaluated_60d_at for row in train_rows),
-            status=status,
-            trained_at=now,
-            train_samples=len(train_rows),
-            oos_samples=len(oos_rows),
-            hit_rate=ml_hit,
-            avg_return=ml_return,
-            brier=brier,
-            decision_threshold=decision_threshold,
-            calibration_slope=calibration_slope,
-            calibration_intercept=calibration_intercept,
-            oos_auc=oos_auc,
-            ensemble_blend_weight=(blend_weight if ensemble.stumps else 0.0)
-            if model_version == "ml-alpha-v4" else 0.0,
-            stumps=ensemble.stumps if model_version == "ml-alpha-v4" else (),
-            model_version=model_version,
-            hgb_model=hgb_payload,
-        )
-        if promoted:
-            temporary = active_path.with_name(f".{active_path.name}.tmp")
-            temporary.write_text(final_artifact.model_dump_json(indent=2) + "\n", encoding="utf-8")
-            temporary.replace(active_path)
-        else:
-            shadow_path = active_path.with_name("model_shadow.json")
-            temporary = shadow_path.with_name(f".{shadow_path.name}.tmp")
-            temporary.write_text(final_artifact.model_dump_json(indent=2) + "\n", encoding="utf-8")
-            temporary.replace(shadow_path)
+        final_artifact = challenger
+        destination = active_path if promoted else active_path.with_name("model_shadow.json")
+        temporary = destination.with_name(f".{destination.name}.tmp")
+        temporary.write_text(final_artifact.model_dump_json(indent=2) + "\n", encoding="utf-8")
+        temporary.replace(destination)
 
+    # Use a specialist only when this run has verified support for its regime.
+    scope = current_snapshot.meta.market_regime
+    specialist = challenger.specialists.get(scope)
+    predictor = specialist or final_artifact
     return MLSnapshot(
         schema_version="1.0.0",
         meta={
@@ -1046,14 +1152,15 @@ def train_and_predict(
             "market_date": current_snapshot.meta.market_date,
             "data_mode": current_snapshot.meta.data_mode,
             "model_status": status,
-            "model_version": final_artifact.model_version if final_artifact else "ml-alpha-v4",
-            "last_trained_at": final_artifact.trained_at if final_artifact else now,
-            "last_training_outcome": final_artifact.last_training_outcome if final_artifact else None,
+            "prediction_scope": scope if specialist else "GLOBAL",
+            "model_version": predictor.model_version if predictor else "ml-alpha-v4",
+            "last_trained_at": predictor.trained_at if predictor else now,
+            "last_training_outcome": predictor.last_training_outcome if predictor else None,
             "promotion_verdict": verdict,
             "promotion_reason": reason,
         },
         ledger_stats=stats,
         validation=validation,
-        feature_importances=_feature_importances(final_artifact) if final_artifact else [],
-        predictions=_predictions(current_snapshot, final_artifact) if final_artifact else [],
+        feature_importances=_feature_importances(predictor) if predictor else [],
+        predictions=_predictions(current_snapshot, predictor) if predictor else [],
     )

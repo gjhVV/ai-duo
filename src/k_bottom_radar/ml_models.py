@@ -143,13 +143,29 @@ class LedgerStats(MLContractModel):
 class OOSPerformance(MLContractModel):
     samples: int = Field(ge=0)
     selected: int = Field(ge=0)
+    selected_dates: int = Field(default=0, ge=0)
     benchmark_pairs: int = Field(ge=0)
     avg_net_return_pct: float | None = None
     avg_net_alpha_pct: float | None = None
     brier_score: float = Field(ge=0, le=1)
 
 
+Regime = Literal["BULL", "NEUTRAL", "BEAR"]
+
+
+class RegimeValidation(MLContractModel):
+    train_samples: int = Field(ge=0)
+    train_dates: int = Field(ge=0)
+    oos_samples: int = Field(ge=0)
+    oos_dates: int = Field(ge=0)
+    verdict: Literal["INSUFFICIENT_DATA", "SHADOW", "ACTIVE"]
+    reason: str
+    global_performance: OOSPerformance | None = None
+    performance: OOSPerformance | None = None
+
+
 class MLValidationSummary(MLContractModel):
+    specialists: dict[Regime, RegimeValidation] = Field(default_factory=dict)
     validation_start: date | None = None
     inner_train_samples: int = Field(default=0, ge=0)
     inner_validation_samples: int = Field(default=0, ge=0)
@@ -177,6 +193,7 @@ class DecisionStump(MLContractModel):
 
 
 class MLSnapshotMeta(MLContractModel):
+    prediction_scope: Literal["GLOBAL", "BULL", "NEUTRAL", "BEAR"] = "GLOBAL"
     generated_at: datetime
     market_date: date
     data_mode: Literal["live", "sample"]
@@ -233,9 +250,21 @@ class MLModelArtifact(MLContractModel):
     # Optional JSON tree payload keeps legacy linear artifacts readable while
     # allowing an HGB champion to survive a process restart without pickle.
     hgb_model: dict[str, Any] | None = None
+    specialists: dict[Regime, MLModelArtifact] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def vector_lengths_match(self) -> MLModelArtifact:
+        for model in self.specialists.values():
+            if (
+                model.specialists
+                or model.model_status != "ACTIVE"
+                or self.model_status != "ACTIVE"
+                or model.feature_names != self.feature_names
+                or model.last_training_outcome is None
+                or self.last_training_outcome is None
+                or model.last_training_outcome > self.last_training_outcome
+            ):
+                raise ValueError("specialists must be compatible, verified children of an active model")
         length = len(self.feature_names)
         if any(
             len(vector) != length
