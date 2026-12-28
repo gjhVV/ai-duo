@@ -20,6 +20,7 @@ from k_bottom_radar.pipeline import (
     passes_smart_flow_cutoff,
 )
 import k_bottom_radar.pipeline as pipeline_module
+import k_bottom_radar.analysis.t0_pattern as t0_pattern_module
 from k_bottom_radar.config import RadarConfig
 from k_bottom_radar.screener.stage3_flow import score_stage3
 
@@ -212,6 +213,36 @@ def test_mock_live_pipeline_builds_contract_snapshot_and_backtest() -> None:
     assert len(peak_snapshot.peak_metrics) == 8
     assert len(peak_snapshot.strategy_backtests) == 5
     assert peak_calls_before == (len(naver.daily_calls), len(naver.flow_calls), len(naver.profile_calls))
+
+
+def test_live_pipeline_scores_t0_only_after_sector_context_is_ready(monkeypatch) -> None:
+    observed_contexts = []
+    original_score = t0_pattern_module.score_t0_launch_match
+
+    def track_context(stock, *args, **kwargs):
+        context = stock.get("sector_context")
+        observed_contexts.append(dict(context) if isinstance(context, dict) else None)
+        return original_score(stock, *args, **kwargs)
+
+    monkeypatch.setattr(t0_pattern_module, "score_t0_launch_match", track_context)
+    bundle = build_live_bundle(
+        krx_collector=MockKRXCollector(),
+        naver_collector=MockNaverCollector(),
+        market_date=MARKET_DATE,
+        markets="KOSPI,KOSDAQ",
+        source="krx",
+        config=RadarConfig(
+            opendart_api_key=None,
+            min_candidate_score=0,
+            max_candidate_low_distance_pct=100,
+            max_candidate_high_distance_pct=0,
+            require_positive_smart_flow=False,
+        ),
+    )
+
+    assert observed_contexts
+    assert all(context and context.get("leader_name") for context in observed_contexts)
+    assert all(stock.get("t0_match_score") is not None for stock in bundle["stocks"])
 
 
 def test_live_cli_passes_options_and_writes_valid_snapshot(tmp_path, monkeypatch, caplog, capsys) -> None:
