@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
+from ..analysis.t0_pattern import score_t0_launch_match
 from ..collectors.cache import JsonCache
 from ..collectors.krx import KRXCollector
 from ..collectors.naver import NaverCollector, WICS_UPJONG_NAMES
@@ -561,6 +562,9 @@ def _collect_bootstrap_entries(
                     and benchmark_start > 0
                 )
                 else None
+            )
+            stock["t0_match_score"] = score_t0_launch_match(
+                stock, flow_available=bool(stock.get("flow_available"))
             )
             picks.append(
                 LedgerEntry(

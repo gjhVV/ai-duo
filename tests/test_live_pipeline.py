@@ -215,15 +215,16 @@ def test_mock_live_pipeline_builds_contract_snapshot_and_backtest() -> None:
     assert peak_calls_before == (len(naver.daily_calls), len(naver.flow_calls), len(naver.profile_calls))
 
 
-def test_live_pipeline_scores_t0_once_per_feature_record(monkeypatch) -> None:
+def test_live_pipeline_scores_t0_once_after_relative_strength(monkeypatch) -> None:
     original = t0_pattern_module.score_t0_launch_match
     scored_stocks = []
 
     def record_call(stock, **kwargs):
-        scored_stocks.append(stock)
+        scored_stocks.append((stock["ticker"], stock.get("relative_strength_20d_pct")))
         return original(stock, **kwargs)
 
     monkeypatch.setattr(t0_pattern_module, "score_t0_launch_match", record_call)
+    monkeypatch.setattr(pipeline_module, "relative_strength_20d_pct", lambda *args, **kwargs: 7.0)
     bundle = build_live_bundle(
         krx_collector=MockKRXCollector(), naver_collector=MockNaverCollector(),
         market_date=MARKET_DATE, markets="KOSPI,KOSDAQ", source="krx",
@@ -232,8 +233,7 @@ def test_live_pipeline_scores_t0_once_per_feature_record(monkeypatch) -> None:
 
     assert bundle["stocks"]
     assert all(stock.get("t0_match_score") is not None for stock in bundle["stocks"])
-    assert scored_stocks
-    assert len({id(stock) for stock in scored_stocks}) == len(scored_stocks)
+    assert sorted(scored_stocks) == sorted((stock["ticker"], 7.0) for stock in bundle["stocks"])
 
 
 def test_live_cli_passes_options_and_writes_valid_snapshot(tmp_path, monkeypatch, caplog, capsys) -> None:

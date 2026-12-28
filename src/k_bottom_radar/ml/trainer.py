@@ -195,8 +195,10 @@ def _split_mature_history(
         or len({row.market_date for row in train}) < MIN_TRAIN_DATES
         or len({row.market_date for row in holdout}) < MIN_OOS_DATES
     ):
-        rows, actual_keys, live_only = mature_history(live, bootstrap, as_of=as_of)
-        train, holdout = split_walk_forward(rows, train_fraction=train_fraction)
+        combined, _, _ = mature_history(live, bootstrap, as_of=as_of)
+        if len(combined) > len(rows):
+            rows, live_only = combined, False
+            train, holdout = split_walk_forward(rows, train_fraction=train_fraction)
     purged = len(rows) - len(train) - len(holdout)
     return train, holdout, actual_keys, live_only, purged
 

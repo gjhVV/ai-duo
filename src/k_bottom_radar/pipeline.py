@@ -625,13 +625,6 @@ def _assign_sector_context(entries: Sequence[dict[str, Any]]) -> None:
                 "catchup_gap_pct": round(min(100.0, max(0.0, leader_pos - own_pos)), 2),
                 "sector_high_count": high_count,
             }
-    from .analysis.t0_pattern import score_t0_launch_match
-    for entry in entries:
-        stock = entry.get("stock")
-        if isinstance(stock, dict):
-            stock["t0_match_score"] = score_t0_launch_match(
-                stock, flow_available=bool(stock.get("flow_available"))
-            )
 
 
 def _relative_52w_position(stock: Mapping[str, Any]) -> float:
@@ -1489,13 +1482,19 @@ def build_live_bundle(
     index_histories = _collect_market_index_histories(primary, start_day, end_day, log)
     regime = _combined_market_regime(index_histories)
     regime_score = market_regime_score(regime)
+    from .analysis.t0_pattern import score_t0_launch_match
+
     for entry in entries:
-        entry["stock"]["relative_strength_20d_pct"] = relative_strength_20d_pct(
+        stock = entry["stock"]
+        stock["relative_strength_20d_pct"] = relative_strength_20d_pct(
             entry["daily"],
             index_histories,
             str(entry["master"].get("market", "KOSPI")),
         )
-        entry["stock"]["market_regime_score"] = regime_score
+        stock["market_regime_score"] = regime_score
+        stock["t0_match_score"] = score_t0_launch_match(
+            stock, flow_available=bool(stock.get("flow_available"))
+        )
     for lookup_only in lookup_only_stocks:
         lookup_daily = lookup_only.pop("_daily_for_rs", None)
         lookup_only["relative_strength_20d_pct"] = (
