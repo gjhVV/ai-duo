@@ -27,7 +27,10 @@ def render_report(
     if validation:
         status = f"ML {entry['ml_status']} · {entry['ml_verdict']}"
         lines.append(f"- {status} · {entry['ml_model_version']} · {entry['ml_reason']}")
-        mobile.append(status)
+        scope = entry.get("prediction_scope") or "GLOBAL"
+        mobile.append(f"{status} · 예측 {scope}")
+        if validation.get("specialists"):
+            lines.append(f"- 후보 예측 모델 {scope} · 전체 검증 성과는 통합 모델 기준")
         overall = validation.get("oos_performance")
         if overall:
             metrics = (
@@ -46,6 +49,17 @@ def render_report(
                     f"- {regime} 검증 {stats['samples']}건 중 {stats['selected']}건 선택 · "
                     f"순수익 {_pct(stats['avg_net_return_pct'])} · KOSPI 대비 {_pct(stats['avg_net_alpha_pct'])}"
                 )
+        for regime, result in validation.get("specialists", {}).items():
+            detail = (
+                f"- {regime} 전용 모델 {result['verdict']} · 학습 {result['train_dates']}일 "
+                f"({result['train_samples']}건) · 검증 {result['oos_dates']}일 ({result['oos_samples']}건)"
+            )
+            if result.get("performance"):
+                detail += (
+                    f" · Brier 통합 {result['global_performance']['brier_score']:.4f} "
+                    f"→ 전용 {result['performance']['brier_score']:.4f}"
+                )
+            lines.append(f"{detail} · {result['reason']}")
     lines.append(
         f"- T0 60일 초과수익 {_pct(entry['t0_alpha_60d_pct'])} · "
         f"분할 매도 순수익 {_pct(entry['peak_artistic_net_pct'])}"

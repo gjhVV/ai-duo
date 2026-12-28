@@ -52,6 +52,7 @@ def build_research_entry(
         "cycle_type": cycle_type,
         "market_regime": radar.meta.market_regime,
         "data_mode": radar.meta.data_mode,
+        "prediction_scope": ml.meta.prediction_scope if ml else None,
         "ml_verdict": ml.meta.promotion_verdict if ml else None,
         "ml_reason": ml.meta.promotion_reason if ml else None,
         "validation": ml.validation.model_dump(mode="json") if ml else None,
@@ -88,6 +89,8 @@ def research_key(
             continue
         payload = json.loads(path.read_text(encoding="utf-8"))
         payload.pop("trained_at", None)
+        for specialist in payload.get("specialists", {}).values():
+            specialist.pop("trained_at", None)
         for field in ("generated_at", "last_trained_at"):
             payload.get("meta", {}).pop(field, None)
         add(payload)

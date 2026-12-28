@@ -534,7 +534,7 @@ def test_cli_track_train_and_validate_ml_round_trip(tmp_path: Path, capsys: pyte
     ]) == 0
     assert len(load_ledger(ledger_path)) > 0
     assert cli.main([
-        "ml-train",
+        "ml-train", "--force",
         "--snapshot", str(snapshot_path),
         "--ledger", str(ledger_path),
         "--model", str(model_path),
@@ -707,3 +707,55 @@ def test_live_pick_features_are_frozen_and_scoring_respects_available_sessions(t
     assert all(r.return_60d_pct is None for r in load_ledger(path))
     evaluate_ledger_outcomes(path, LooseProvider(), as_of_date=days[59])
     assert all(r.evaluated_60d_at == days[59] for r in load_ledger(path))
+
+
+
+def test_regime_support_counts_signal_dates_after_purging(tmp_path: Path) -> None:
+    radar = RadarSnapshot.model_validate_json(RADAR_SAMPLE.read_text())
+    radar.meta.market_regime = "BEAR"
+    rows = []
+    for i in range(10):
+        for j in range(16):
+            day = date(2025, 1, 1) + timedelta(days=30 * i)
+            row = _entry(day, f"{j:06d}", signal=j % 2, return_60=10 if j % 2 else -10)
+            row.features.market_regime_score = -1 if i in (0, 1, 5, 6, 7) else None
+            row.benchmark_return_60d_pct = 0
+            row.evaluated_60d_at = day + timedelta(days=60)
+            rows.append(row)
+    result = train_and_predict(rows, radar, model_path=tmp_path / "model.json", l2_reg=3)
+    report = result.validation.specialists["BEAR"]
+    assert result.validation.purged_samples == 32
+    assert report.train_samples == 32 and report.train_dates == 2
+    assert report.oos_samples == 16 and report.oos_dates == 1
+    assert result.validation.specialists["NEUTRAL"].train_dates == 0
+    assert report.verdict == "INSUFFICIENT_DATA"
+    assert result.meta.prediction_scope == "GLOBAL"
+
+
+def test_regime_routing_is_paired_and_round_trips(tmp_path: Path, monkeypatch) -> None:
+    radar = RadarSnapshot.model_validate_json(RADAR_SAMPLE.read_text())
+    radar.meta.market_regime = "BULL"
+    rows = []
+    # The same signal has opposite relationships in different regimes.
+    for i in range(30):
+        regime = 1 if i % 3 == 0 else -1
+        for j in range(8):
+            signal = 1 if j % 2 else -1
+            day = date(2024, 1, 1) + timedelta(days=i * 30)
+            row = _entry(day, f"{j:06d}", signal=signal, return_60=12 if signal == regime else -6)
+            row.features.market_regime_score = regime
+            row.benchmark_return_60d_pct = 0
+            rows.append(row)
+    monkeypatch.setattr(trainer_module, "_select_hgb_inner", lambda *args: None)
+    monkeypatch.setattr(trainer_module, "select_ensemble_blend_weight", lambda *args, **kwargs: 0.0)
+    path = tmp_path / "model_active.json"
+    result = train_and_predict(rows, radar, model_path=path, l2_reg=3)
+    report = result.validation.specialists["BULL"]
+    assert report.verdict == "ACTIVE", report.reason
+    assert report.performance.samples == report.global_performance.samples
+    assert report.performance.brier_score < report.global_performance.brier_score
+    assert report.performance.selected_dates >= 2
+    assert result.meta.prediction_scope == "BULL"
+    saved = MLModelArtifact.model_validate_json(path.read_text())
+    assert result.predictions == trainer_module._predictions(radar, saved.specialists["BULL"])
+    assert saved.specialists["BULL"].last_training_outcome < result.validation.validation_start

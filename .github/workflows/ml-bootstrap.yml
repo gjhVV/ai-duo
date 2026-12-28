@@ -148,7 +148,9 @@ jobs:
           fi
           python -m k_bottom_radar ml-bootstrap "${BOOT_ARGS[@]}"
           # The research-hours guard exits successfully without writing files.
-          git diff --quiet -- data/history/low_zone_backtest_summary.json || echo "refreshed=true" >> "$GITHUB_ENV"
+          if [ -n "$(git status --porcelain -- data/history/bootstrap_ledger.jsonl data/history/low_zone_backtest_summary.json)" ]; then
+            echo "refreshed=true" >> "$GITHUB_ENV"
+          fi
 
       - name: Summarize bootstrap ledger
         if: env.refreshed == 'true'
@@ -225,6 +227,8 @@ jobs:
           report = json.loads((history / "low_zone_backtest_summary.json").read_text())
           replay = load_ledger(history / "bootstrap_ledger.jsonl")
           dates = sorted({row.market_date for row in replay})
+          if not dates:
+              raise SystemExit("Replay ledger is empty.")
           radar = RadarSnapshot.model_validate_json(Path("data/radar_snapshot.sample.json").read_text())
           radar.meta.market_date = datetime.now(ZoneInfo("Asia/Seoul")).date()
           radar.meta.final_candidate_count = 0
@@ -238,8 +242,8 @@ jobs:
           validation = result.validation
           lines = [
               f"누적 표본 {len(replay)}건 · {len(dates)}개 거래일 ({dates[0]} ~ {dates[-1]})",
-              f"이번 수집 {report['total_samples']}건 · {report['signal_dates']}개 거래일 · "
-              f"수급 결측 {report['missing_flow_samples']}건",
+              f"이번 수집 {report['total_samples']}건 · {report.get('signal_dates', '미집계')}개 거래일 · "
+              f"수급 결측 {report.get('missing_flow_samples', '미집계')}건",
               f"통합 {result.meta.model_status} · {result.meta.model_version} · "
               f"학습 {validation.train_samples}건 · 검증 {validation.oos_samples}건 · "
               f"Brier {validation.brier_score:.4f} · AUC {validation.oos_auc} · "

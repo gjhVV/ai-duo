@@ -434,15 +434,18 @@ def _collect_bootstrap_entries(
                 needed_pages = max(1, math.ceil((max_matched_offset + 30) / 50))
                 if not history_years:
                     needed_pages = min(FULL_TREND_MAX_PAGES, needed_pages)
-                if active_source == "naver":
-                    flow_rows = primary.get_investor_trading_value(
-                        ticker, trend_start, end_day, max_pages=needed_pages
-                    )
-                else:
-                    flow_rows = primary.get_investor_trading_value(
-                        ticker, trend_start, end_day
-                    )
-                flows = _flow_rows(flow_rows)
+                try:
+                    if active_source == "naver":
+                        flow_rows = primary.get_investor_trading_value(
+                            ticker, trend_start, end_day, max_pages=needed_pages
+                        )
+                    else:
+                        flow_rows = primary.get_investor_trading_value(ticker, trend_start, end_day)
+                    flows = _flow_rows(flow_rows)
+                except Exception:
+                    if not history_years:
+                        raise
+                    logging.getLogger(__name__).debug("Historical flow unavailable for %s", ticker)
             try:
                 raw_profile = naver.get_stock_profile(ticker, cache_date=end_day)
                 profile = dict(raw_profile) if isinstance(raw_profile, Mapping) else {}
@@ -506,8 +509,10 @@ def _collect_bootstrap_entries(
                 end_index=anchor_index, index_histories=rs_indexes, regime_score=regime_scores[anchor_day],
             )
             if stock is not None:
-                historical.append({"entry": entry, "stock": stock, "anchor_index": anchor_index,
-                                   "anchor_day": anchor_day, "flow_complete": flow_complete})
+                historical.append({
+                    "entry": entry, "stock": stock, "anchor_index": anchor_index,
+                    "anchor_day": anchor_day, "flow_complete": flow_complete,
+                })
         by_day: dict[date, list[dict[str, Any]]] = {}
         for item in historical:
             by_day.setdefault(item["anchor_day"], []).append(item)
@@ -627,19 +632,19 @@ def _write_low_zone_summary(
     quartile_size = max(1, math.ceil(len(t0_sorted) * 0.25)) if t0_sorted else 0
     bottom = t0_sorted[:quartile_size]
     top = t0_sorted[-quartile_size:] if quartile_size else []
+    by_regime = {}
+    for regime in ("BULL", "NEUTRAL", "BEAR", "UNKNOWN"):
+        score = market_regime_score(regime)
+        group = [row for row in entries if row.features.market_regime_score == score]
+        by_regime[regime] = {
+            "samples": len(group), "signal_dates": len({row.market_date for row in group}),
+        }
     payload = {
         **_summary_metrics(entries),
         "offset_count": len(summary_periods),
         "signal_dates": len({row.market_date for row in entries}),
         "missing_flow_samples": sum(row.features.smart_money_mcap_pct is None for row in entries),
-        "by_regime": {
-            regime: {
-                "samples": len(group),
-                "signal_dates": len({row.market_date for row in group}),
-            }
-            for regime in ("BULL", "NEUTRAL", "BEAR", "UNKNOWN")
-            for group in [[row for row in entries if row.features.market_regime_score == market_regime_score(regime)]]
-        },
+        "by_regime": by_regime,
         "t0_top_quartile_hit_rate_60d_pct": _summary_metrics(top)["hit_rate_60d_pct"],
         "t0_bottom_quartile_hit_rate_60d_pct": _summary_metrics(bottom)["hit_rate_60d_pct"],
         "periods": [
