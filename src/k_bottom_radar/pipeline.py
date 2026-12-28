@@ -15,6 +15,7 @@ from statistics import pstdev
 from tempfile import NamedTemporaryFile
 from typing import Any, Iterable, Mapping, Sequence
 
+from .market_guard import SEOUL, is_krx_trading_day
 from .analysis.retrospective import classify_reference_groups
 from .collectors.cache import JsonCache
 from .collectors.krx import KRXCollector
@@ -557,10 +558,6 @@ def _build_stock_features(
         "naver_url": f"https://stock.naver.com/domestic/stock/{str(master.get('ticker', '')).zfill(6)}/price",
     }
     stock["flow_20d"]["divergence_detected"] = flow_price_divergence_detected(stock)
-    from .analysis.t0_pattern import score_t0_launch_match
-    stock["t0_match_score"] = score_t0_launch_match(
-        stock, flow_available=bool(stock.get("flow_available"))
-    )
     return stock
 
 
@@ -628,13 +625,6 @@ def _assign_sector_context(entries: Sequence[dict[str, Any]]) -> None:
                 "catchup_gap_pct": round(min(100.0, max(0.0, leader_pos - own_pos)), 2),
                 "sector_high_count": high_count,
             }
-    from .analysis.t0_pattern import score_t0_launch_match
-    for entry in entries:
-        stock = entry.get("stock")
-        if isinstance(stock, dict):
-            stock["t0_match_score"] = score_t0_launch_match(
-                stock, flow_available=bool(stock.get("flow_available"))
-            )
 
 
 def _relative_52w_position(stock: Mapping[str, Any]) -> float:
@@ -1153,7 +1143,9 @@ def build_live_bundle(
         ]
         master = _sample_market_master(selected_master, selected_markets, max_stocks)
     else:
-        end_day = requested_day or date.today()
+        end_day = requested_day or datetime.now(SEOUL).date()
+        while requested_day is None and not is_krx_trading_day(end_day):
+            end_day -= timedelta(days=1)
         allocations = _market_allocations(selected_markets, max_stocks)
         if allocations is not None and len(selected_markets) > 1:
             master = []
@@ -1490,13 +1482,19 @@ def build_live_bundle(
     index_histories = _collect_market_index_histories(primary, start_day, end_day, log)
     regime = _combined_market_regime(index_histories)
     regime_score = market_regime_score(regime)
+    from .analysis.t0_pattern import score_t0_launch_match
+
     for entry in entries:
-        entry["stock"]["relative_strength_20d_pct"] = relative_strength_20d_pct(
+        stock = entry["stock"]
+        stock["relative_strength_20d_pct"] = relative_strength_20d_pct(
             entry["daily"],
             index_histories,
             str(entry["master"].get("market", "KOSPI")),
         )
-        entry["stock"]["market_regime_score"] = regime_score
+        stock["market_regime_score"] = regime_score
+        stock["t0_match_score"] = score_t0_launch_match(
+            stock, flow_available=bool(stock.get("flow_available"))
+        )
     for lookup_only in lookup_only_stocks:
         lookup_daily = lookup_only.pop("_daily_for_rs", None)
         lookup_only["relative_strength_20d_pct"] = (
@@ -1579,9 +1577,16 @@ def build_live_bundle(
 
 def build_peak_exit_snapshot(
     bundle: Mapping[str, Any], *, config: RadarConfig | None = None,
+    fee_bps_round_trip: float = 35.0,
+    slippage_bps_per_side: float = 5.0,
 ) -> PeakExitSnapshot:
     """Build Phase 16 from the existing live bundle without extra requests."""
-    return analyze_peak_exit_snapshot(bundle, config=config or RadarConfig.from_env())
+    return analyze_peak_exit_snapshot(
+        bundle,
+        config=config or RadarConfig.from_env(),
+        fee_bps_round_trip=fee_bps_round_trip,
+        slippage_bps_per_side=slippage_bps_per_side,
+    )
 
 
 def build_pullback_snapshot(

@@ -65,7 +65,11 @@ def test_research_commands_block_intraday_and_allow_force_or_env(
 class FakeTrader:
     def __init__(self, holdings: list[dict[str, object]]) -> None:
         self.holdings = holdings
+        self.prior_orders = set()
         self.orders: list[tuple[str, str, int, int]] = []
+
+    def get_daily_orders(self, day):
+        return self.prior_orders
 
     def get_holdings(self) -> list[dict[str, object]]:
         return self.holdings
@@ -77,12 +81,16 @@ class FakeTrader:
 
 def _active_ml_snapshot(path: Path) -> None:
     ml = json.loads((DATA / "ml_snapshot.sample.json").read_text(encoding="utf-8"))
+    ml["meta"].update(data_mode="live", market_date="2026-12-22")
     ml["meta"]["model_status"] = "ACTIVE"
+    ml["meta"]["last_training_outcome"] = "2026-06-17"
+    ml["validation"]["validation_start"] = "2026-07-08"
     path.write_text(json.dumps(ml), encoding="utf-8")
 
 
 def _eligible_radar_snapshot(path: Path, *, regime: str = "NEUTRAL") -> None:
     radar = json.loads((DATA / "radar_snapshot.sample.json").read_text(encoding="utf-8"))
+    radar["meta"]["data_mode"] = "live"
     radar["meta"]["market_regime"] = regime
     radar["candidates"][0]["rebound_confirmed"] = True
     path.write_text(json.dumps(radar), encoding="utf-8")
@@ -111,6 +119,13 @@ def test_vts_trader_real_hard_block_and_dry_run(tmp_path: Path) -> None:
     assert all(row["status"] == "DRY_RUN" for row in result["trades"])
 
 
+def _live_exit(path: Path) -> Path:
+    exits = json.loads((DATA / "exit_snapshot.sample.json").read_text())
+    exits["meta"].update(data_mode="live", market_date="2026-12-23", market_regime="NEUTRAL")
+    path.write_text(json.dumps(exits))
+    return path
+
+
 def test_vts_trader_blocks_bear_buys_and_submits_mock_orders(tmp_path: Path) -> None:
     radar = tmp_path / "radar.json"
     ml = tmp_path / "ml.json"
@@ -122,12 +137,13 @@ def test_vts_trader_blocks_bear_buys_and_submits_mock_orders(tmp_path: Path) -> 
     ])
     result = run_intraday_trade(
         radar_path=radar,
-        exit_path=DATA / "exit_snapshot.sample.json",
+        exit_path=_live_exit(tmp_path / "exits.json"),
+        daily_pnl_pct=0.0,
         ml_path=ml,
         trades_path=tmp_path / "bear.jsonl",
         execute=True,
         force=True,
-        now_kst=datetime(2026, 12, 26, 10, 0, tzinfo=SEOUL),
+        now_kst=datetime(2026, 12, 23, 10, 0, tzinfo=SEOUL),
         kis_collector=trader,
         environ={"KIS_ENV": "VTS"},
     )
@@ -143,12 +159,13 @@ def test_vts_trader_blocks_bear_buys_and_submits_mock_orders(tmp_path: Path) -> 
     ])
     result = run_intraday_trade(
         radar_path=radar,
-        exit_path=DATA / "exit_snapshot.sample.json",
+        exit_path=_live_exit(tmp_path / "exits.json"),
+        daily_pnl_pct=0.0,
         ml_path=ml,
         trades_path=tmp_path / "orders.jsonl",
         execute=True,
         force=True,
-        now_kst=datetime(2026, 12, 26, 10, 0, tzinfo=SEOUL),
+        now_kst=datetime(2026, 12, 23, 10, 0, tzinfo=SEOUL),
         kis_collector=trader,
         environ={"KIS_ENV": "VTS"},
     )
@@ -156,7 +173,7 @@ def test_vts_trader_blocks_bear_buys_and_submits_mock_orders(tmp_path: Path) -> 
     assert {side for _, side, _, _ in trader.orders} == {"BUY", "SELL"}
     assert all(quantity * price <= 2_000_000 for _, _, quantity, price in trader.orders)
     records = [json.loads(line) for line in (tmp_path / "orders.jsonl").read_text(encoding="utf-8").splitlines()]
-    assert records and all(row["status"] == "SUBMITTED" for row in records)
+    assert [r["status"] for r in records] == ["PENDING", "SUBMITTED"] * len(trader.orders)
 
 
 def test_vts_execute_outside_hours_is_journaled_and_blocked(tmp_path: Path) -> None:
@@ -172,3 +189,38 @@ def test_vts_execute_outside_hours_is_journaled_and_blocked(tmp_path: Path) -> N
     )
     assert result["status"] == "BLOCKED_OUTSIDE_HOURS"
     assert json.loads(path.read_text(encoding="utf-8").strip())["status"] == "BLOCKED_OUTSIDE_HOURS"
+
+def test_vts_blocks_replays_samples_unknown_pnl_and_ambiguous_orders(tmp_path: Path) -> None:
+    _eligible_radar_snapshot(tmp_path / "radar.json")
+    _active_ml_snapshot(tmp_path / "ml.json")
+    trader = FakeTrader([{"ticker": "096530", "shares": 120}])
+    options = dict(
+        radar_path=tmp_path / "radar.json", ml_path=tmp_path / "ml.json",
+        exit_path=DATA / "exit_snapshot.sample.json", execute=True, force=True,
+        trades_path=tmp_path / "orders.jsonl", kis_collector=trader,
+        now_kst=datetime(2026, 12, 23, 10, 0, tzinfo=SEOUL), environ={"KIS_ENV": "VTS"},
+    )
+    with pytest.raises(ValueError, match="sample"):
+        run_intraday_trade(**options)
+    options["exit_path"] = _live_exit(tmp_path / "exits.json")
+    trader.prior_orders.add(("096530", "SELL"))
+    assert not run_intraday_trade(**options)["trades"]
+    trader.prior_orders.clear()
+    result = run_intraday_trade(**options)
+    assert result["status"] == "PNL_UNAVAILABLE_BUY_BLOCKED"
+    assert trader.orders and all(side == "SELL" for _, side, _, _ in trader.orders)
+    assert not run_intraday_trade(**options)["trades"]
+    trader.daily_pnl_pct = -3.0
+    assert not run_intraday_trade(**options, daily_pnl_pct=1.0)["trades"]
+    trader.daily_pnl_pct = 0.0
+    old = json.loads(options["ml_path"].read_text())
+    del old["meta"]["last_training_outcome"]
+    options["ml_path"].write_text(json.dumps(old))
+    assert run_intraday_trade(**options)["status"] == "UNVERIFIED_MODEL_BUY_BLOCKED"
+    _active_ml_snapshot(options["ml_path"])
+    trader.place_order = lambda *args: None
+    assert run_intraday_trade(**options)["status"] == "RECONCILIATION_REQUIRED"
+    assert not run_intraday_trade(**options)["trades"]
+    options["now_kst"] = datetime(2026, 12, 24, 10, tzinfo=SEOUL)
+    with pytest.raises(ValueError, match="Stale"):
+        run_intraday_trade(**options)

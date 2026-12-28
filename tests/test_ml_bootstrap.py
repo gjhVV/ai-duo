@@ -332,6 +332,7 @@ def _entry(day: date, ticker: str, *, positive: bool, return60: float) -> Ledger
             op_margin_pct=8,
         ),
         return_60d_pct=return60,
+        evaluated_60d_at=day + timedelta(days=1) if return60 is not None else None,
         max_return_60d_pct=20,
         min_return_60d_pct=-5,
         hit_tp1_60d=positive,
@@ -507,7 +508,7 @@ def test_bootstrap_dynamic_trend_pages_keep_non_lowzone_sector_leader_context(
 def test_live_60d_sample_count_switches_to_live_only_training(tmp_path: Path) -> None:
     radar = RadarSnapshot.model_validate_json(RADAR_SAMPLE.read_text(encoding="utf-8"))
     actual = [
-        _entry(date(2026, 1, 1) + timedelta(days=index), f"{index:06d}", positive=True, return60=12)
+        _entry(date(2026, 1, 1) + timedelta(days=2 * index), f"{index:06d}", positive=True, return60=12)
         for index in range(60)
     ]
     bootstrap = [
@@ -716,7 +717,7 @@ def test_ml_bootstrap_cli_forwards_options_without_network(tmp_path: Path, monke
     output = tmp_path / "bootstrap.jsonl"
     result = cli.main(
         [
-            "ml-bootstrap",
+            "ml-bootstrap", "--force",
             "--output", str(output),
             "--markets", "KOSDAQ",
             "--max-stocks", "all",
@@ -741,3 +742,69 @@ def test_ml_bootstrap_cli_forwards_options_without_network(tmp_path: Path, monke
     assert observed["low_zone_all"] is True
     assert observed["summary_output"] == tmp_path / "summary.json"
     assert "upserted=12" in capsys.readouterr().out
+
+
+
+class MonthlyKRX(ReplayKRX):
+    def __init__(self):
+        super().__init__()
+        self.days = _trading_days(END_DAY, 1300)
+        self.anchor = len(self.days) - 71
+        self.requests = []
+
+    def get_index_daily_market_data(self, market, start_date, end_date):
+        return [{"date": day, "close": 1000 + i} for i, day in enumerate(self.days)
+                if start_date <= day <= end_date]
+
+    def get_daily_market_data(self, ticker, start_date, end_date):
+        self.requests.append((start_date, end_date))
+        rows = super().get_daily_market_data(ticker, start_date, end_date)
+        for row in rows:
+            row["high"] = 180
+        return rows
+
+    def get_investor_trading_value(self, ticker, start_date, end_date):
+        if ticker == "000002":
+            raise TimeoutError("historical flow unavailable")
+        return super().get_investor_trading_value(ticker, start_date, end_date)
+
+
+def test_monthly_replay_uses_common_sessions_and_missing_flows(tmp_path):
+    krx = MonthlyKRX()
+    ledger = tmp_path / "replay.jsonl"
+    summary = tmp_path / "summary.json"
+    options = dict(
+        output_path=ledger, summary_output=summary, markets="KOSPI", source="krx",
+        market_date=END_DAY, history_years=3, low_zone_all=True, max_stocks=0,
+        krx_collector=krx, naver_collector=ReplayNaver(), workers=1,
+    )
+    assert run_ml_bootstrap(**options) == 72
+    saved = ledger.read_bytes()
+    run_ml_bootstrap(**options)
+    assert ledger.read_bytes() == saved
+    assert all(start.year == end.year for start, end in krx.requests)
+    rows = load_ledger(ledger)
+    assert len({row.market_date for row in rows}) == 36
+    for row in rows:
+        i = krx.days.index(row.market_date)
+        assert krx.days[i + 1].month != row.market_date.month
+        assert row.evaluated_60d_at == krx.days[i + 60]
+        assert row.benchmark_return_60d_pct == pytest.approx(6000 / (1000 + i), abs=0.0001)
+        assert row.features.market_regime_score == 1
+        assert (row.features.smart_money_mcap_pct is None) == (row.ticker == "000002")
+    report = json.loads(summary.read_text())
+    assert report["by_regime"]["BULL"] == {"signal_dates": 36, "samples": 72}
+    assert report["missing_flow_samples"] == 36
+
+
+def test_monthly_replay_refuses_missing_benchmark_and_preserves_ledger(tmp_path):
+    path = tmp_path / "ledger.jsonl"
+    path.write_text("keep me")
+    options = dict(output_path=path, source="krx", market_date=END_DAY,
+                   krx_collector=ReplayKRX(), naver_collector=ReplayNaver(),
+                   history_years=3, reset=True)
+    with pytest.raises(ValueError, match="KOSPI"):
+        run_ml_bootstrap(**options)
+    with pytest.raises(ValueError, match="history_years"):
+        run_ml_bootstrap(**options, offsets="70")
+    assert path.read_text() == "keep me"

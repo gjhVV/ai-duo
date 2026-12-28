@@ -65,9 +65,9 @@ class MLFeatureVector(MLContractModel):
     dist_from_52w_low_pct: float
     dist_from_52w_high_pct: float
     volume_ratio_20d: float = Field(ge=0)
-    smart_money_mcap_pct: float
-    twin_buy_days: float
-    divergence_detected: float = Field(ge=0, le=1)
+    smart_money_mcap_pct: float | None
+    twin_buy_days: float | None
+    divergence_detected: float | None = Field(ge=0, le=1)
     catchup_gap_pct: float
     leader_dist_52w_high_pct: float
     pbr: float | None = None
@@ -140,7 +140,39 @@ class LedgerStats(MLContractModel):
     latest_logged_date: date | None = None
 
 
+class OOSPerformance(MLContractModel):
+    samples: int = Field(ge=0)
+    selected: int = Field(ge=0)
+    selected_dates: int = Field(default=0, ge=0)
+    benchmark_pairs: int = Field(ge=0)
+    avg_net_return_pct: float | None = None
+    avg_net_alpha_pct: float | None = None
+    brier_score: float = Field(ge=0, le=1)
+
+
+Regime = Literal["BULL", "NEUTRAL", "BEAR"]
+
+
+class RegimeValidation(MLContractModel):
+    train_samples: int = Field(ge=0)
+    train_dates: int = Field(ge=0)
+    oos_samples: int = Field(ge=0)
+    oos_dates: int = Field(ge=0)
+    verdict: Literal["INSUFFICIENT_DATA", "SHADOW", "ACTIVE"]
+    reason: str
+    global_performance: OOSPerformance | None = None
+    performance: OOSPerformance | None = None
+
+
 class MLValidationSummary(MLContractModel):
+    specialists: dict[Regime, RegimeValidation] = Field(default_factory=dict)
+    validation_start: date | None = None
+    inner_train_samples: int = Field(default=0, ge=0)
+    inner_validation_samples: int = Field(default=0, ge=0)
+    purged_samples: int = Field(default=0, ge=0)
+    round_trip_cost_pct: float | None = Field(default=None, ge=0)
+    oos_performance: OOSPerformance | None = None
+    by_regime: dict[str, OOSPerformance] = Field(default_factory=dict)
     train_samples: int = Field(ge=0)
     oos_samples: int = Field(ge=0)
     ml_oos_hit_rate_60d_pct: float = Field(ge=0, le=100)
@@ -161,12 +193,14 @@ class DecisionStump(MLContractModel):
 
 
 class MLSnapshotMeta(MLContractModel):
+    prediction_scope: Literal["GLOBAL", "BULL", "NEUTRAL", "BEAR"] = "GLOBAL"
     generated_at: datetime
     market_date: date
     data_mode: Literal["live", "sample"]
     model_status: Literal["ACTIVE", "SHADOW"]
     model_version: str
     last_trained_at: datetime | None = None
+    last_training_outcome: date | None = None
     promotion_verdict: Literal[
         "PROMOTED", "KEPT_CHAMPION", "REJECTED_GUARDRAIL", "INSUFFICIENT_DATA"
     ]
@@ -201,6 +235,7 @@ class MLModelArtifact(MLContractModel):
     intercept: float
     l2_reg: float = Field(gt=0)
     trained_at: datetime
+    last_training_outcome: date | None = None
     train_samples: int = Field(ge=0)
     oos_samples: int = Field(ge=0)
     oos_hit_rate_60d_pct: float = Field(ge=0, le=100)
@@ -215,9 +250,21 @@ class MLModelArtifact(MLContractModel):
     # Optional JSON tree payload keeps legacy linear artifacts readable while
     # allowing an HGB champion to survive a process restart without pickle.
     hgb_model: dict[str, Any] | None = None
+    specialists: dict[Regime, MLModelArtifact] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def vector_lengths_match(self) -> MLModelArtifact:
+        for model in self.specialists.values():
+            if (
+                model.specialists
+                or model.model_status != "ACTIVE"
+                or self.model_status != "ACTIVE"
+                or model.feature_names != self.feature_names
+                or model.last_training_outcome is None
+                or self.last_training_outcome is None
+                or model.last_training_outcome > self.last_training_outcome
+            ):
+                raise ValueError("specialists must be compatible, verified children of an active model")
         length = len(self.feature_names)
         if any(
             len(vector) != length

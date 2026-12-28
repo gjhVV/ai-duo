@@ -366,18 +366,26 @@ def _sell_at_stop(row: Mapping[str, Any], stop: float) -> float:
 
 def _simulate_trade(
     sample: Mapping[str, Any], strategy_id: str,
+    *, fee_bps_round_trip: float = ROUND_TRIP_COST_PCT * 100,
+    slippage_bps_per_side: float = 0.0,
 ) -> dict[str, float | int]:
+    if (
+        not math.isfinite(fee_bps_round_trip) or fee_bps_round_trip < 0
+        or not math.isfinite(slippage_bps_per_side)
+        or slippage_bps_per_side < 0 or slippage_bps_per_side >= 10_000
+    ):
+        raise ValueError("fees must be finite and non-negative; slippage must be below 10,000 bps per side")
     bars: Sequence[Mapping[str, Any]] = sample["bars"]
     flows: Mapping[date, Mapping[str, float]] = sample["flows"]
     entry_idx = int(sample["entry_index"])
-    entry_price = _num(bars[entry_idx].get("close"))
+    slippage_rate = slippage_bps_per_side / 10_000
+    entry_price = _num(bars[entry_idx].get("close")) * (1 + slippage_rate)
     end_idx = min(len(bars) - 1, entry_idx + MAX_HOLD_DAYS)
     max_high = max(_num(bars[idx].get("high")) for idx in range(entry_idx, end_idx + 1))
     if strategy_id == "buy_and_hold_60d":
         exit_idx = min(len(bars) - 1, entry_idx + 60)
         exit_price = _num(bars[exit_idx].get("close"))
         final_exit_idx = exit_idx
-        gross_return = (exit_price / entry_price - 1) * 100
     elif strategy_id == "artistic_split_exit":
         sold: list[tuple[float, float, int]] = []
         first_done = second_done = False
@@ -432,7 +440,6 @@ def _simulate_trade(
             sold.append((1.0 - sum(weight for weight, _, _ in sold), _num(bars[end_idx].get("close")), end_idx))
         exit_price = sum(weight * price for weight, price, _ in sold)
         final_exit_idx = max(idx for _, _, idx in sold)
-        gross_return = (exit_price / entry_price - 1) * 100
     else:
         peak_high = entry_price
         prev_under_ma = False
@@ -477,8 +484,11 @@ def _simulate_trade(
                     break
                 peak_high = max(peak_high, _num(row.get("high")))
         final_exit_idx = exit_idx
-        gross_return = (exit_price / entry_price - 1) * 100
-    net_return = gross_return - ROUND_TRIP_COST_PCT
+    # Slippage is charged once on the entry and proportionally across exits;
+    # the sell fill is therefore below the signal price for every strategy.
+    exit_price *= 1 - slippage_rate
+    gross_return = (exit_price / entry_price - 1) * 100 if entry_price > 0 else -100.0
+    net_return = gross_return - fee_bps_round_trip / 100
     after_idx = final_exit_idx + 20
     avoided = 0.0
     if after_idx < len(bars) and exit_price > 0:
@@ -529,10 +539,20 @@ def _mdd(returns: Sequence[tuple[date, float]]) -> float:
     return maximum
 
 
-def _strategy_rows(samples: Sequence[Mapping[str, Any]]) -> list[ExitStrategyBacktestRow]:
+def _strategy_rows(
+    samples: Sequence[Mapping[str, Any]], *, fee_bps_round_trip: float,
+    slippage_bps_per_side: float,
+) -> list[ExitStrategyBacktestRow]:
     result: list[ExitStrategyBacktestRow] = []
     for strategy_id, label in STRATEGIES:
-        metrics = [_simulate_trade(sample, strategy_id) for sample in samples]
+        metrics = [
+            _simulate_trade(
+                sample, strategy_id,
+                fee_bps_round_trip=fee_bps_round_trip,
+                slippage_bps_per_side=slippage_bps_per_side,
+            )
+            for sample in samples
+        ]
         returns = [float(row["net_return_pct"]) for row in metrics]
         dated_returns = [
             (sample["bars"][int(row["entry_index"])]["date"], float(row["net_return_pct"]))
@@ -777,8 +797,16 @@ def _radar_items(entries: Sequence[Mapping[str, Any]], config: RadarConfig) -> l
 
 def build_peak_exit_snapshot(
     bundle: Mapping[str, Any], *, config: RadarConfig | None = None,
+    fee_bps_round_trip: float = ROUND_TRIP_COST_PCT * 100,
+    slippage_bps_per_side: float = 5.0,
 ) -> PeakExitSnapshot:
     """Build the Phase 16 report from histories already present in a bundle."""
+    if (
+        not math.isfinite(fee_bps_round_trip) or fee_bps_round_trip < 0
+        or not math.isfinite(slippage_bps_per_side)
+        or slippage_bps_per_side < 0 or slippage_bps_per_side >= 10_000
+    ):
+        raise ValueError("fees must be finite and non-negative; slippage must be below 10,000 bps per side")
     active_config = config or DEFAULT_CONFIG
     raw = bundle.get("peak_entries", bundle.get("entries", []))
     entries = [row for row in raw if isinstance(row, Mapping)] if isinstance(raw, Sequence) else []
@@ -801,10 +829,18 @@ def build_peak_exit_snapshot(
     trades = _make_trade_samples(entries, active_config)
     for trade in trades:
         trade["metrics"] = _peak_case_metrics(trade)
-    strategies = _strategy_rows(trades)
+    strategies = _strategy_rows(
+        trades,
+        fee_bps_round_trip=fee_bps_round_trip,
+        slippage_bps_per_side=slippage_bps_per_side,
+    )
     artistic = {
         normalize_ticker_code(_parts(sample["entry"])[0].get("ticker") or _parts(sample["entry"])[1].get("ticker")):
-        _simulate_trade(sample, "artistic_split_exit")["peak_capture_pct"]
+        _simulate_trade(
+            sample, "artistic_split_exit",
+            fee_bps_round_trip=fee_bps_round_trip,
+            slippage_bps_per_side=slippage_bps_per_side,
+        )["peak_capture_pct"]
         for sample in trades
     }
     cases = sorted(
@@ -837,6 +873,8 @@ def build_peak_exit_snapshot(
             "radar_item_count": len(radar),
             "recommended_strategy_id": "artistic_split_exit",
             "data_sources": list(bundle.get("data_sources", [])),
+            "execution_fee_bps_round_trip": fee_bps_round_trip,
+            "execution_slippage_bps_per_side": slippage_bps_per_side,
         },
         "peak_metrics": [item.model_dump() for item in metrics],
         "strategy_backtests": [row.model_dump() for row in strategies],

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import math
 import os
 from datetime import date
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, Sequence
 
 from ..ml_models import LedgerEntry, LedgerStats, MLFeatureVector
 from ..models import RadarSnapshot
@@ -48,7 +49,7 @@ def score_future_bars(entry_price: float, rows: list[dict[str, Any]]) -> dict[st
     }
 
 
-def _candidate_features(
+def candidate_features(
     candidate: Any, *, market_regime_score: float | None = None
 ) -> MLFeatureVector:
     flow = candidate.flow_20d
@@ -104,8 +105,31 @@ def load_ledger(path: str | Path) -> list[LedgerEntry]:
     return entries
 
 
+def mature_history(
+    live: Sequence[LedgerEntry], bootstrap: Sequence[LedgerEntry], *,
+    as_of: date, min_live_only_samples: int | None = None,
+) -> tuple[list[LedgerEntry], set[tuple[date, str]], bool]:
+    """Use known outcomes only. Prefer a live pick over its replay duplicate."""
+    def eligible(row: LedgerEntry) -> bool:
+        return (
+            row.data_mode == "live" and row.evaluated_60d_at is not None
+            and row.market_date < row.evaluated_60d_at <= as_of
+            and row.return_60d_pct is not None and math.isfinite(row.return_60d_pct)
+            and (row.benchmark_return_60d_pct is None or math.isfinite(row.benchmark_return_60d_pct))
+        )
+
+    history = {(r.market_date, r.ticker): r for r in live if eligible(r)}
+    keys = set(history)
+    live_only = min_live_only_samples is not None and len(keys) >= min_live_only_samples
+    if not live_only:
+        for row in bootstrap:
+            if eligible(row):
+                history.setdefault((row.market_date, row.ticker), row)
+    return [history[key] for key in sorted(history)], keys, live_only
+
+
 def upsert_ledger_entries(
-    path: str | Path, new_entries: list[LedgerEntry]
+    path: str | Path, new_entries: list[LedgerEntry], *, preserve_picks: bool = False,
 ) -> int:
     """Upsert entries by (market_date, ticker), retaining existing scores."""
     ledger_path = Path(path)
@@ -114,6 +138,11 @@ def upsert_ledger_entries(
         key = (entry.market_date, entry.ticker)
         old = keyed.get(key)
         if old is not None:
+            if preserve_picks:
+                # Re-running on the weekend must not rewrite Friday's signal.
+                if old.data_mode == "sample" and entry.data_mode == "live":
+                    keyed[key] = entry
+                continue
             update = entry.model_dump()
             for field in (
                 "return_20d_pct", "return_60d_pct", "benchmark_return_60d_pct", "max_return_60d_pct",
@@ -146,7 +175,7 @@ def append_snapshot_to_ledger(
             entry_price=candidate.current_price,
             rule_score=candidate.total_score,
             grade=candidate.grade,
-            features=_candidate_features(
+            features=candidate_features(
                 candidate,
                 market_regime_score={"BULL": 1.0, "NEUTRAL": 0.0, "BEAR": -1.0}.get(
                     snapshot.meta.market_regime
@@ -155,7 +184,7 @@ def append_snapshot_to_ledger(
         )
         for candidate in snapshot.candidates
     ]
-    return upsert_ledger_entries(ledger_path, entries)
+    return upsert_ledger_entries(ledger_path, entries, preserve_picks=True)
 
 
 def evaluate_ledger_outcomes(
@@ -179,7 +208,7 @@ def evaluate_ledger_outcomes(
                     close = float(row["close"])
                 except (KeyError, TypeError, ValueError):
                     continue
-                if close > 0:
+                if day <= as_of_date and math.isfinite(close) and close > 0:
                     benchmark_closes[day] = close
         except Exception:
             benchmark_closes = {}
@@ -189,21 +218,21 @@ def evaluate_ledger_outcomes(
             continue
         if (
             entry.return_20d_pct is not None
-            and entry.return_60d_pct is not None
+            and entry.return_60d_pct is not None and entry.evaluated_60d_at is not None
             and (entry.benchmark_return_60d_pct is not None or not benchmark_closes)
         ):
             continue
         rows = collector.get_daily_market_data(entry.ticker, entry.market_date, as_of_date)
-        future_rows = []
+        bars_by_day = {}
         for row in rows:
             try:
                 row_date = date.fromisoformat(str(row["date"])[:10])
                 close = float(row["close"])
             except (KeyError, TypeError, ValueError):
                 continue
-            if row_date > entry.market_date and close > 0:
-                future_rows.append((row_date, row))
-        future_rows.sort(key=lambda item: item[0])
+            if entry.market_date < row_date <= as_of_date and math.isfinite(close) and close > 0:
+                bars_by_day[row_date] = row
+        future_rows = sorted(bars_by_day.items())
         changed = False
         if entry.return_20d_pct is None and len(future_rows) >= 20:
             close20 = float(future_rows[19][1]["close"])
@@ -215,7 +244,7 @@ def evaluate_ledger_outcomes(
             )
             entry = entries[index]
             changed = True
-        if entry.return_60d_pct is None and len(future_rows) >= 60:
+        if (entry.return_60d_pct is None or entry.evaluated_60d_at is None) and len(future_rows) >= 60:
             outcome = score_future_bars(
                 entry.entry_price, [row for _, row in future_rows[:60]]
             )
@@ -230,9 +259,7 @@ def evaluate_ledger_outcomes(
             )
             changed = True
         if entry.benchmark_return_60d_pct is None and benchmark_closes:
-            evaluation_day = entry.evaluated_60d_at
-            if evaluation_day is None and len(future_rows) >= 60:
-                evaluation_day = future_rows[59][0]
+            evaluation_day = entries[index].evaluated_60d_at
             start_close = benchmark_closes.get(entry.market_date)
             end_close = benchmark_closes.get(evaluation_day) if evaluation_day else None
             if start_close is not None and end_close is not None and start_close > 0:

@@ -31,6 +31,8 @@ from .ml.ledger import (
     load_ledger,
 )
 from .ml.bootstrap import run_ml_bootstrap
+from .ml.qlib_export import export_qlib_research_dataset
+from .ml.similar_cases import build_similar_cases
 from .ml.trainer import train_and_predict
 from .ml_models import MLSnapshot
 from .market_guard import SEOUL, is_krx_trading_hours
@@ -39,7 +41,10 @@ from .models import CandidateStock, RadarSnapshot
 from .pullback_models import PullbackSnapshot
 from .t0_models import T0PatternSnapshot
 from .peak_models import PeakExitSnapshot
-from .research_journal import append_research_entry, build_research_entry
+from .research_journal import (
+    append_research_entry, build_research_entry, recent_research, research_key, write_research_text,
+)
+from .research_report import render_report, send_digest
 from .pipeline import (
     _passes_candidate_cutoffs,
     apply_sector_cap,
@@ -237,6 +242,8 @@ def run_command(
     pullback_output: Path | None = None,
     t0_output: Path | None = None,
     peak_output: Path | None = None,
+    peak_fee_bps: float = 35.0,
+    peak_slippage_bps: float = 5.0,
 ) -> RadarSnapshot:
     """Run a prepared bundle, validate a snapshot, or use the sample fixture.
 
@@ -253,6 +260,12 @@ def run_command(
         raise ValueError("workers must be positive")
     if min_price is not None and min_price < 0:
         raise ValueError("min_price must be zero or a positive integer")
+    if (
+        not math.isfinite(peak_fee_bps) or peak_fee_bps < 0
+        or not math.isfinite(peak_slippage_bps)
+        or peak_slippage_bps < 0 or peak_slippage_bps >= 10_000
+    ):
+        raise ValueError("peak fees must be finite and non-negative; slippage must be below 10,000 bps per side")
     active_config = RadarConfig.from_env()
     if max_per_sector is not None:
         if max_per_sector < 0:
@@ -353,7 +366,12 @@ def run_command(
                 PEAK_SAMPLE_PATH.read_text(encoding="utf-8")
             )
         else:
-            peak_snapshot = build_peak_exit_snapshot(bundle, config=active_config)
+            peak_snapshot = build_peak_exit_snapshot(
+                bundle,
+                config=active_config,
+                fee_bps_round_trip=peak_fee_bps,
+                slippage_bps_per_side=peak_slippage_bps,
+            )
     output_path.parent.mkdir(parents=True, exist_ok=True)
     temporary = output_path.with_name(f".{output_path.name}.tmp")
     temporary.write_text(snapshot.model_dump_json(indent=2) + "\n", encoding="utf-8")
@@ -624,6 +642,10 @@ def research_cycle_command(
     ml_output_path: Path,
     journal_path: Path,
     snapshot_output_path: Path,
+    cases_output_path: Path | None = None,
+    report_path: Path | None = None,
+    exit_path: Path | None = None,
+    notify: bool = False,
     skip_train: bool = False,
     force: bool = False,
     cache_dir: Path | None = None,
@@ -633,32 +655,63 @@ def research_cycle_command(
         raise ValueError("cycle_type must be post_close, weekend, or holiday")
     if _research_intraday_blocked(force):
         return {"status": "BLOCKED_INTRADAY", "recorded": 0}
+    radar = RadarSnapshot.model_validate_json(radar_path.read_text(encoding="utf-8"))
+    cases_path = cases_output_path or snapshot_output_path.with_name("similar_cases.json")
+    report_path = report_path or snapshot_output_path.with_name("research_report.md")
+    paths = [
+        radar_path, t0_path, peak_path, ledger_path, bootstrap_ledger_path, model_path,
+        ml_output_path, journal_path, snapshot_output_path, cases_path, report_path,
+    ]
+    if exit_path:
+        paths.append(exit_path)
+    if len({p.resolve() for p in paths}) != len(paths):
+        raise ValueError("Research input and output paths must be distinct")
+
+    exits = None
+    if exit_path and exit_path.exists():
+        snapshot = ExitSnapshot.model_validate_json(exit_path.read_text(encoding="utf-8"))
+        if snapshot.meta.data_mode == "live" and snapshot.meta.market_date == radar.meta.market_date:
+            exits = snapshot
+    inputs = [t0_path, peak_path, ml_output_path]
+    if exits:
+        inputs.append(exit_path)
+
+    def fingerprint() -> str:
+        return research_key(
+            cycle_type, radar, (ledger_path, bootstrap_ledger_path), model_path, inputs,
+        )
+
     if not skip_train:
         track_command(
-            radar_path,
-            ledger_path,
-            evaluate=True,
-            market_date=datetime.now(SEOUL).date(),
+            radar_path, ledger_path, evaluate=True, market_date=radar.meta.market_date,
             cache_dir=cache_dir,
         )
-        ml_train_command(
-            radar_path,
-            ledger_path,
-            model_path,
-            ml_output_path,
-            bootstrap_ledger_path=bootstrap_ledger_path,
-        )
+        previous = recent_research(journal_path)
+        reuse = ml_output_path.exists() and previous and previous[0].get("input_key") == fingerprint()
+        if not reuse:
+            ml_train_command(
+                radar_path, ledger_path, model_path, ml_output_path,
+                bootstrap_ledger_path=bootstrap_ledger_path,
+            )
     entry = build_research_entry(
-        cycle_type=cycle_type,
-        radar_path=radar_path,
-        t0_path=t0_path,
-        peak_path=peak_path,
-        ml_path=ml_output_path,
+        cycle_type=cycle_type, radar_path=radar_path, t0_path=t0_path,
+        peak_path=peak_path, ml_path=ml_output_path,
     )
-    count = append_research_entry(
+    entry["input_key"] = fingerprint()
+    cases = build_similar_cases(radar, load_ledger(ledger_path), load_ledger(bootstrap_ledger_path))
+    markdown, digest = render_report(radar, entry, cases, exits)
+    write_research_text(cases_path, json.dumps(cases, ensure_ascii=False, allow_nan=False) + "\n")
+    write_research_text(report_path, markdown)
+    changed = append_research_entry(
         entry, journal_path=journal_path, snapshot_path=snapshot_output_path
     )
-    return {"status": "RECORDED", "recorded": count, "entry": entry}
+    delivery = {}
+    if changed and notify and radar.meta.data_mode == "live":
+        delivery = send_digest(digest)
+    return {
+        "status": "RECORDED" if changed else "UNCHANGED", "recorded": int(changed),
+        "entry": entry, "delivery": delivery, "report": report_path,
+    }
 
 
 def _parse_bootstrap_max_stocks(value: str) -> int | None:
@@ -736,6 +789,14 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument(
         "--peak-output", type=Path,
         help="write Phase 16 peak distribution and exit strategy analysis from the same collection",
+    )
+    run_parser.add_argument(
+        "--peak-fee-bps", type=float, default=35.0,
+        help="round-trip fees used by the peak exit backtest (default: 35 bps = 0.35%%)",
+    )
+    run_parser.add_argument(
+        "--peak-slippage-bps", type=float, default=5.0,
+        help="estimated slippage per side used by the peak exit backtest (default: 5 bps)",
     )
     lookup_parser = subparsers.add_parser("validate-lookup", help="validate a stock lookup JSON")
     lookup_parser.add_argument("--input", type=Path, required=True, help="lookup JSON path")
@@ -842,6 +903,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="historical bootstrap ledger (default: data/history/bootstrap_ledger.jsonl)",
     )
     train_parser.add_argument("--force", action="store_true", help="allow research commands during KRX hours")
+    qlib_export_parser = subparsers.add_parser(
+        "ml-export-qlib", help="export matured ML ledger rows for offline Qlib research"
+    )
+    qlib_export_parser.add_argument("--ledger", type=Path, default=Path("data/history/picks_ledger.jsonl"))
+    qlib_export_parser.add_argument(
+        "--bootstrap-ledger", type=Path, default=Path("data/history/bootstrap_ledger.jsonl")
+    )
+    qlib_export_parser.add_argument("--output", type=Path, default=Path("data/research/qlib"))
+    qlib_export_parser.add_argument("--date", type=date.fromisoformat)
+    qlib_export_parser.add_argument("--train-fraction", type=float, default=0.70)
+    qlib_export_parser.add_argument("--min-live-only-samples", type=int, default=60)
     validate_ml_parser = subparsers.add_parser("validate-ml", help="validate an ML snapshot")
     validate_ml_parser.add_argument("--input", type=Path, default=Path("data/ml_snapshot.json"))
     health_parser = subparsers.add_parser("health", help="check the five pipeline artifacts")
@@ -862,8 +934,13 @@ def build_parser() -> argparse.ArgumentParser:
     bootstrap_parser.add_argument("--markets", default="KOSPI,KOSDAQ")
     bootstrap_parser.add_argument("--max-stocks", type=_parse_bootstrap_max_stocks, default=200)
     bootstrap_parser.add_argument("--workers", type=int, default=4)
-    bootstrap_parser.add_argument(
-        "--offsets", default="70,90,110,130,150,170,190,210",
+    replay = bootstrap_parser.add_mutually_exclusive_group()
+    replay.add_argument(
+        "--history-years", type=int, choices=range(1, 6),
+        help="replay 12 mature KOSPI month ends per year, use --max-stocks 0 for all listings",
+    )
+    replay.add_argument(
+        "--offsets",
         help="comma-separated trading sessions before the latest date",
     )
     bootstrap_parser.add_argument("--min-score", type=float, default=45.0)
@@ -900,6 +977,10 @@ def build_parser() -> argparse.ArgumentParser:
     research_parser.add_argument("--ml-output", type=Path, default=Path("data/ml_snapshot.json"))
     research_parser.add_argument("--journal", type=Path, default=Path("data/history/research_journal.jsonl"))
     research_parser.add_argument("--snapshot-output", type=Path, default=Path("data/research_snapshot.json"))
+    research_parser.add_argument("--cases-output", type=Path, help="60D historical neighbours (default: similar_cases.json alongside snapshot)")
+    research_parser.add_argument("--report-output", type=Path, help="Korean Markdown report")
+    research_parser.add_argument("--exit", type=Path, help="include same-day live exit alerts")
+    research_parser.add_argument("--notify", action="store_true", help="send a changed live digest to configured channels")
     research_parser.add_argument("--skip-train", action="store_true")
     research_parser.add_argument("--force", action="store_true")
     research_parser.add_argument("--cache-dir", type=Path)
@@ -951,6 +1032,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 pullback_output=args.pullback_output,
                 t0_output=args.t0_output,
                 peak_output=args.peak_output,
+                peak_fee_bps=args.peak_fee_bps,
+                peak_slippage_bps=args.peak_slippage_bps,
             )
             print(
                 f"snapshot written: {args.output} "
@@ -1089,6 +1172,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"ML snapshot written: {args.output} "
                 f"(status={snapshot.meta.model_status}, verdict={snapshot.meta.promotion_verdict})"
             )
+        elif args.command == "ml-export-qlib":
+            manifest = export_qlib_research_dataset(
+                args.ledger,
+                args.output,
+                bootstrap_ledger_path=args.bootstrap_ledger,
+                train_fraction=args.train_fraction,
+                as_of=args.date,
+                min_live_only_samples=args.min_live_only_samples,
+            )
+            print(
+                f"Qlib research dataset written: {args.output} "
+                f"(rows={manifest['row_count']}, train={manifest['train_row_count']}, "
+                f"validation={manifest['validation_row_count']})"
+            )
         elif args.command == "ml-bootstrap":
             if _research_intraday_blocked(args.force):
                 print("ml-bootstrap blocked during KRX trading hours; use --force or RADAR_ALLOW_INTRADAY_RESEARCH=1")
@@ -1099,6 +1196,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 max_stocks=args.max_stocks,
                 workers=args.workers,
                 offsets=args.offsets,
+                history_years=args.history_years,
                 min_score=args.min_score,
                 top_per_offset=args.top_per_offset,
                 cache_dir=args.cache_dir,
@@ -1123,6 +1221,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ml_output_path=args.ml_output,
                 journal_path=args.journal,
                 snapshot_output_path=args.snapshot_output,
+                cases_output_path=args.cases_output,
+                report_path=args.report_output,
+                exit_path=args.exit,
+                notify=args.notify,
                 skip_train=args.skip_train,
                 force=args.force,
                 cache_dir=args.cache_dir,
@@ -1131,8 +1233,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print("research-cycle blocked during KRX trading hours; use --force or RADAR_ALLOW_INTRADAY_RESEARCH=1")
                 return 0
             print(
-                f"research cycle recorded: {args.journal} (entries={result['recorded']}; "
-                f"snapshot={args.snapshot_output})"
+                f"research cycle {result['status']} | report={result['report']} "
+                f"| notifications={result['delivery']}"
             )
         elif args.command == "intraday-trade":
             result = run_intraday_trade(
@@ -1149,6 +1251,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"intraday trade {result['status']} | recorded={result['recorded']} | "
                 f"planned={len(result.get('trades', []))}"
             )
+            if result["status"] == "RECONCILIATION_REQUIRED":
+                return 1
         elif args.command == "health":
             report = health_command(
                 args.data_dir, args.output, max_age_hours=args.max_age_hours

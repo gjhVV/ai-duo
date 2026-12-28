@@ -20,6 +20,7 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 concurrency:
   group: "intraday-vts-trade"
@@ -47,6 +48,15 @@ jobs:
           pip install -r requirements.txt
           pip install -e .
 
+      - name: Load the latest completed daily signals from main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          RUN_ID=$(gh run list --workflow daily-radar.yml --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+          test -n "$RUN_ID"
+          gh run download "$RUN_ID" --name radar-snapshot --dir "$RUNNER_TEMP/signals"
+          cp "$RUNNER_TEMP/signals/radar_snapshot.json" "$RUNNER_TEMP/signals/ml_snapshot.json" data/
+
       - name: Sync KIS VTS holdings & run Exit Monitor
         env:
           KIS_APP_KEY: ${{ secrets.KIS_APP_KEY }}
@@ -55,9 +65,9 @@ jobs:
           KIS_ENV: VTS
           OPENDART_API_KEY: ${{ secrets.OPENDART_API_KEY }}
         run: |
-          python -m k_bottom_radar kis-sync --watchlist data/watchlist.json --preset smallcap || true
+          python -m k_bottom_radar kis-sync --watchlist data/watchlist.json --preset smallcap
           if [ -f data/watchlist.json ]; then
-            python -m k_bottom_radar exit --live --watchlist data/watchlist.json --output data/exit_snapshot.json || true
+            python -m k_bottom_radar exit --live --watchlist data/watchlist.json --output data/exit_snapshot.json
           fi
 
       - name: Execute VTS intraday trading guard
@@ -71,7 +81,8 @@ jobs:
         run: |
           EXIT_INPUT="data/exit_snapshot.json"
           if [ ! -f "$EXIT_INPUT" ]; then
-            EXIT_INPUT="data/exit_snapshot.sample.json"
+            echo "No fresh exit snapshot. Skipping VTS orders."
+            exit 0
           fi
           ARGS=(
             "--radar" "data/radar_snapshot.json"
@@ -88,6 +99,7 @@ jobs:
           python -m k_bottom_radar intraday-trade "${ARGS[@]}"
 
       - name: Persist VTS trade log
+        if: always()
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -96,6 +108,6 @@ jobs:
           fi
           if ! git diff --cached --quiet; then
             git commit -m "chore(trade): record VTS intraday trade log [skip ci]"
-            git pull --rebase origin main || true
+            git pull --rebase origin main
             git push origin HEAD:main
           fi

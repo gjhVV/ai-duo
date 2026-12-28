@@ -10,6 +10,7 @@ from collections.abc import Mapping, Sequence
 from datetime import date
 import math
 import os
+from time import monotonic
 from typing import Any
 
 from ..exit_models import Watchlist, WatchlistPosition
@@ -22,6 +23,7 @@ TOKEN_PATH = "/oauth2/tokenP"
 BALANCE_PATH = "/uapi/domestic-stock/v1/trading/inquire-balance"
 REAL_BALANCE_TR = "TTTC8434R"
 VTS_BALANCE_TR = "VTTC8434R"
+DAILY_ORDERS_PATH = "/uapi/domestic-stock/v1/trading/inquire-daily-ccld"
 ORDER_PATH = "/uapi/domestic-stock/v1/trading/order-cash"
 VTS_BUY_ORDER_TR = "VTTC0802U"
 VTS_SELL_ORDER_TR = "VTTC0801U"
@@ -71,11 +73,14 @@ class KISCollector:
             raise PermissionError("KIS REAL mode is blocked without explicit confirmation")
         self.base_url = REAL_BASE_URL if self.environment == "REAL" else VTS_BASE_URL
         self.balance_tr = REAL_BALANCE_TR if self.environment == "REAL" else VTS_BALANCE_TR
+        self._cached_access_token: str | None = None
+        self._access_token_expires_at = 0.0
         if session is None:
             import requests
 
             session = requests.Session()
         self.session = session
+        self.daily_pnl_pct: float | None = None
 
     @classmethod
     def from_env(
@@ -111,9 +116,14 @@ class KISCollector:
             raise RuntimeError("KIS API request failed") from None
         if not isinstance(payload, dict):
             raise RuntimeError("KIS API returned an invalid response")
+        if getattr(response, "headers", {}).get("tr_cont") in {"F", "M"}:
+            raise RuntimeError("KIS response is incomplete, refusing partial account state")
         return payload
 
     def _access_token(self) -> str:
+        now = monotonic()
+        if self._cached_access_token and now < self._access_token_expires_at:
+            return self._cached_access_token
         payload = self._request_json(
             "post",
             f"{self.base_url}{TOKEN_PATH}",
@@ -127,9 +137,15 @@ class KISCollector:
         token = payload.get("access_token")
         if not isinstance(token, str) or not token:
             raise RuntimeError("KIS token issuance failed")
+        lifetime = _number(payload.get("expires_in"), 300.0)
+        if lifetime <= 0:
+            lifetime = 300.0
+        self._cached_access_token = token
+        self._access_token_expires_at = now + max(1.0, lifetime - min(60.0, lifetime * 0.05))
         return token
 
     def get_holdings(self) -> list[dict[str, Any]]:
+        self.daily_pnl_pct = None
         token = self._access_token()
         headers = {
             "authorization": f"Bearer {token}",
@@ -156,14 +172,19 @@ class KISCollector:
             payload = self._request_json(
                 "get", f"{self.base_url}{BALANCE_PATH}", params=params, headers=headers
             )
-            if str(payload.get("rt_cd", "0")) == "0":
+            if str(payload.get("rt_cd")) == "0":
                 break
             if payload.get("msg_cd") == "OPSQ0008" and attempt == 0:
                 continue
             raise RuntimeError("KIS balance inquiry failed")
-        if payload is None or str(payload.get("rt_cd", "0")) != "0":
+        if payload is None or str(payload.get("rt_cd")) != "0":
             raise RuntimeError("KIS balance inquiry failed")
-        rows = payload.get("output1", [])
+        summary = payload.get("output2")
+        if isinstance(summary, list) and summary and isinstance(summary[0], Mapping):
+            rate = _number(summary[0].get("asst_icdc_erng_rt"), math.nan)
+            if math.isfinite(rate):
+                self.daily_pnl_pct = rate
+        rows = payload.get("output1")
         if not isinstance(rows, list):
             raise RuntimeError("KIS balance response has invalid holdings")
         holdings: list[dict[str, Any]] = []
@@ -192,6 +213,41 @@ class KISCollector:
                 }
             )
         return holdings
+
+    def get_daily_orders(self, day: date) -> set[tuple[str, str]]:
+        """Reconcile today's VTS orders, including unfilled and partial orders."""
+        if self.environment != "VTS":
+            raise RuntimeError("Order reconciliation requires VTS")
+        trading_day = day.strftime("%Y%m%d")
+        payload = self._request_json(
+            "get", f"{self.base_url}{DAILY_ORDERS_PATH}",
+            headers={
+                "authorization": f"Bearer {self._access_token()}",
+                "appkey": self.app_key, "appsecret": self.app_secret,
+                "tr_id": "VTTC0081R", "custtype": "P",
+            },
+            params={
+                "CANO": self.cano, "ACNT_PRDT_CD": self.product_code,
+                "INQR_STRT_DT": trading_day, "INQR_END_DT": trading_day,
+                "SLL_BUY_DVSN_CD": "00", "PDNO": "", "CCLD_DVSN": "00",
+                "INQR_DVSN": "00", "INQR_DVSN_3": "00", "ORD_GNO_BRNO": "",
+                "ODNO": "", "INQR_DVSN_1": "", "CTX_AREA_FK100": "",
+                "CTX_AREA_NK100": "", "EXCG_ID_DVSN_CD": "KRX",
+            },
+        )
+        rows = payload.get("output1")
+        if str(payload.get("rt_cd")) != "0" or not isinstance(rows, list):
+            raise RuntimeError("VTS order reconciliation failed")
+        orders = set()
+        for row in rows:
+            if not isinstance(row, Mapping) or row.get("ord_dt") != trading_day:
+                raise RuntimeError("Invalid VTS order date")
+            side = {"01": "SELL", "02": "BUY"}.get(row.get("sll_buy_dvsn_cd"))
+            ticker = normalize_ticker_code(row.get("pdno"))
+            if not side or not isinstance(ticker, str) or not ticker.isalnum() or len(ticker) != 6:
+                raise RuntimeError("Invalid VTS order details")
+            orders.add((ticker, side))
+        return orders
 
     def place_order(
         self, ticker: str, side: str, quantity: int, price: int
@@ -229,7 +285,7 @@ class KISCollector:
                 "custtype": "P",
             },
         )
-        if str(payload.get("rt_cd", "0")) != "0":
+        if str(payload.get("rt_cd")) != "0":
             raise RuntimeError("KIS VTS order submission failed")
         output = payload.get("output", {})
         order_no = output.get("ODNO") if isinstance(output, Mapping) else None

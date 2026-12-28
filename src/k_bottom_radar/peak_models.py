@@ -115,6 +115,8 @@ class PeakExitSnapshotMeta(ContractModel):
     radar_item_count: int = Field(ge=0)
     recommended_strategy_id: ExitStrategyId
     data_sources: list[str]
+    execution_fee_bps_round_trip: float = Field(default=35.0, ge=0)
+    execution_slippage_bps_per_side: float = Field(default=0.0, ge=0, lt=10_000)
 
 
 class PeakExitSnapshot(ContractModel):

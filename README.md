@@ -64,5 +64,29 @@ python3 -m k_bottom_radar validate --input data/radar_snapshot.json
 
 ---
 
+## 연구 검증과 모의매매 운영
+
+- ML 학습, 내부 튜닝, Qlib CSV는 검증 시작일 **이전**에 60일 결과가 확정된 표본만 학습에 씁니다. 확정일이 없는 원장은 제외합니다. 기존 모델에 학습 결과의 최종 확정일이 없으면 다시 검증한 모델이 승격될 때까지 자동 매수에 쓰지 않습니다.
+- `ml_snapshot.json`의 `validation`에서 제외 건수, 국면별 검증 수, 선택 수, 순수익과 KOSPI 대비 초과수익을 확인할 수 있습니다. ML 비용 가정은 왕복 수수료 35bp와 편도 슬리피지 5bp를 합한 0.45%입니다. KOSPI 수익률이 있는 선택 표본의 평균 순초과수익이 0 이하이면 승격을 거부합니다.
+- `research-cycle`은 `research_snapshot.json` 옆에 `research_report.md`와 `similar_cases.json`을 만듭니다. 유사도는 확정된 과거 표본의 피처별 사분위 범위로 차이를 나눈 뒤 공통 피처 8개 이상에서 계산합니다. 평균제곱근 거리가 1.5 이하인 종목을 종목당 1건, 최대 30건까지 보여줍니다. 과거 상승 비율은 비용 차감 전 60거래일 종가 수익률이 양수였던 비율입니다. 종목 순위나 주문에는 반영하지 않습니다.
+- 일일 및 주말 Actions에서 보고서를 확인할 수 있습니다. `--notify`는 변경된 실전 결과만 `TELEGRAM_BOT_TOKEN`과 `TELEGRAM_CHAT_ID` 또는 `DISCORD_WEBHOOK_URL`로 보냅니다. 주말 전송은 저장소 변수 `ENABLE_WEEKEND_ALERTS=true`로 켭니다. 전송 실패는 채널별로 표시하며 자동 재전송하지 않습니다.
+- `intraday-trade`는 기본 모의계획 모드입니다. VTS 주문은 당일 실전 매도 스냅샷과 당일 또는 직전 거래일 신호를 요구합니다. 손익 미확인 시 매수를 중단합니다. 당일 같은 종목에 같은 방향의 주문이 있으면 추가 주문을 보류합니다. `RECONCILIATION_REQUIRED`가 나오면 모의계좌 주문 내역과 저널을 대조하세요. `PENDING`은 전송 전 기록이며 `SUBMITTED`는 접수 상태입니다.
+
+### 오프라인 실행 예시
+
+```bash
+# 이미 생성된 실전 스냅샷과 ML 결과로 보고서만 갱신
+python -m k_bottom_radar research-cycle --cycle-type post_close --skip-train
+
+# 시간순 검증 데이터와 분할 정보를 data/research/qlib/로 내보내기
+python -m k_bottom_radar ml-export-qlib
+
+# Python 정적 import 경로와 영향받는 테스트 목록 확인
+python tools/research_context.py impact src/k_bottom_radar/ml/ledger.py --limit 10
+
+# 원장을 한 줄씩 읽고 전체 통계와 마지막 3건의 요약만 출력
+python tools/research_context.py summary data/history/bootstrap_ledger.jsonl --limit 3
+```
+
 ## 면책 조항
 본 프로젝트는 공개 시장 데이터를 기반으로 투자 리서치 후보를 정리하는 분석 도구입니다. 모든 투자 판단과 책임은 사용자 본인에게 있으며, 과거 패턴 및 백테스트 결과가 미래 수익을 보장하지 않습니다.

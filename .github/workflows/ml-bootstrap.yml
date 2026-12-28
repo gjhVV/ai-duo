@@ -26,10 +26,15 @@ on:
         required: false
         default: "0"
         type: string
-      offsets:
-        description: "과거 거래일 오프셋 목록 (쉼표 구분)"
+      history_years:
+        description: "60일 성과가 확정된 월말 수집 기간 (1~5년)"
         required: false
-        default: "70,85,100,115,130,145,160,175,190,205,220,235"
+        default: "3"
+        type: string
+      offsets:
+        description: "과거 거래일 오프셋 (입력하면 월말 수집 대신 사용)"
+        required: false
+        default: ""
         type: string
       markets:
         description: "대상 시장 (KOSPI,KOSDAQ)"
@@ -44,21 +49,27 @@ on:
       reset:
         description: "기존 bootstrap_ledger.jsonl을 비우고 새로 구축할지 여부"
         required: false
-        default: true
+        default: false
         type: boolean
+
+      replay_run_id:
+        description: "기존 실행의 원장으로 연구용 재학습만 수행 (선택)"
+        required: false
+        type: string
 
 permissions:
   contents: write
+  actions: read
 
 concurrency:
-  group: "ml-bootstrap"
+  group: "ml-bootstrap-${{ github.ref }}"
   cancel-in-progress: false
 
 jobs:
   bootstrap:
     name: Build Leakage-Safe ML Bootstrap Ledger
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 240
 
     steps:
       - name: Checkout repository
@@ -77,12 +88,14 @@ jobs:
           pip install -e .
 
       - name: Determine cache week & run keys
+        if: inputs.replay_run_id == ''
         id: cache_keys
         run: |
           echo "week=$(date -u +%Y-W%V)" >> "$GITHUB_OUTPUT"
           echo "run_id=${GITHUB_RUN_ID}" >> "$GITHUB_OUTPUT"
 
       - name: Restore market data cache
+        if: inputs.replay_run_id == ''
         uses: actions/cache@v4
         with:
           path: data/cache
@@ -93,12 +106,14 @@ jobs:
             radar-cache-
 
       - name: Run leakage-safe historical ML bootstrap
+        if: inputs.replay_run_id == ''
         env:
           RADAR_MIN_MARKET_CAP_EOK: "300"
           INPUT_MAX_STOCKS: ${{ inputs.max_stocks }}
           INPUT_LOW_ZONE_ALL: ${{ inputs.low_zone_all }}
           INPUT_MIN_SCORE: ${{ inputs.min_score }}
           INPUT_TOP_PER_OFFSET: ${{ inputs.top_per_offset }}
+          INPUT_YEARS: ${{ inputs.history_years }}
           INPUT_OFFSETS: ${{ inputs.offsets }}
           INPUT_MARKETS: ${{ inputs.markets }}
           INPUT_WORKERS: ${{ inputs.workers }}
@@ -115,21 +130,30 @@ jobs:
             "--markets" "${INPUT_MARKETS:-KOSPI,KOSDAQ}"
             "--max-stocks" "$MAX_ARG"
             "--workers" "${INPUT_WORKERS:-12}"
-            "--offsets" "${INPUT_OFFSETS:-70,85,100,115,130,145,160,175,190,205,220,235}"
             "--min-score" "${INPUT_MIN_SCORE:-0}"
             "--top-per-offset" "${INPUT_TOP_PER_OFFSET:-0}"
             "--summary-output" "data/history/low_zone_backtest_summary.json"
             "--cache-dir" "data/cache"
           )
+          if [ -n "$INPUT_OFFSETS" ]; then
+            BOOT_ARGS+=("--offsets" "$INPUT_OFFSETS")
+          else
+            BOOT_ARGS+=("--history-years" "${INPUT_YEARS:-3}")
+          fi
           if [ "${INPUT_LOW_ZONE_ALL:-true}" = "true" ]; then
             BOOT_ARGS+=("--low-zone-all")
           fi
-          if [ "${INPUT_RESET:-true}" = "true" ]; then
+          if [ "${INPUT_RESET:-false}" = "true" ]; then
             BOOT_ARGS+=("--reset")
           fi
           python -m k_bottom_radar ml-bootstrap "${BOOT_ARGS[@]}"
+          # The research-hours guard exits successfully without writing files.
+          if [ -n "$(git status --porcelain -- data/history/bootstrap_ledger.jsonl data/history/low_zone_backtest_summary.json)" ]; then
+            echo "refreshed=true" >> "$GITHUB_ENV"
+          fi
 
       - name: Summarize bootstrap ledger
+        if: env.refreshed == 'true'
         run: |
           python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
           import json
@@ -140,7 +164,7 @@ jobs:
               print("## ML Historical Bootstrap\n\n> bootstrap_ledger.jsonl 파일이 생성되지 않았습니다.")
               raise SystemExit(0)
           rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-          print("## ML Historical Bootstrap 완료 (Phase 17 저가권 전수 백테스트)")
+          print("## ML Historical Bootstrap 완료 (Phase 25 과거 데이터 갱신)")
           print()
           print(f"- **총 누적 부트스트랩 표본**: `{len(rows)}`건")
           if rows:
@@ -152,13 +176,106 @@ jobs:
           summary_path = Path("data/history/low_zone_backtest_summary.json")
           if summary_path.exists():
               s = json.loads(summary_path.read_text(encoding="utf-8"))
+              print(f"- **이번 수집** {s['signal_dates']}개 거래일 · 수급 누락 {s['missing_flow_samples']}건")
+              for regime, group in s["by_regime"].items():
+                  print(f"- {regime} {group['signal_dates']}일 · {group['samples']}건")
               top_q = s.get("t0_top_quartile_hit_rate_60d_pct")
               bot_q = s.get("t0_bottom_quartile_hit_rate_60d_pct")
               if top_q is not None and bot_q is not None:
                   print(f"- **T0 상위 25% vs 하위 25% 60D 승률**: `{top_q:.1f}%` vs `{bot_q:.1f}%`")
           PY
 
+      - name: Upload bootstrap research data
+        if: env.refreshed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: historical-replay
+          path: |
+            data/history/bootstrap_ledger.jsonl
+            data/history/low_zone_backtest_summary.json
+          retention-days: 14
+
+      - name: Download an existing replay for validation
+        if: inputs.replay_run_id != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: historical-replay
+          run-id: ${{ inputs.replay_run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/historical-replay
+
+      - name: Evaluate regime models in isolation
+        if: inputs.replay_run_id != '' || (github.ref != 'refs/heads/main' && env.refreshed == 'true')
+        env:
+          REPLAY_RUN_ID: ${{ inputs.replay_run_id }}
+          OMP_NUM_THREADS: "2"
+          OPENBLAS_NUM_THREADS: "1"
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from datetime import datetime
+          from pathlib import Path
+          from zoneinfo import ZoneInfo
+
+          from k_bottom_radar.ml.ledger import load_ledger
+          from k_bottom_radar.ml.trainer import train_and_predict
+          from k_bottom_radar.models import RadarSnapshot
+
+          work = Path(os.environ["RUNNER_TEMP"])
+          history = work / "historical-replay" if os.environ["REPLAY_RUN_ID"] else Path("data/history")
+          report = json.loads((history / "low_zone_backtest_summary.json").read_text())
+          replay = load_ledger(history / "bootstrap_ledger.jsonl")
+          dates = sorted({row.market_date for row in replay})
+          if not dates:
+              raise SystemExit("Replay ledger is empty.")
+          radar = RadarSnapshot.model_validate_json(Path("data/radar_snapshot.sample.json").read_text())
+          radar.meta.market_date = datetime.now(ZoneInfo("Asia/Seoul")).date()
+          radar.meta.final_candidate_count = 0
+          radar.candidates = []
+          result = train_and_predict(
+              load_ledger("data/history/picks_ledger.jsonl"), radar,
+              model_path=work / "replay-validation" / "model_active.json",
+              bootstrap_entries=replay,
+          )
+          (work / "replay-validation" / "ml_snapshot.json").write_text(result.model_dump_json(indent=2))
+          validation = result.validation
+          lines = [
+              f"누적 표본 {len(replay)}건 · {len(dates)}개 거래일 ({dates[0]} ~ {dates[-1]})",
+              f"이번 수집 {report['total_samples']}건 · {report.get('signal_dates', '미집계')}개 거래일 · "
+              f"수급 결측 {report.get('missing_flow_samples', '미집계')}건",
+              f"통합 {result.meta.model_status} · {result.meta.model_version} · "
+              f"학습 {validation.train_samples}건 · 검증 {validation.oos_samples}건 · "
+              f"Brier {validation.brier_score:.4f} · AUC {validation.oos_auc} · "
+              f"{result.meta.promotion_reason}",
+          ]
+          for regime, stats in validation.specialists.items():
+              metrics = (
+                  f" · Brier 통합 {stats.global_performance.brier_score:.4f} / "
+                  f"전용 {stats.performance.brier_score:.4f}"
+                  if stats.performance else ""
+              )
+              lines.append(
+                  f"{regime} {stats.verdict} · 학습 {stats.train_dates}일({stats.train_samples}건) · "
+                  f"검증 {stats.oos_dates}일({stats.oos_samples}건){metrics} · {stats.reason}"
+              )
+          with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as summary:
+              print("## 국면별 모델 연구 검증", file=summary)
+              for line in lines:
+                  print(f"::notice::{line}")
+                  print(f"- {line}", file=summary)
+          PY
+
+      - name: Upload regime validation report
+        if: inputs.replay_run_id != '' || (github.ref != 'refs/heads/main' && env.refreshed == 'true')
+        uses: actions/upload-artifact@v4
+        with:
+          name: regime-validation
+          path: ${{ runner.temp }}/replay-validation/ml_snapshot.json
+          retention-days: 14
+
       - name: Persist bootstrap ledger to repository
+        if: inputs.replay_run_id == '' && github.ref == 'refs/heads/main' && env.refreshed == 'true' && (inputs.max_stocks == '' || inputs.max_stocks == 'all' || inputs.max_stocks == '0')
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -170,7 +287,7 @@ jobs:
           fi
           if ! git diff --cached --quiet; then
             git commit -m "chore(ml): refresh low-zone full backtest bootstrap ledger [skip ci]"
-            git pull --rebase origin main || true
+            git pull --rebase origin main
             git push origin HEAD:main
           else
             echo "No bootstrap ledger changes to commit."
