@@ -1,6 +1,6 @@
 ## 작업 에이전트
 - [ ] Antigravity
-- [ ] Codex
+- [ ] Claude Code
 
 ## 변경 요약
 - (무엇을 왜 바꿨는지 1~2줄)
