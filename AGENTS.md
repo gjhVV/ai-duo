@@ -2,8 +2,8 @@
 
 ## 작업 책임
 
-- Codex가 명세 확인, 구현, 테스트, PR 검토와 통합 확인을 맡는다. UI 변경이 포함되면 브라우저에서 확인한다.
-- Antigravity가 참여하면 명세·UI·통합을 함께 검토한다.
+- Claude Code가 백엔드(`src/`, `tools/`, `tests/`) 구현, 명세 확인, 테스트, 독립 코드 리뷰를 맡는다. (세부 가이드는 `CLAUDE.md` 참고)
+- Antigravity가 명세(`docs/`), 웹 UI(`web/`), 워크플로우(`.github/workflows/`), PR 통합 검수와 브라우저 실화면 검증을 맡는다.
 
 ## 구현과 검증
 
