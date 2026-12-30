@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import math
 from pathlib import Path
 from typing import Any, Sequence
@@ -153,9 +153,13 @@ def fit_logistic_regression(
 
 
 def split_walk_forward(
-    entries: Sequence[LedgerEntry], train_fraction: float = 0.7
+    entries: Sequence[LedgerEntry], train_fraction: float = 0.7, *, purge_days: int | None = None
 ) -> tuple[list[LedgerEntry], list[LedgerEntry]]:
-    """Purge outcomes unavailable before the first session of each holdout."""
+    """Purge outcomes unavailable before the first session of each holdout.
+
+    ``purge_days`` replaces the actual outcome date with a fixed calendar gap
+    after the signal date; zero gives a plain chronological split.
+    """
     if not 0 < train_fraction < 1:
         raise ValueError("train_fraction must be between zero and one")
     ordered = sorted(
@@ -169,9 +173,28 @@ def split_walk_forward(
     split_at = min(max(int(math.floor(len(days) * train_fraction)), 1), len(days) - 1)
     cutoff = days[split_at]
     return (
-        [entry for entry in ordered if entry.evaluated_60d_at < cutoff],
+        [
+            entry for entry in ordered
+            if (
+                entry.evaluated_60d_at if purge_days is None
+                else entry.market_date + timedelta(days=purge_days)
+            ) < cutoff
+        ],
         [entry for entry in ordered if entry.market_date >= cutoff],
     )
+
+
+def _inner_split(
+    train_rows: Sequence[LedgerEntry],
+) -> tuple[list[LedgerEntry], list[LedgerEntry]]:
+    """Split train rows for tuning only, dropping the purge if it empties a side.
+
+    Unpurged inner scores may be optimistic; promotion relies on the outer holdout.
+    """
+    inner_train, inner_val = split_walk_forward(train_rows, train_fraction=0.75)
+    if not inner_train or not inner_val:
+        return split_walk_forward(train_rows, train_fraction=0.75, purge_days=0)
+    return inner_train, inner_val
 
 
 def _split_mature_history(
@@ -340,7 +363,7 @@ def _serialized_hgb_probabilities(
 def _select_hgb_inner(
     train_rows: Sequence[LedgerEntry], actual_keys: set[tuple[object, str]]
 ) -> tuple[float, float, np.ndarray, list[LedgerEntry]] | None:
-    inner_train, validation = split_walk_forward(train_rows, train_fraction=0.75)
+    inner_train, validation = _inner_split(train_rows)
     if not inner_train or len(validation) < 4 or len(set(_labels(validation))) < 2:
         return None
     try:
@@ -529,7 +552,7 @@ def select_platt_calibration(
     ensemble_blend_weight: float = 0.0,
 ) -> tuple[float, float, np.ndarray, list[LedgerEntry]]:
     """Fit calibration on the chronological inner validation rows only."""
-    inner_train, validation = split_walk_forward(train_rows, train_fraction=0.75)
+    inner_train, validation = _inner_split(train_rows)
     if len(validation) < 4 or len(set(_labels(inner_train))) < 2:
         return 1.0, 0.0, np.asarray([], dtype=float), validation
     train_values = [_feature_row(row.features) for row in inner_train]
@@ -582,7 +605,7 @@ def select_ensemble_blend_weight(
     candidates: Sequence[float] = (0.0, 0.2, 0.35),
 ) -> float:
     """Select stump blend weight from a chronological split within train rows."""
-    inner_train, validation = split_walk_forward(train_rows, train_fraction=0.75)
+    inner_train, validation = _inner_split(train_rows)
     if not inner_train or not validation:
         return 0.0
     train_values = [_feature_row(entry.features) for entry in inner_train]
@@ -620,7 +643,7 @@ def select_best_l2_reg(
     default: float = DEFAULT_L2_REG,
 ) -> float:
     """Choose L2 from a chronological validation split inside training rows only."""
-    inner_train, validation = split_walk_forward(train_rows, train_fraction=0.75)
+    inner_train, validation = _inner_split(train_rows)
     validation_labels = _labels(validation)
     if (
         not inner_train
@@ -857,7 +880,7 @@ def _evaluate_challenger(
 ) -> tuple[MLModelArtifact, MLValidationSummary, list[str]]:
     """Fit on outcomes known before the holdout and apply the promotion gates."""
     cutoff = oos_rows[0].market_date
-    inner_train, inner_val = split_walk_forward(train_rows, train_fraction=0.75)
+    inner_train, inner_val = _inner_split(train_rows)
     selected_l2_reg = (
         float(l2_reg) if l2_reg is not None else select_best_l2_reg(train_rows)
     )
