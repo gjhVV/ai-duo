@@ -394,6 +394,57 @@ def test_platt_selection_receives_train_rows_only(tmp_path: Path, monkeypatch) -
     assert max(seen_dates) < min(row.market_date for row in oos_rows)
 
 
+def _weekly_entries(weeks: int) -> list[LedgerEntry]:
+    """Eight picks per week; outcomes mature after 84 days and one in four defies its signal."""
+    rows = []
+    for week in range(weeks):
+        day = date(2025, 1, 1) + timedelta(weeks=week)
+        for index in range(8):
+            signal = float(index % 2)
+            won = bool(signal) != (week >= 6 and index in (0, 1))
+            row = _entry(
+                day, f"{index:06d}", outcome=won, return_60=12.0 if won else -5.0, signal=signal,
+            )
+            rows.append(row.model_copy(update={"evaluated_60d_at": day + timedelta(days=84)}))
+    return rows
+
+
+def test_short_history_still_tunes_inner_models_while_outer_holdout_stays_purged(
+    tmp_path: Path,
+) -> None:
+    radar = RadarSnapshot.model_validate_json(RADAR_SAMPLE.read_text(encoding="utf-8"))
+    entries = _weekly_entries(30)
+    train_rows, oos_rows = split_walk_forward(entries)
+    assert split_walk_forward(train_rows, train_fraction=0.75)[0] == []
+
+    result = train_and_predict(entries, radar, model_path=tmp_path / "model_active.json")
+
+    validation = result.validation
+    assert validation.inner_train_samples == 48
+    assert validation.inner_validation_samples == 24
+    assert "자동 튜닝을 생략" not in result.meta.promotion_reason
+    # The outer holdout must still exclude every outcome unknown at its first session.
+    assert validation.purged_samples == len(entries) - len(train_rows) - len(oos_rows) > 0
+    assert validation.train_samples == len(train_rows)
+    assert max(row.evaluated_60d_at for row in train_rows) < validation.validation_start
+
+    selected_l2 = select_best_l2_reg(train_rows)
+    assert selected_l2 != trainer_module.DEFAULT_L2_REG
+    slope, intercept, probabilities, rows = select_platt_calibration(
+        train_rows, l2_reg=selected_l2
+    )
+    assert (slope, intercept) != (1.0, 0.0)
+    assert len(probabilities) == len(rows) == 24
+    assert trainer_module._select_hgb_inner(train_rows, set()) is not None
+
+
+def test_inner_split_keeps_purge_when_history_is_long_enough() -> None:
+    entries = _weekly_entries(60)
+    expected = split_walk_forward(entries, train_fraction=0.75)
+    assert all(expected)
+    assert trainer_module._inner_split(entries) == expected
+
+
 def test_l2_cv_falls_back_for_single_class_validation_and_explicit_threshold_metrics() -> None:
     single_class = [_entry(date(2026, 1, 1) + timedelta(days=i), f"{i:06d}") for i in range(30)]
     assert select_best_l2_reg(single_class) == 1.0
