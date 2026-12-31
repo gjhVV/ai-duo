@@ -46,6 +46,8 @@ DEFAULT_OFFSETS = (70, 90, 110, 130, 150, 170, 190, 210)
 BOOTSTRAP_HISTORY_DAYS = 550
 # One page normally covers the 40 sessions scored at a cutoff; allow a second.
 FLOW_JUMP_MAX_PAGES = 2
+# Start a few sessions late: Naver may leave out rows next to the page cursor.
+FLOW_JUMP_MARGIN = 5
 ARCHIVE_START_SLACK_DAYS = 14
 DAILY_PRICE_LIMIT = 0.30
 
@@ -531,10 +533,11 @@ def _collect_bootstrap_entries(
                     ):
                         for check in trend_checks:
                             index = check["anchor_index"]
+                            cursor = daily[min(index + FLOW_JUMP_MARGIN, len(daily) - 1)]["date"]
                             # Turnaround scoring compares with the prior 20 sessions.
                             flows.update(_flow_rows(primary.get_investor_trading_value(
                                 ticker, daily[max(0, index - 39)]["date"], end_day,
-                                max_pages=FLOW_JUMP_MAX_PAGES, bizdate=check["anchor_day"],
+                                max_pages=FLOW_JUMP_MAX_PAGES, bizdate=cursor,
                             )))
                     if not flows or any(
                         row["date"] not in flows for check in trend_checks

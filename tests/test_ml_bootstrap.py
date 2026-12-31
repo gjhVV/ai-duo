@@ -874,7 +874,7 @@ def test_sparse_low_zone_months_jump_to_their_flow_window_without_changing_the_l
 
     assert len(jump.flow_calls) == 4  # two stocks, two matched months
     for call in jump.flow_calls:
-        anchor = jump.days.index(call["end"])
+        anchor = jump.days.index(call["end"]) - bootstrap_module.FLOW_JUMP_MARGIN
         assert len(jump.days) - anchor - 1 in matched
         # The prior 20 sessions feed the sell-to-buy turnaround score.
         assert call["start"] == jump.days[anchor - 39]
@@ -885,6 +885,18 @@ def test_sparse_low_zone_months_jump_to_their_flow_window_without_changing_the_l
     _monthly(tmp_path / "full.jsonl", full)
     assert len(full.flow_calls) == 2 and all(call["pages"] > 10 for call in full.flow_calls)
     assert (tmp_path / "jump.jsonl").read_bytes() == (tmp_path / "full.jsonl").read_bytes()
+
+
+def test_flow_jump_does_not_depend_on_the_bizdate_session_being_returned(tmp_path: Path) -> None:
+    class ExclusiveBizdate(MonthlyNaver):
+        def get_investor_trading_value(self, *args, bizdate=None, **kwargs):
+            rows = super().get_investor_trading_value(*args, bizdate=bizdate, **kwargs)
+            return [row for row in rows if bizdate is None or row["date"] < bizdate.isoformat()]
+
+    offsets = bootstrap_module._monthly_offsets(MonthlyKRX().days, 3)
+    naver = ExclusiveBizdate((offsets[30],))
+    assert _monthly(tmp_path / "ledger.jsonl", naver) == 2
+    assert len(naver.flow_calls) == 2  # one jump per stock, no full pagination
 
 
 def test_incomplete_flow_jump_falls_back_to_full_pagination(tmp_path: Path) -> None:
