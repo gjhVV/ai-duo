@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 import requests
+from requests.adapters import HTTPAdapter
 
 
 def iso_week_cache_date(cache_date: date | None = None) -> date:
@@ -55,6 +56,15 @@ class JsonCache:
         temporary.replace(path)
 
 
+def pooled_session() -> requests.Session:
+    """Create a session with enough connections for parallel collector threads."""
+    session = requests.Session()
+    adapter = HTTPAdapter(pool_connections=32, pool_maxsize=32)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    return session
+
+
 class RateLimitedJsonClient:
     """GET JSON with date-scoped caching, request spacing, and bounded retries."""
 
@@ -73,13 +83,24 @@ class RateLimitedJsonClient:
         if max_attempts < 1:
             raise ValueError("max_attempts must be at least 1")
         self.cache = cache or JsonCache()
-        self.session = session or requests.Session()
+        self.session = session or pooled_session()
         self.min_interval = min_interval
         self.max_attempts = max_attempts
         self.retry_backoff = retry_backoff
         self._sleep = sleeper
         self._last_request_at: float | None = None
         self._request_lock = threading.Lock()
+
+    def _wait_for_slot(self) -> None:
+        """Reserve the next start time under the lock, then wait outside it."""
+        with self._request_lock:
+            now = time.monotonic()
+            slot = now
+            if self._last_request_at is not None:
+                slot = max(now, self._last_request_at + self.min_interval)
+            self._last_request_at = slot
+        if slot > now:
+            self._sleep(slot - now)
 
     @staticmethod
     def _cache_key(url: str, params: Mapping[str, Any] | None) -> str:
@@ -102,23 +123,18 @@ class RateLimitedJsonClient:
 
         last_error: Exception | None = None
         for attempt in range(self.max_attempts):
-            with self._request_lock:
-                if self._last_request_at is not None:
-                    remaining = self.min_interval - (time.monotonic() - self._last_request_at)
-                    if remaining > 0:
-                        self._sleep(remaining)
-                self._last_request_at = time.monotonic()
-                try:
-                    response = self.session.get(url, params=params, timeout=20)
-                    status_code = getattr(response, "status_code", 200)
-                    if status_code == 429 or status_code >= 500:
-                        raise requests.HTTPError(f"retryable HTTP status {status_code}")
-                    response.raise_for_status()
-                    payload = response.json()
-                    self.cache.set(namespace, key, payload, cache_date)
-                    return payload
-                except (requests.RequestException, ValueError) as exc:
-                    last_error = exc
+            self._wait_for_slot()
+            try:
+                response = self.session.get(url, params=params, timeout=20)
+                status_code = getattr(response, "status_code", 200)
+                if status_code == 429 or status_code >= 500:
+                    raise requests.HTTPError(f"retryable HTTP status {status_code}")
+                response.raise_for_status()
+                payload = response.json()
+                self.cache.set(namespace, key, payload, cache_date)
+                return payload
+            except (requests.RequestException, ValueError) as exc:
+                last_error = exc
 
             if attempt + 1 < self.max_attempts:
                 self._sleep(self.retry_backoff * (2**attempt))
@@ -149,28 +165,23 @@ class RateLimitedJsonClient:
 
         last_error: Exception | None = None
         for attempt in range(self.max_attempts):
-            with self._request_lock:
-                if self._last_request_at is not None:
-                    remaining = self.min_interval - (time.monotonic() - self._last_request_at)
-                    if remaining > 0:
-                        self._sleep(remaining)
-                self._last_request_at = time.monotonic()
-                try:
-                    response = self.session.get(url, params=params, timeout=20)
-                    status_code = getattr(response, "status_code", 200)
-                    if status_code == 429 or status_code >= 500:
-                        raise requests.HTTPError(f"retryable HTTP status {status_code}")
-                    response.raise_for_status()
-                    payload = bytes(response.content)
-                    self.cache.set(
-                        namespace,
-                        key,
-                        {"base64": base64.b64encode(payload).decode("ascii")},
-                        cache_date,
-                    )
-                    return payload
-                except (requests.RequestException, ValueError, TypeError, AttributeError) as exc:
-                    last_error = exc
+            self._wait_for_slot()
+            try:
+                response = self.session.get(url, params=params, timeout=20)
+                status_code = getattr(response, "status_code", 200)
+                if status_code == 429 or status_code >= 500:
+                    raise requests.HTTPError(f"retryable HTTP status {status_code}")
+                response.raise_for_status()
+                payload = bytes(response.content)
+                self.cache.set(
+                    namespace,
+                    key,
+                    {"base64": base64.b64encode(payload).decode("ascii")},
+                    cache_date,
+                )
+                return payload
+            except (requests.RequestException, ValueError, TypeError, AttributeError) as exc:
+                last_error = exc
             if attempt + 1 < self.max_attempts:
                 self._sleep(self.retry_backoff * (2**attempt))
 

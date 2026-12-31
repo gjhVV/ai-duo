@@ -1,12 +1,16 @@
 """Network-free tests for cache, KRX adapters, and Naver response parsing."""
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
+import threading
+from types import SimpleNamespace
 from typing import Any
 
 import pandas as pd
 import pytest
 import requests
 
+import k_bottom_radar.collectors.cache as cache_module
 from k_bottom_radar.collectors.cache import JsonCache, RateLimitedJsonClient, iso_week_cache_date
 from k_bottom_radar.collectors.krx import KRXCollector
 from k_bottom_radar.collectors.naver import (
@@ -141,6 +145,66 @@ def test_http_client_raises_after_retry_budget(tmp_path) -> None:
     with pytest.raises(RuntimeError, match="failed after 2 attempts"):
         client.get_json("https://example.test/data")
     assert len(session.calls) == 2
+
+
+@pytest.mark.parametrize("method", ["get_json", "get_bytes"])
+def test_http_client_runs_requests_in_parallel_while_spacing_their_start(
+    tmp_path, monkeypatch, method
+) -> None:
+    together = threading.Barrier(4, timeout=5)
+
+    class BlockingSession:
+        def get(self, url: str, **kwargs: Any) -> Any:
+            together.wait()  # Breaks unless all four requests are in flight at once.
+            response = FakeResponse({"url": url})
+            response.content = url.encode()
+            return response
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(cache_module, "time", SimpleNamespace(monotonic=lambda: 100.0))
+    client = RateLimitedJsonClient(
+        JsonCache(tmp_path), session=BlockingSession(), min_interval=0.25, max_attempts=1,
+        sleeper=sleeps.append,
+    )
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(getattr(client, method), [f"https://example.test/{i}" for i in range(4)]))
+
+    assert len(results) == 4
+    assert sorted(sleeps) == [0.25, 0.5, 0.75]
+
+
+def test_default_http_sessions_keep_enough_pooled_connections(tmp_path) -> None:
+    cache = JsonCache(tmp_path)
+    for client in (RateLimitedJsonClient(cache), NaverCollector(cache=cache).client):
+        assert client.session.get_adapter("https://m.stock.naver.com")._pool_maxsize == 32
+
+
+def test_naver_profile_can_skip_the_annual_finance_request(tmp_path) -> None:
+    session = FakeSession([FakeResponse({"stockName": "테스트", "industryCode": "278"})])
+    collector = NaverCollector(
+        client=RateLimitedJsonClient(JsonCache(tmp_path), session=session, min_interval=0)
+    )
+    profile = collector.get_stock_profile("000001", include_finance=False)
+
+    assert [url for url, _ in session.calls] == ["https://m.stock.naver.com/api/stock/000001/integration"]
+    assert profile["name"] == "테스트"
+    assert profile["op_margin_pct"] is None
+
+
+def test_naver_investor_flow_can_start_from_a_past_business_day(tmp_path) -> None:
+    session = FakeSession([FakeResponse([
+        {"bizdate": "20240131", "closePrice": "100", "foreignerPureBuyQuant": "5"},
+        {"bizdate": "20240130", "closePrice": "100", "foreignerPureBuyQuant": "3"},
+    ])])
+    collector = NaverCollector(
+        client=RateLimitedJsonClient(JsonCache(tmp_path), session=session, min_interval=0)
+    )
+    rows = collector.get_investor_trading_value(
+        "000001", "2024-01-30", "2026-12-22", bizdate=date(2024, 1, 31), max_pages=2
+    )
+
+    assert [params for _, params in session.calls] == [{"pageSize": 60, "page": 1, "bizdate": "20240131"}]
+    assert [row["date"] for row in rows] == ["2024-01-30", "2024-01-31"]
 
 
 def test_krx_collector_normalizes_market_and_daily_data(tmp_path) -> None:
