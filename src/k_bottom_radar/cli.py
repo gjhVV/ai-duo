@@ -951,6 +951,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     bootstrap_parser.add_argument("--summary-output", type=Path)
     bootstrap_parser.add_argument(
+        "--public-prices-dir", type=Path,
+        help="local YYYYMMDD.csv.gz price archive, falls back to --source when absent",
+    )
+    bootstrap_parser.add_argument(
         "--reset", action="store_true",
         help="replace the bootstrap ledger with newly collected records",
     )
@@ -1205,6 +1209,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 reset=args.reset,
                 low_zone_all=args.low_zone_all,
                 summary_output=args.summary_output,
+                public_prices_dir=args.public_prices_dir,
             )
             print(f"ML bootstrap ledger updated: {args.output} (upserted={count})")
             if args.summary_output is not None:

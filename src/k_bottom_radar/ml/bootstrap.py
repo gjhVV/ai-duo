@@ -15,6 +15,7 @@ from ..analysis.t0_pattern import score_t0_launch_match
 from ..collectors.cache import JsonCache
 from ..collectors.krx import KRXCollector
 from ..collectors.naver import NaverCollector, WICS_UPJONG_NAMES
+from ..collectors.public_prices import PublicPrices, load_public_prices
 from ..config import RadarConfig
 from ..ml_models import LedgerEntry, MLFeatureVector
 from ..pipeline import (
@@ -38,11 +39,55 @@ from ..pipeline import (
     passes_smart_flow_cutoff,
 )
 from ..screener import grade_for_score, score_candidate
-from .ledger import _atomic_write, score_future_bars, upsert_ledger_entries
+from .ledger import _atomic_write, load_ledger, score_future_bars, upsert_ledger_entries
 
 
 DEFAULT_OFFSETS = (70, 90, 110, 130, 150, 170, 190, 210)
 BOOTSTRAP_HISTORY_DAYS = 550
+# One page normally covers the 40 sessions scored at a cutoff; allow a second.
+FLOW_JUMP_MAX_PAGES = 2
+ARCHIVE_START_SLACK_DAYS = 14
+DAILY_PRICE_LIMIT = 0.30
+
+
+def _load_archive(directory: str | Path | None, start: date, end: date) -> PublicPrices | None:
+    """Use the local archive only when it reaches back far enough for the replay."""
+    if directory is None:
+        return None
+    logger = logging.getLogger(__name__)
+    archive = load_public_prices(directory, start, end)
+    if archive is None:
+        logger.warning("No public price files in %s; using the online source", directory)
+    elif archive.first_day > start + timedelta(days=ARCHIVE_START_SLACK_DAYS):
+        logger.warning(
+            "Public prices start on %s, after %s; using the online source", archive.first_day, start
+        )
+        return None
+    return archive
+
+
+def _with_tail(
+    daily: list[dict[str, Any]], tail: Sequence[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Append newer online bars unless their price basis differs from the archive.
+
+    A jump beyond the daily price limit means a corporate action rescaled the
+    tail. Leaving it out drops only the cutoffs that need those newest sessions.
+    """
+    if not tail or abs(tail[0]["close"] / daily[-1]["close"] - 1) > DAILY_PRICE_LIMIT + 0.01:
+        return daily
+    return [*daily, *tail]
+
+
+def _settled_months(path: str | Path) -> dict[date, list[LedgerEntry]]:
+    """Group ledger rows by signal date where every row has its 60-session outcome."""
+    months: dict[date, list[LedgerEntry]] = {}
+    for row in load_ledger(path):
+        months.setdefault(row.market_date, []).append(row)
+    return {
+        day: rows for day, rows in months.items()
+        if all(row.evaluated_60d_at and row.return_60d_pct is not None for row in rows)
+    }
 
 
 def _history_windows(start: date, end: date) -> list[tuple[date, date]]:
@@ -228,14 +273,17 @@ def _historical_replay_checks(
     naver_row: Mapping[str, Any],
     config: RadarConfig,
     sessions: Sequence[date] = (),
+    min_history: int = 251,
 ) -> list[dict[str, Any]]:
     """Check historical Stage 1 and low-zone membership from bars alone."""
     checks: list[dict[str, Any]] = []
     positions = {row["date"]: i for i, row in enumerate(daily)} if sessions else {}
     for offset in offsets:
         if sessions:
+            if offset >= len(sessions):
+                continue
             anchor_index = positions.get(sessions[-offset - 1], -1)
-            if anchor_index < 251:
+            if anchor_index < min_history:
                 continue
         else:
             anchor_index = len(daily) - offset - 1
@@ -298,6 +346,8 @@ def _collect_bootstrap_entries(
     low_zone_all: bool = False,
     history_years: int | None = None,
     summary_periods: dict[int, list[LedgerEntry]] | None = None,
+    public_prices_dir: str | Path | None = None,
+    settled_months: Mapping[date, list[LedgerEntry]] | None = None,
 ) -> list[LedgerEntry]:
     if max_stocks is not None and max_stocks < 1:
         raise ValueError("max_stocks must be positive or zero for all")
@@ -390,6 +440,30 @@ def _collect_bootstrap_entries(
     sessions = sorted(index_histories.get("KOSPI", {})) if history_years else []
     if history_years:
         offsets = _monthly_offsets(sessions, history_years)
+        if settled_months:
+            settled = {
+                offset: settled_months[sessions[-offset - 1]]
+                for offset in offsets if sessions[-offset - 1] in settled_months
+            }
+            if summary_periods is not None:
+                summary_periods.update(settled)
+            offsets = tuple(offset for offset in offsets if offset not in settled)
+            if not offsets:
+                return []
+
+    archive = _load_archive(public_prices_dir, start_day, end_day)
+    market_days = sorted(index_histories.get("KOSPI", {}))
+    needs_tail = archive is not None and archive.last_day < (market_days or [end_day])[-1]
+    delisted: set[str] = set()
+    if archive is not None and max_stocks is None:
+        # Only an unlimited master can tell a delisted stock from an unsampled one.
+        listed = {str(row.get("ticker", "")).zfill(6) for row in master}
+        gone = [
+            row for ticker, row in archive.listings.items()
+            if ticker not in listed and row["market"] in selected_markets
+        ]
+        delisted = {row["ticker"] for row in gone}
+        master = [*master, *gone]
 
     get_industry_map = getattr(naver, "get_industry_map", None)
     try:
@@ -408,17 +482,32 @@ def _collect_bootstrap_entries(
         ticker = str(master_row.get("ticker", "")).zfill(6)
         naver_row = naver_by_ticker.get(ticker, {})
         try:
-            daily = _daily_rows(
-                row for start, stop in windows
-                for row in primary.get_daily_market_data(ticker, start, stop)
-            )
+            daily = _daily_rows(archive.daily(ticker)) if archive is not None else []
+            if not daily:
+                daily = _daily_rows(
+                    row for start, stop in windows
+                    for row in primary.get_daily_market_data(ticker, start, stop)
+                )
+            elif needs_tail and ticker not in delisted:
+                daily = _with_tail(daily, _daily_rows(primary.get_daily_market_data(
+                    ticker, archive.last_day + timedelta(days=1), end_day
+                )))
             daily = [row for row in daily if row["date"] <= end_day]
             _fill_missing_historical_market_caps(daily, naver_row)
-            if len(daily) < min(offsets) + 61:
+            if ticker in delisted:
+                # Its last bar is not today, so place cutoffs on market sessions.
+                if not market_days:
+                    return None
+                replay_checks = _historical_replay_checks(
+                    daily, offsets, naver_row, active_config, market_days,
+                    min_history=251 if sessions else 60,
+                )
+            elif len(daily) < min(offsets) + 61:
                 return None
-            replay_checks = _historical_replay_checks(
-                daily, offsets, naver_row, active_config, sessions
-            )
+            else:
+                replay_checks = _historical_replay_checks(
+                    daily, offsets, naver_row, active_config, sessions
+                )
             stage1_checks = [row for row in replay_checks if row["stage1_passed"]]
             if not stage1_checks:
                 return None
@@ -427,7 +516,7 @@ def _collect_bootstrap_entries(
                 if low_zone_all else stage1_checks
             )
             flows: dict[date, dict[str, float]] = {}
-            if trend_checks:
+            if trend_checks and ticker not in delisted:
                 oldest = max(trend_checks, key=lambda row: row["offset"])
                 max_matched_offset = int(oldest["offset"])
                 oldest_anchor_day = oldest["anchor_day"]
@@ -436,19 +525,36 @@ def _collect_bootstrap_entries(
                 if not history_years:
                     needed_pages = min(FULL_TREND_MAX_PAGES, needed_pages)
                 try:
-                    if active_source == "naver":
-                        flow_rows = primary.get_investor_trading_value(
-                            ticker, trend_start, end_day, max_pages=needed_pages
-                        )
-                    else:
-                        flow_rows = primary.get_investor_trading_value(ticker, trend_start, end_day)
-                    flows = _flow_rows(flow_rows)
+                    if (
+                        active_source == "naver"
+                        and len(trend_checks) * FLOW_JUMP_MAX_PAGES < needed_pages
+                    ):
+                        for check in trend_checks:
+                            index = check["anchor_index"]
+                            # Turnaround scoring compares with the prior 20 sessions.
+                            flows.update(_flow_rows(primary.get_investor_trading_value(
+                                ticker, daily[max(0, index - 39)]["date"], end_day,
+                                max_pages=FLOW_JUMP_MAX_PAGES, bizdate=check["anchor_day"],
+                            )))
+                    if not flows or any(
+                        row["date"] not in flows for check in trend_checks
+                        for row in daily[check["anchor_index"] - 19:check["anchor_index"] + 1]
+                    ):
+                        if active_source == "naver":
+                            flow_rows = primary.get_investor_trading_value(
+                                ticker, trend_start, end_day, max_pages=needed_pages
+                            )
+                        else:
+                            flow_rows = primary.get_investor_trading_value(ticker, trend_start, end_day)
+                        flows.update(_flow_rows(flow_rows))
                 except Exception:
                     if not history_years:
                         raise
                     logging.getLogger(__name__).debug("Historical flow unavailable for %s", ticker)
             try:
-                raw_profile = naver.get_stock_profile(ticker, cache_date=end_day)
+                raw_profile = {} if ticker in delisted else naver.get_stock_profile(
+                    ticker, cache_date=end_day, include_finance=False
+                )
                 profile = dict(raw_profile) if isinstance(raw_profile, Mapping) else {}
             except Exception:
                 profile = {}
@@ -502,7 +608,8 @@ def _collect_bootstrap_entries(
                 for market, prices in index_histories.items()
             }
             flows = entry["flows"]
-            flow_complete = not history_years or all(
+            is_delisted = str(entry["master"].get("ticker", "")).zfill(6) in delisted
+            flow_complete = (not history_years and not is_delisted) or all(
                 row["date"] in flows for row in daily[anchor_index - 19:anchor_index + 1]
             )
             stock = _build_stock_features(
@@ -686,8 +793,13 @@ def run_ml_bootstrap(
     reset: bool = False,
     low_zone_all: bool = False,
     summary_output: str | Path | None = None,
+    public_prices_dir: str | Path | None = None,
 ) -> int:
-    """Generate matured historical picks and idempotently persist the ledger."""
+    """Generate matured historical picks and idempotently persist the ledger.
+
+    Monthly replays skip months already settled in the ledger. Use ``reset``
+    after changing the screening options, which the ledger does not record.
+    """
     if history_years is not None and (offsets is not None or not 1 <= history_years <= 5):
         raise ValueError("history_years must be 1..5 and cannot be combined with offsets")
     parsed_offsets = parse_offsets(DEFAULT_OFFSETS if offsets is None else offsets)
@@ -713,6 +825,8 @@ def run_ml_bootstrap(
         "config": config,
         "low_zone_all": low_zone_all,
         "summary_periods": summary_periods,
+        "public_prices_dir": public_prices_dir,
+        "settled_months": _settled_months(output_path) if history_years and not reset else None,
     }
     try:
         entries = _collect_bootstrap_entries(source=source, **options)
@@ -721,7 +835,9 @@ def run_ml_bootstrap(
             raise
         summary_periods.clear()
         entries = _collect_bootstrap_entries(source="naver", **options)
-    if not entries and (history_years or reset):
+    # Skipped months keep their rows here, so an empty period is a failed collection.
+    settled = bool(summary_periods) and all(summary_periods.values())
+    if not entries and (history_years or reset) and not settled:
         raise ValueError("empty replay, existing bootstrap ledger left unchanged")
     if summary_output is not None:
         _write_low_zone_summary(summary_output, summary_periods)

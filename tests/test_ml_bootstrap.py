@@ -100,7 +100,10 @@ class ReplayNaver:
             for code, name in (("000001", "대장전자"), ("000002", "후발전자"))
         ]
 
-    def get_stock_profile(self, ticker: str, *, cache_date: date) -> dict:
+    def get_stock_profile(
+        self, ticker: str, *, cache_date: date, include_finance: bool = True
+    ) -> dict:
+        assert include_finance is False
         self.profile_calls.append(ticker)
         return {
             "name": "대장전자" if ticker == "000001" else "후발전자",
@@ -247,7 +250,10 @@ class TwoPassReplayNaver(ReplayNaver):
             for ticker in names
         ]
 
-    def get_stock_profile(self, ticker: str, *, cache_date: date) -> dict:
+    def get_stock_profile(
+        self, ticker: str, *, cache_date: date, include_finance: bool = True
+    ) -> dict:
+        assert include_finance is False
         self.profile_calls.append(ticker)
         names = {
             "000001": "신고가대장", "000002": "저가전자",
@@ -730,6 +736,7 @@ def test_ml_bootstrap_cli_forwards_options_without_network(tmp_path: Path, monke
             "--summary-output", str(tmp_path / "summary.json"),
             "--source", "naver",
             "--date", END_DAY.isoformat(),
+            "--public-prices-dir", str(tmp_path / "prices"),
         ]
     )
 
@@ -741,6 +748,7 @@ def test_ml_bootstrap_cli_forwards_options_without_network(tmp_path: Path, monke
     assert observed["reset"] is True
     assert observed["low_zone_all"] is True
     assert observed["summary_output"] == tmp_path / "summary.json"
+    assert observed["public_prices_dir"] == tmp_path / "prices"
     assert "upserted=12" in capsys.readouterr().out
 
 
@@ -808,3 +816,128 @@ def test_monthly_replay_refuses_missing_benchmark_and_preserves_ledger(tmp_path)
     with pytest.raises(ValueError, match="history_years"):
         run_ml_bootstrap(**options, offsets="70")
     assert path.read_text() == "keep me"
+
+
+class MonthlyNaver(ReplayNaver):
+    """Naver replay whose stocks sit in the low zone only around ``low_days``."""
+
+    def __init__(self, low_offsets: tuple[int, ...] = ()) -> None:
+        super().__init__()
+        self.market_data = MonthlyKRX()
+        self.days = self.market_data.days
+        self.low_offsets = low_offsets
+        self.daily_calls: list[tuple[str, date, date]] = []
+        self.flow_calls: list[dict] = []
+
+    def get_index_daily_market_data(self, market, start_date, end_date):
+        return self.market_data.get_index_daily_market_data(market, start_date, end_date)
+
+    def get_daily_market_data(self, ticker, start_date, end_date):
+        self.daily_calls.append((ticker, start_date, end_date))
+        rows = self.market_data.get_daily_market_data(ticker, start_date, end_date)
+        if self.low_offsets:
+            low_days = {self.days[-offset - 1] for offset in self.low_offsets}
+            for row in rows:
+                if date.fromisoformat(row["date"]) not in low_days:
+                    row.update(close=170, open=170)
+        return rows
+
+    def get_investor_trading_value(
+        self, ticker, start_date, end_date, *, max_pages=1, bizdate=None
+    ):
+        self.flow_calls.append({"start": start_date, "end": bizdate or end_date, "pages": max_pages})
+        rows = []
+        for index, day in enumerate(self.days):
+            if start_date <= day <= (bizdate or end_date):
+                # Alternate monthly selling and buying so the prior 20 sessions matter.
+                sign = 1 if (len(self.days) - index) // 21 % 2 else -1
+                rows.append({"date": day.isoformat(), "foreign": sign * WON_PER_EOK,
+                             "institutional": sign * WON_PER_EOK, "individual": 0})
+        return rows
+
+
+def _monthly(path: Path, naver: MonthlyNaver, **overrides) -> int:
+    options = dict(
+        output_path=path, markets="KOSPI", source="naver", market_date=END_DAY,
+        history_years=3, low_zone_all=True, max_stocks=0, naver_collector=naver, workers=1,
+    )
+    return run_ml_bootstrap(**(options | overrides))
+
+
+def test_sparse_low_zone_months_jump_to_their_flow_window_without_changing_the_ledger(
+    tmp_path: Path, monkeypatch
+) -> None:
+    offsets = bootstrap_module._monthly_offsets(MonthlyKRX().days, 3)
+    matched = (offsets[10], offsets[30])
+    jump = MonthlyNaver(matched)
+    assert _monthly(tmp_path / "jump.jsonl", jump) == 4
+
+    assert len(jump.flow_calls) == 4  # two stocks, two matched months
+    for call in jump.flow_calls:
+        anchor = jump.days.index(call["end"])
+        assert len(jump.days) - anchor - 1 in matched
+        # The prior 20 sessions feed the sell-to-buy turnaround score.
+        assert call["start"] == jump.days[anchor - 39]
+        assert call["pages"] == bootstrap_module.FLOW_JUMP_MAX_PAGES
+
+    monkeypatch.setattr(bootstrap_module, "FLOW_JUMP_MAX_PAGES", 1000)
+    full = MonthlyNaver(matched)
+    _monthly(tmp_path / "full.jsonl", full)
+    assert len(full.flow_calls) == 2 and all(call["pages"] > 10 for call in full.flow_calls)
+    assert (tmp_path / "jump.jsonl").read_bytes() == (tmp_path / "full.jsonl").read_bytes()
+
+
+def test_incomplete_flow_jump_falls_back_to_full_pagination(tmp_path: Path) -> None:
+    class JumpIgnored(MonthlyNaver):
+        def get_investor_trading_value(self, *args, bizdate=None, **kwargs):
+            rows = super().get_investor_trading_value(*args, bizdate=bizdate, **kwargs)
+            return [] if bizdate else rows
+
+    offsets = bootstrap_module._monthly_offsets(MonthlyKRX().days, 3)
+    path = tmp_path / "ledger.jsonl"
+    assert _monthly(path, JumpIgnored((offsets[30],))) == 2
+    assert all(row.features.smart_money_mcap_pct is not None for row in load_ledger(path))
+
+
+def test_monthly_replay_only_collects_months_missing_from_the_ledger(tmp_path: Path) -> None:
+    path, summary = tmp_path / "ledger.jsonl", tmp_path / "summary.json"
+    assert _monthly(path, MonthlyNaver(), summary_output=summary) == 72
+    complete, full_summary = path.read_bytes(), summary.read_bytes()
+
+    repeat = MonthlyNaver()
+    assert _monthly(path, repeat, summary_output=summary) == 0
+    assert repeat.daily_calls == [] and repeat.flow_calls == [] and repeat.profile_calls == []
+    assert path.read_bytes() == complete
+    assert summary.read_bytes() == full_summary
+
+    rows = load_ledger(path)
+    newest = max(row.market_date for row in rows)
+    bootstrap_module._atomic_write(path, [row for row in rows if row.market_date != newest])
+    assert _monthly(path, MonthlyNaver(), summary_output=summary) == 2
+    assert path.read_bytes() == complete
+    assert summary.read_bytes() == full_summary
+
+    # A month with an unscored pick is not settled yet.
+    rows[0] = rows[0].model_copy(update={"evaluated_60d_at": None, "return_60d_pct": None})
+    bootstrap_module._atomic_write(path, rows)
+    assert _monthly(path, MonthlyNaver()) == 2
+    assert path.read_bytes() == complete
+
+    assert _monthly(path, MonthlyNaver(), reset=True) == 72
+
+
+def test_incremental_replay_rejects_an_empty_new_month(tmp_path: Path) -> None:
+    path = tmp_path / "ledger.jsonl"
+    _monthly(path, MonthlyNaver())
+    rows = load_ledger(path)
+    newest = max(row.market_date for row in rows)
+    bootstrap_module._atomic_write(path, [row for row in rows if row.market_date != newest])
+    before = path.read_bytes()
+
+    class Offline(MonthlyNaver):
+        def get_daily_market_data(self, *args):
+            raise TimeoutError("offline")
+
+    with pytest.raises(ValueError, match="empty replay"):
+        _monthly(path, Offline())
+    assert path.read_bytes() == before

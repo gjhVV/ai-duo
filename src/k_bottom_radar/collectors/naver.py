@@ -10,7 +10,7 @@ from urllib.parse import parse_qs, urlparse
 
 import requests
 
-from .cache import JsonCache, RateLimitedJsonClient, iso_week_cache_date
+from .cache import JsonCache, RateLimitedJsonClient, iso_week_cache_date, pooled_session
 
 
 DEFAULT_BASE_URL = "https://m.stock.naver.com/api"
@@ -678,7 +678,7 @@ class NaverCollector:
         self.chart_base_url = chart_base_url.rstrip("/")
         self.cache = cache or getattr(client, "cache", None) or JsonCache()
         if client is None:
-            session = requests.Session()
+            session = pooled_session()
             session.headers.update(
                 {
                     "User-Agent": DEFAULT_USER_AGENT,
@@ -874,8 +874,11 @@ class NaverCollector:
         *,
         page_size: int = 60,
         max_pages: int = 1,
+        bizdate: date | datetime | str | None = None,
     ) -> list[dict[str, Any]]:
         """Fetch Naver investor trend and estimate net-buy value in won.
+
+        ``bizdate`` starts at a past session instead of paging back from today.
 
         Explicit net-buy amount fields are used directly. Share-quantity fields
         are multiplied by that day's close price to estimate KRW value.
@@ -887,10 +890,12 @@ class NaverCollector:
         rows: list[dict[str, Any]] = []
         seen_dates: set[date] = set()
         previous_oldest_date: date | None = None
+        cursor_date = _as_date(bizdate) if bizdate is not None else None
         for page in range(1, max_pages + 1):
             params = {"pageSize": page_size, "page": page}
             if previous_oldest_date is not None:
                 cursor_date = previous_oldest_date - timedelta(days=1)
+            if cursor_date is not None:
                 params["bizdate"] = cursor_date.strftime("%Y%m%d")
             payload = self.client.get_json(
                 f"{self.base_url}/stock/{code}/trend",
@@ -966,23 +971,27 @@ class NaverCollector:
         rows.sort(key=lambda row: row["date"])
         return list({row["date"]: row for row in rows}.values())
 
-    def get_stock_profile(self, ticker: str, *, cache_date: date | None = None) -> dict[str, Any]:
+    def get_stock_profile(
+        self, ticker: str, *, cache_date: date | None = None, include_finance: bool = True
+    ) -> dict[str, Any]:
         code = str(ticker).zfill(6)
         payload = self.client.get_json(
             f"{self.base_url}/stock/{code}/integration",
             namespace="naver-stock",
             cache_date=cache_date,
         )
-        try:
-            finance_payload = self.client.get_json(
-                f"{self.base_url}/stock/{code}/finance/annual",
-                namespace="naver-finance-annual",
-                cache_date=iso_week_cache_date(cache_date),
-            )
-        except Exception:
-            # The finance endpoint is an enrichment source; retain the
-            # integration profile if annual statements are temporarily absent.
-            finance_payload = None
+        finance_payload = None
+        if include_finance:
+            try:
+                finance_payload = self.client.get_json(
+                    f"{self.base_url}/stock/{code}/finance/annual",
+                    namespace="naver-finance-annual",
+                    cache_date=iso_week_cache_date(cache_date),
+                )
+            except Exception:
+                # The finance endpoint is an enrichment source; retain the
+                # integration profile if annual statements are temporarily absent.
+                pass
         finance = _finance_metrics(finance_payload)
         integration_roe = _number(_find(payload, ("roe", "ROE", "자기자본이익률")))
         integration_debt = _number(_find(payload, ("debtRatio", "debtRatioPct", "부채비율")))
